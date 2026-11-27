@@ -43,6 +43,7 @@ id = "f3f8411932bf4d97a753578ef147a00d"
 [observability]
 enabled = true
 head_sampling_rate = 1
+redact_query_string = true
 
 [observability.logs]
 enabled = true
