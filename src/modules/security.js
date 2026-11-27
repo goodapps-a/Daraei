@@ -69,6 +69,146 @@ export async function hmacHex(secret, msg) {
   return Array.from(new Uint8Array(buf), (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
+export function isValidAndroidPackageName(pkg) {
+  return typeof pkg === 'string' && pkg.length >= 3 && pkg.length <= 255 && /^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z][a-zA-Z0-9_]*)+$/.test(pkg.trim());
+}
+
+export function parseAndroidCertFingerprints(raw) {
+  if (typeof raw !== 'string' || !raw.trim()) return [];
+  const seen = new Set();
+  const out = [];
+  for (const part of raw.split(/[\s,;]+/)) {
+    const token = part.trim().toUpperCase();
+    if (!token) continue;
+    let normalized = '';
+    if (/^([0-9A-F]{2}:){31}[0-9A-F]{2}$/.test(token)) {
+      normalized = token;
+    } else if (/^[0-9A-F]{64}$/.test(token)) {
+      normalized = token.match(/.{2}/g).join(':');
+    } else {
+      continue;
+    }
+    if (!seen.has(normalized)) {
+      seen.add(normalized);
+      out.push(normalized);
+    }
+  }
+  return out;
+}
+
+export function buildAndroidAssetLinks(env) {
+  const pkg = typeof env?.ANDROID_PACKAGE_NAME === 'string' ? env.ANDROID_PACKAGE_NAME.trim() : '';
+  const rawFps = typeof env?.ANDROID_SHA256_CERT_FINGERPRINTS === 'string' && env.ANDROID_SHA256_CERT_FINGERPRINTS.trim()
+    ? env.ANDROID_SHA256_CERT_FINGERPRINTS
+    : (typeof env?.ANDROID_SHA256_CERT_FINGERPRINT === 'string' ? env.ANDROID_SHA256_CERT_FINGERPRINT : '');
+  const fingerprints = parseAndroidCertFingerprints(rawFps);
+  if (!isValidAndroidPackageName(pkg) || fingerprints.length === 0) {
+    return { configured: false, packageName: '', fingerprints: [], statements: [] };
+  }
+  return {
+    configured: true,
+    packageName: pkg,
+    fingerprints,
+    statements: [
+      {
+        relation: ['delegate_permission/common.handle_all_urls'],
+        target: {
+          namespace: 'android_app',
+          package_name: pkg,
+          sha256_cert_fingerprints: fingerprints
+        }
+      }
+    ]
+  };
+}
+
+export function isValidAppExchangeCode(code) {
+  return typeof code === 'string' && /^[A-Za-z0-9_-]{43,128}$/.test(code);
+}
+
+export async function createSignedOAuthState(secret, flow = 'web', ttlSec = 600, nowSec = Math.floor(Date.now() / 1000)) {
+  const normalizedFlow = flow === 'android' ? 'android' : 'web';
+  const nonce = b64u(crypto.getRandomValues(new Uint8Array(24)));
+  const safeTtl = Math.max(60, Math.min(900, Math.floor(Number(ttlSec) || 600)));
+  const payload = {
+    v: 1,
+    n: nonce,
+    f: normalizedFlow,
+    iat: nowSec,
+    exp: nowSec + safeTtl
+  };
+  const payloadB64 = b64u(enc.encode(JSON.stringify(payload)));
+  const sig = await hmacB64u(secret, `oauth_state_v1.${payloadB64}`);
+  return `${payloadB64}.${sig}`;
+}
+
+export async function verifySignedOAuthState(secret, rawState, nowSec = Math.floor(Date.now() / 1000)) {
+  if (typeof rawState !== 'string' || rawState.length < 32 || rawState.length > 512) return null;
+  const parts = rawState.split('.');
+  if (parts.length !== 2) return null;
+  const [payloadB64, sig] = parts;
+  if (!payloadB64 || !sig) return null;
+  let expected;
+  try {
+    expected = await hmacB64u(secret, `oauth_state_v1.${payloadB64}`);
+  } catch {
+    return null;
+  }
+  if (!teq(sig, expected)) return null;
+  try {
+    const parsed = JSON.parse(new TextDecoder().decode(b64uDec(payloadB64)));
+    if (!parsed || typeof parsed !== 'object') return null;
+    if (parsed.v !== 1) return null;
+    if (typeof parsed.n !== 'string' || parsed.n.length < 16) return null;
+    if (parsed.f !== 'web' && parsed.f !== 'android') return null;
+    if (!Number.isFinite(parsed.exp) || parsed.exp <= nowSec) return null;
+    return {
+      flow: parsed.f,
+      nonce: parsed.n,
+      iat: Number(parsed.iat) || 0,
+      exp: Number(parsed.exp)
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function deriveAppExchangeAesKey(secret, rawCode, usages) {
+  const keyMaterial = await crypto.subtle.digest('SHA-256', enc.encode(`${String(secret)}:app_auth_code_v1:${String(rawCode)}`));
+  return crypto.subtle.importKey('raw', keyMaterial, { name: 'AES-GCM' }, false, usages);
+}
+
+export async function encryptAppExchangeToken(secret, rawCode, codeHash, plaintextToken) {
+  const key = await deriveAppExchangeAesKey(secret, rawCode, ['encrypt']);
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const cipherBuf = await crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv, additionalData: enc.encode(String(codeHash)) },
+    key,
+    enc.encode(String(plaintextToken))
+  );
+  return `${b64u(iv)}.${b64u(cipherBuf)}`;
+}
+
+export async function decryptAppExchangeToken(secret, rawCode, codeHash, ciphertext) {
+  if (typeof ciphertext !== 'string' || !ciphertext.includes('.')) return null;
+  const parts = ciphertext.split('.');
+  if (parts.length !== 2 || !parts[0] || !parts[1]) return null;
+  try {
+    const iv = b64uDec(parts[0]);
+    const cipherBytes = b64uDec(parts[1]);
+    if (iv.byteLength !== 12 || cipherBytes.byteLength < 16) return null;
+    const key = await deriveAppExchangeAesKey(secret, rawCode, ['decrypt']);
+    const plainBuf = await crypto.subtle.decrypt(
+      { name: 'AES-GCM', iv, additionalData: enc.encode(String(codeHash)) },
+      key,
+      cipherBytes
+    );
+    return new TextDecoder().decode(plainBuf);
+  } catch {
+    return null;
+  }
+}
+
 export function createMemoryRateLimiter(maxBuckets = 2000) {
   const buckets = new Map();
   const prune = (now) => {

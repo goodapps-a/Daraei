@@ -1,5 +1,5 @@
 // Service Worker for Darayi PWA
-const CACHE_NAME = 'darayi-shell-v17';
+const CACHE_NAME = 'darayi-shell-v18';
 const STATIC_ASSETS = [
   '/',
   '/manifest.webmanifest',
@@ -39,8 +39,8 @@ self.addEventListener('message', (event) => {
 
 self.addEventListener('fetch', (event) => {
   const url = new URL(event.request.url);
-  // Always bypass cache for cross-origin, API requests, and non-GET
-  if (event.request.method !== 'GET' || url.origin !== self.location.origin || url.pathname.startsWith('/api/') || url.pathname.startsWith('/v1/')) {
+  // Always bypass cache for cross-origin, API, auth callbacks, well-known App Links, and non-GET
+  if (event.request.method !== 'GET' || url.origin !== self.location.origin || url.pathname.startsWith('/api/') || url.pathname.startsWith('/v1/') || url.pathname.startsWith('/auth/') || url.pathname.startsWith('/.well-known/')) {
     return;
   }
 

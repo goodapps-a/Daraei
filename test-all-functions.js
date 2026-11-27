@@ -1799,7 +1799,8 @@ test('004_schema_reconcile.sql, ensureDatabaseMigrations, and getDatabaseMigrati
     './migrations/001_fix.sql',
     './migrations/002_admin_roles.sql',
     './migrations/003_legacy_columns.sql',
-    './migrations/004_schema_reconcile.sql'
+    './migrations/004_schema_reconcile.sql',
+    './migrations/005_android_app_auth.sql'
   ];
 
   // 1. Verify no migration file contains destructive statements (DROP TABLE, DROP COLUMN, TRUNCATE, DELETE FROM)
@@ -1890,7 +1891,7 @@ test('004_schema_reconcile.sql, ensureDatabaseMigrations, and getDatabaseMigrati
   assert.equal(status.healthy, true);
   assert.deepEqual(status.missingTables, []);
   assert.deepEqual(status.missingIndexes, []);
-  assert.equal(status.migrations.length, 4);
+  assert.equal(status.migrations.length, 5);
 
   // Verify 100% of pre-existing user, holdings, alert, price history, kv, and rate_limits data was preserved
   const keptUser = legacyDb.prepare("SELECT email, name FROM users WHERE id='u_keep'").get();
@@ -1935,6 +1936,7 @@ test('migration health check detects missing columns across all tables, reports 
   // 1. Missing column on users table (e.g. password_hash) MUST report healthy: false and list users.password_hash in missingColumns
   const incompleteDb = new DatabaseSync(':memory:');
   incompleteDb.exec(fs.readFileSync(new URL('./migrations/004_schema_reconcile.sql', import.meta.url), 'utf8'));
+  incompleteDb.exec(fs.readFileSync(new URL('./migrations/005_android_app_auth.sql', import.meta.url), 'utf8'));
   incompleteDb.exec(`
     DROP TABLE users;
     CREATE TABLE users (id TEXT PRIMARY KEY, email TEXT UNIQUE NOT NULL, name TEXT, created_at INTEGER NOT NULL DEFAULT 0);
@@ -2059,14 +2061,18 @@ test('wrangler.toml sets keep_vars = true and dark mode viewport styling + SW v1
   assert.ok(html.includes('<meta name="color-scheme" id="colorSchemeMeta" content="light dark">'));
   assert.ok(html.includes(':root[data-theme=dark],html[data-theme=dark]'));
   assert.ok(html.includes('document.body.style.backgroundColor'));
-  assert.ok(html.includes('/sw.js?v=17'));
+  assert.ok(html.includes('/sw.js?v=18'));
 
   const swFile = fs.readFileSync(new URL('./public/sw.js', import.meta.url), 'utf8');
-  assert.ok(swFile.includes("darayi-shell-v17"));
+  assert.ok(swFile.includes("darayi-shell-v18"));
+  assert.ok(swFile.includes("url.pathname.startsWith('/auth/')"), 'public/sw.js must bypass /auth/ callbacks');
+  assert.ok(swFile.includes("url.pathname.startsWith('/.well-known/')"), 'public/sw.js must bypass /.well-known/ App Links');
   assert.ok(swFile.includes('url.origin !== self.location.origin'), 'public/sw.js must never cache cross-origin responses');
   assert.ok(swFile.includes("status: 503"), 'public/sw.js must return clean 503 Response on offline cache miss instead of undefined');
   const workerSrc = fs.readFileSync(new URL('./src/worker.js', import.meta.url), 'utf8');
-  assert.ok(workerSrc.includes("darayi-shell-v17"));
+  assert.ok(workerSrc.includes("darayi-shell-v18"));
+  assert.ok(workerSrc.includes("u.pathname.startsWith('/auth/')"), 'worker SW_JS must bypass /auth/ callbacks');
+  assert.ok(workerSrc.includes("u.pathname.startsWith('/.well-known/')"), 'worker SW_JS must bypass /.well-known/ App Links');
   assert.ok(workerSrc.includes("status:503"), 'worker SW_JS must return clean 503 Response on offline cache miss');
 });
 
@@ -3824,6 +3830,495 @@ test('all fiat currency flags resolve strictly from local public/logos/flags/*.s
   assert.ok(unknownOut.includes('asset-icon-badge') && unknownOut.includes('EGP'));
   assert.equal(unknownOut.includes('<img'), false);
 });
+
+function makeFakeGoogleIdToken(claims) {
+  const b64 = (obj) => Buffer.from(JSON.stringify(obj), 'utf8').toString('base64url');
+  return `${b64({ alg: 'RS256', typ: 'JWT' })}.${b64(claims)}.fake-sig`;
+}
+
+function extractCookieValue(res, name) {
+  const headers = typeof res.headers.getSetCookie === 'function'
+    ? res.headers.getSetCookie()
+    : (res.headers.get('set-cookie') ? [res.headers.get('set-cookie')] : []);
+  for (const h of headers) {
+    const first = String(h).split(';')[0];
+    if (first.startsWith(name + '=')) return first.slice(name.length + 1);
+  }
+  return null;
+}
+
+test('Google OAuth web login flow remains fully intact with HMAC-signed state, PKCE, session cookie, and no-store headers', async () => {
+  __resetWorkerStateForTests();
+  const db = new DatabaseSync(':memory:');
+  db.exec(fs.readFileSync(new URL('./schema.sql', import.meta.url), 'utf8'));
+  const { DB } = createSqliteD1Wrapper(db);
+
+  const env = {
+    DB,
+    APP_URL: 'https://darayi.example',
+    AUTH_SECRET: 'test-auth-secret-key-minimum-32-chars!!',
+    GOOGLE_CLIENT_ID: 'google-client-id-web-test.apps.googleusercontent.com',
+    GOOGLE_CLIENT_SECRET: 'google-client-secret-test'
+  };
+
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (input) => {
+    const url = typeof input === 'string' ? input : input?.url || '';
+    if (url === 'https://oauth2.googleapis.com/token') {
+      return new Response(JSON.stringify({
+        id_token: makeFakeGoogleIdToken({
+          iss: 'https://accounts.google.com',
+          aud: env.GOOGLE_CLIENT_ID,
+          exp: Math.floor(Date.now() / 1000) + 3600,
+          email_verified: true,
+          sub: 'google-sub-web-1',
+          email: 'webuser@example.com',
+          name: 'کاربر وب'
+        })
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    throw new Error('Unexpected fetch: ' + url);
+  };
+
+  try {
+    // 1. Start web OAuth
+    const startRes = await worker.fetch(
+      new Request('https://darayi.example/api/auth/google/start', {
+        method: 'GET',
+        headers: { 'cf-connecting-ip': '203.0.113.10' }
+      }),
+      env
+    );
+    assert.equal(startRes.status, 302);
+    assert.match(startRes.headers.get('cache-control') || '', /no-store/i);
+    const googleAuthUrl = new URL(startRes.headers.get('location'));
+    assert.equal(googleAuthUrl.origin, 'https://accounts.google.com');
+    const state = googleAuthUrl.searchParams.get('state');
+    assert.ok(state && state.includes('.'), 'OAuth state must be HMAC-signed');
+    assert.equal(extractCookieValue(startRes, 'oauth_state'), state);
+
+    // 2. Callback completes web login identically (sets sid cookie + redirects to /#login_token=...)
+    const cbRes = await worker.fetch(
+      new Request(`https://darayi.example/api/auth/google/callback?code=g_web_code&state=${encodeURIComponent(state)}`, {
+        method: 'GET',
+        headers: {
+          'cf-connecting-ip': '203.0.113.10',
+          cookie: `oauth_state=${state}`
+        }
+      }),
+      env
+    );
+    assert.equal(cbRes.status, 302);
+    assert.match(cbRes.headers.get('cache-control') || '', /no-store/i);
+    const loc = cbRes.headers.get('location') || '';
+    assert.ok(loc.startsWith('/#login_token='), `Expected web redirect to /#login_token=..., got ${loc}`);
+    const webToken = decodeURIComponent(loc.slice('/#login_token='.length));
+    assert.ok(extractCookieValue(cbRes, 'sid'), 'Web callback must set sid cookie');
+    assert.equal(db.prepare('SELECT COUNT(*) AS c FROM app_auth_codes').get().c, 0, 'Web login must NOT create Android exchange codes');
+
+    // 3. Returned token authenticates /api/me cleanly
+    const meRes = await worker.fetch(
+      new Request('https://darayi.example/api/me', {
+        method: 'GET',
+        headers: { authorization: `Bearer ${webToken}` }
+      }),
+      env
+    );
+    assert.equal(meRes.status, 200);
+    const meJson = await meRes.json();
+    assert.equal(meJson.user.email, 'webuser@example.com');
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('Android OAuth flow issues 256-bit one-time code (SHA-256 only in D1, <=60s TTL), exchanges atomically under concurrency, rejects replay/expiry, and verifies session validity before delivery', async () => {
+  __resetWorkerStateForTests();
+  const db = new DatabaseSync(':memory:');
+  db.exec(fs.readFileSync(new URL('./schema.sql', import.meta.url), 'utf8'));
+  const { DB } = createSqliteD1Wrapper(db);
+
+  const env = {
+    DB,
+    APP_URL: 'https://darayi.example',
+    AUTH_SECRET: 'test-auth-secret-key-minimum-32-chars!!',
+    GOOGLE_CLIENT_ID: 'google-client-id-android-test.apps.googleusercontent.com',
+    GOOGLE_CLIENT_SECRET: 'google-client-secret-test',
+    ANDROID_PACKAGE_NAME: 'ir.daraeiman.app',
+    ANDROID_SHA256_CERT_FINGERPRINTS: 'aa:bb:cc:dd:ee:ff:00:11:22:33:44:55:66:77:88:99:aa:bb:cc:dd:ee:ff:00:11:22:33:44:55:66:77:88:99'
+  };
+
+  const loggedMessages = [];
+  const origLog = console.log;
+  const origErr = console.error;
+  console.log = (...args) => { loggedMessages.push(args.join(' ')); };
+  console.error = (...args) => { loggedMessages.push(args.join(' ')); };
+
+  const origFetch = globalThis.fetch;
+  let googleSubCounter = 0;
+  globalThis.fetch = async (input) => {
+    const url = typeof input === 'string' ? input : input?.url || '';
+    if (url === 'https://oauth2.googleapis.com/token') {
+      googleSubCounter++;
+      return new Response(JSON.stringify({
+        id_token: makeFakeGoogleIdToken({
+          iss: 'https://accounts.google.com',
+          aud: env.GOOGLE_CLIENT_ID,
+          exp: Math.floor(Date.now() / 1000) + 3600,
+          email_verified: true,
+          sub: `google-sub-android-${googleSubCounter}`,
+          email: `android${googleSubCounter}@example.com`,
+          name: `کاربر اندروید ${googleSubCounter}`
+        })
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    throw new Error('Unexpected fetch: ' + url);
+  };
+
+  const runAndroidLoginToCode = async (ip = '198.51.100.1') => {
+    const startRes = await worker.fetch(
+      new Request('https://darayi.example/api/auth/google/start?app=android', {
+        method: 'GET',
+        headers: { 'cf-connecting-ip': ip }
+      }),
+      env
+    );
+    assert.equal(startRes.status, 302);
+    assert.match(startRes.headers.get('cache-control') || '', /no-store/i);
+    const googleUrl = new URL(startRes.headers.get('location'));
+    const state = googleUrl.searchParams.get('state');
+    assert.ok(state && state.includes('.'));
+    assert.equal(extractCookieValue(startRes, 'oauth_state'), state);
+
+    const cbRes = await worker.fetch(
+      new Request(`https://darayi.example/api/auth/google/callback?code=g_code_${googleSubCounter}&state=${encodeURIComponent(state)}`, {
+        method: 'GET',
+        headers: { 'cf-connecting-ip': ip, cookie: `oauth_state=${state}` }
+      }),
+      env
+    );
+    assert.equal(cbRes.status, 302);
+    assert.match(cbRes.headers.get('cache-control') || '', /no-store/i);
+    assert.equal(cbRes.headers.get('referrer-policy'), 'no-referrer');
+    assert.equal(extractCookieValue(cbRes, 'sid'), null, 'Android callback must NOT set sid cookie in Custom Tab');
+    assert.equal(extractCookieValue(cbRes, 'oauth_state'), '', 'Android callback must clear oauth_state cookie');
+
+    const appCbUrl = new URL(cbRes.headers.get('location'));
+    assert.equal(appCbUrl.origin, 'https://darayi.example');
+    assert.equal(appCbUrl.pathname, '/auth/app-callback');
+    const code = appCbUrl.searchParams.get('code');
+    assert.ok(code && /^[A-Za-z0-9_-]{43}$/.test(code), `Expected 256-bit base64url code (43 chars), got ${code}`);
+    return { code, state };
+  };
+
+  try {
+    // 1. Android OAuth happy path + D1 SHA-256-only storage + concurrent atomic exchange
+    const { code: code1 } = await runAndroidLoginToCode('198.51.100.10');
+    const code1Hash = await sha256Hex(code1);
+    const storedRow = db.prepare('SELECT * FROM app_auth_codes WHERE code_hash=?').get(code1Hash);
+    assert.ok(storedRow, 'SHA-256 hash of 256-bit code must be stored in app_auth_codes');
+    assert.equal(storedRow.consumed_at, null);
+    assert.ok(storedRow.expires_at - storedRow.created_at <= 60 && storedRow.expires_at - storedRow.created_at > 0, 'Code TTL must be <= 60 seconds');
+    assert.equal(JSON.stringify(storedRow).includes(code1), false, 'Raw code must NEVER be stored in D1');
+
+    // Concurrent exchange: 8 parallel requests with the exact same code -> strictly 1 succeeds, 7 fail with 401
+    const concurrentResponses = await Promise.all(
+      Array.from({ length: 8 }, (_, idx) =>
+        worker.fetch(
+          new Request('https://darayi.example/api/auth/app/exchange', {
+            method: 'POST',
+            headers: {
+              'content-type': 'application/json',
+              'cf-connecting-ip': `198.51.100.${20 + idx}`
+            },
+            body: JSON.stringify({ code: code1 })
+          }),
+          env
+        )
+      )
+    );
+    const statuses = concurrentResponses.map((r) => r.status).sort((a, b) => a - b);
+    assert.deepEqual(statuses, [200, 401, 401, 401, 401, 401, 401, 401], `Expected exactly one 200 and seven 401s, got ${statuses}`);
+
+    const winnerRes = concurrentResponses.find((r) => r.status === 200);
+    assert.match(winnerRes.headers.get('cache-control') || '', /no-store/i);
+    assert.equal(winnerRes.headers.get('cdn-cache-control'), 'no-store');
+    const winnerBody = await winnerRes.json();
+    assert.equal(winnerBody.ok, true);
+    assert.ok(winnerBody.token && winnerBody.token.split('.').length === 3);
+    assert.equal(winnerBody.user.email, 'android1@example.com');
+
+    // Verify encrypted token payload was scrubbed after consumption
+    const postConsumeRow = db.prepare('SELECT consumed_at, token_enc FROM app_auth_codes WHERE code_hash=?').get(code1Hash);
+    assert.ok(Number(postConsumeRow.consumed_at) > 0);
+    assert.equal(postConsumeRow.token_enc, '');
+
+    // Replay / reuse of already-consumed code MUST fail with 401
+    const replayRes = await worker.fetch(
+      new Request('https://darayi.example/api/auth/app/exchange', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'cf-connecting-ip': '198.51.100.50' },
+        body: JSON.stringify({ code: code1 })
+      }),
+      env
+    );
+    assert.equal(replayRes.status, 401);
+
+    // Returned Bearer token authenticates /api/me
+    const meRes = await worker.fetch(
+      new Request('https://darayi.example/api/me', {
+        method: 'GET',
+        headers: { authorization: `Bearer ${winnerBody.token}` }
+      }),
+      env
+    );
+    assert.equal(meRes.status, 200);
+    assert.equal((await meRes.json()).user.email, 'android1@example.com');
+
+    // 2. Expired code (>60s) is rejected with 401
+    const { code: codeExp } = await runAndroidLoginToCode('198.51.100.11');
+    const codeExpHash = await sha256Hex(codeExp);
+    db.prepare('UPDATE app_auth_codes SET expires_at = created_at - 1 WHERE code_hash=?').run(codeExpHash);
+    const expRes = await worker.fetch(
+      new Request('https://darayi.example/api/auth/app/exchange', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'cf-connecting-ip': '198.51.100.51' },
+        body: JSON.stringify({ code: codeExp })
+      }),
+      env
+    );
+    assert.equal(expRes.status, 401);
+
+    // 3. Tampered TTL (>60s in DB) is also rejected by <= 60s enforcement
+    const { code: codeLongTtl } = await runAndroidLoginToCode('198.51.100.12');
+    const codeLongTtlHash = await sha256Hex(codeLongTtl);
+    db.prepare('UPDATE app_auth_codes SET expires_at = created_at + 120 WHERE code_hash=?').run(codeLongTtlHash);
+    const longTtlRes = await worker.fetch(
+      new Request('https://darayi.example/api/auth/app/exchange', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'cf-connecting-ip': '198.51.100.52' },
+        body: JSON.stringify({ code: codeLongTtl })
+      }),
+      env
+    );
+    assert.equal(longTtlRes.status, 401);
+
+    // 4. Session revoked/deleted before exchange -> exchange MUST reject with 401 and deliver NO token
+    const { code: codeRevoked } = await runAndroidLoginToCode('198.51.100.13');
+    const codeRevokedHash = await sha256Hex(codeRevoked);
+    const revRow = db.prepare('SELECT session_id_hash FROM app_auth_codes WHERE code_hash=?').get(codeRevokedHash);
+    db.prepare('DELETE FROM sessions WHERE id_hash=?').run(revRow.session_id_hash);
+    const revokedRes = await worker.fetch(
+      new Request('https://darayi.example/api/auth/app/exchange', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'cf-connecting-ip': '198.51.100.53' },
+        body: JSON.stringify({ code: codeRevoked })
+      }),
+      env
+    );
+    assert.equal(revokedRes.status, 401);
+    const revokedJson = await revokedRes.json();
+    assert.equal(revokedJson.token, undefined);
+
+    // 5. Session expired in D1 before exchange -> exchange MUST reject with 401 and deliver NO token
+    const { code: codeSessExp } = await runAndroidLoginToCode('198.51.100.14');
+    const codeSessExpHash = await sha256Hex(codeSessExp);
+    const sessExpRow = db.prepare('SELECT session_id_hash FROM app_auth_codes WHERE code_hash=?').get(codeSessExpHash);
+    db.prepare('UPDATE sessions SET expires_at = ? WHERE id_hash=?').run(Math.floor(Date.now() / 1000) - 10, sessExpRow.session_id_hash);
+    const sessExpRes = await worker.fetch(
+      new Request('https://darayi.example/api/auth/app/exchange', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'cf-connecting-ip': '198.51.100.54' },
+        body: JSON.stringify({ code: codeSessExp })
+      }),
+      env
+    );
+    assert.equal(sessExpRes.status, 401);
+    assert.equal((await sessExpRes.json()).token, undefined);
+
+    // 6. User suspended before exchange -> exchange MUST reject with 403 and delete session
+    const { code: codeSusp } = await runAndroidLoginToCode('198.51.100.15');
+    const codeSuspHash = await sha256Hex(codeSusp);
+    const suspRow = db.prepare('SELECT user_id, session_id_hash FROM app_auth_codes WHERE code_hash=?').get(codeSuspHash);
+    db.prepare("INSERT OR REPLACE INTO kv(k,v,updated_at) VALUES('suspended_users',?,?)").run(JSON.stringify([suspRow.user_id]), Math.floor(Date.now() / 1000));
+    const suspRes = await worker.fetch(
+      new Request('https://darayi.example/api/auth/app/exchange', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'cf-connecting-ip': '198.51.100.55' },
+        body: JSON.stringify({ code: codeSusp })
+      }),
+      env
+    );
+    assert.equal(suspRes.status, 403);
+    assert.equal((await suspRes.json()).token, undefined);
+    assert.equal(db.prepare('SELECT COUNT(*) AS c FROM sessions WHERE id_hash=?').get(suspRow.session_id_hash).c, 0);
+
+    // 7. Tampered OAuth state signature is rejected and Google denied error redirects cleanly to /auth/app-callback?error=denied
+    const startAndroid = await worker.fetch(
+      new Request('https://darayi.example/api/auth/google/start?app=android', {
+        method: 'GET',
+        headers: { 'cf-connecting-ip': '198.51.100.16' }
+      }),
+      env
+    );
+    const validAndroidState = new URL(startAndroid.headers.get('location')).searchParams.get('state');
+    const tamperedState = validAndroidState.slice(0, -4) + 'AAAA';
+    const tamperedRes = await worker.fetch(
+      new Request(`https://darayi.example/api/auth/google/callback?code=g_bad&state=${encodeURIComponent(tamperedState)}`, {
+        method: 'GET',
+        headers: { 'cf-connecting-ip': '198.51.100.16', cookie: `oauth_state=${tamperedState}` }
+      }),
+      env
+    );
+    assert.equal(tamperedRes.status, 302);
+    assert.equal(tamperedRes.headers.get('location'), '/?auth_error=invalid');
+
+    const deniedRes = await worker.fetch(
+      new Request(`https://darayi.example/api/auth/google/callback?error=access_denied&state=${encodeURIComponent(validAndroidState)}`, {
+        method: 'GET',
+        headers: { 'cf-connecting-ip': '198.51.100.16', cookie: `oauth_state=${validAndroidState}` }
+      }),
+      env
+    );
+    assert.equal(deniedRes.status, 302);
+    assert.equal(deniedRes.headers.get('location'), 'https://darayi.example/auth/app-callback?error=denied');
+
+    // 8. Verify no sensitive code or session token was ever written to logs
+    const combinedLogs = loggedMessages.join('\n');
+    assert.equal(combinedLogs.includes(code1), false, 'One-time code must never be logged');
+    assert.equal(combinedLogs.includes(winnerBody.token), false, 'Session token must never be logged');
+  } finally {
+    globalThis.fetch = origFetch;
+    console.log = origLog;
+    console.error = origErr;
+  }
+});
+
+test('Android /auth/app-callback, /.well-known/assetlinks.json, D1-primary rate limiting across isolates, and migration 005 cleanup work securely', async () => {
+  __resetWorkerStateForTests();
+  const db = new DatabaseSync(':memory:');
+  db.exec(fs.readFileSync(new URL('./migrations/004_schema_reconcile.sql', import.meta.url), 'utf8'));
+  const mig005 = fs.readFileSync(new URL('./migrations/005_android_app_auth.sql', import.meta.url), 'utf8');
+  assert.doesNotThrow(() => db.exec(mig005));
+  assert.doesNotThrow(() => db.exec(mig005), '005_android_app_auth.sql must be idempotent');
+  const { DB } = createSqliteD1Wrapper(db);
+
+  const fp1Lower = '11:22:33:44:55:66:77:88:99:aa:bb:cc:dd:ee:ff:00:11:22:33:44:55:66:77:88:99:aa:bb:cc:dd:ee:ff:00';
+  const fp2Compact = 'AABBCCDDEEFF00112233445566778899AABBCCDDEEFF00112233445566778899';
+  const env = {
+    DB,
+    APP_URL: 'https://darayi.example',
+    AUTH_SECRET: 'test-auth-secret-key-minimum-32-chars!!',
+    ANDROID_PACKAGE_NAME: 'ir.daraeiman.app',
+    ANDROID_SHA256_CERT_FINGERPRINTS: `${fp1Lower}, ${fp2Compact}, invalid-fp`
+  };
+
+  // 1. /.well-known/assetlinks.json returns valid Digital Asset Links JSON from env
+  const alRes = await worker.fetch(new Request('https://darayi.example/.well-known/assetlinks.json', { method: 'GET' }), env);
+  assert.equal(alRes.status, 200);
+  assert.match(alRes.headers.get('content-type') || '', /application\/json/i);
+  const alJson = await alRes.json();
+  assert.equal(Array.isArray(alJson), true);
+  assert.equal(alJson.length, 1);
+  assert.deepEqual(alJson[0].relation, ['delegate_permission/common.handle_all_urls']);
+  assert.equal(alJson[0].target.namespace, 'android_app');
+  assert.equal(alJson[0].target.package_name, 'ir.daraeiman.app');
+  assert.deepEqual(alJson[0].target.sha256_cert_fingerprints, [
+    fp1Lower.toUpperCase(),
+    'AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99'
+  ]);
+
+  // Unconfigured assetlinks returns 503 with no-store (never fake fingerprints)
+  const alUnconf = await worker.fetch(new Request('https://darayi.example/.well-known/assetlinks.json', { method: 'GET' }), { DB });
+  assert.equal(alUnconf.status, 503);
+  assert.match(alUnconf.headers.get('cache-control') || '', /no-store/i);
+
+  // 2. /auth/app-callback validates inputs, enforces no-store & no-referrer & strict CSP, and prevents XSS
+  const validCode = 'a'.repeat(43);
+  const cbOk = await worker.fetch(
+    new Request(`https://darayi.example/auth/app-callback?code=${validCode}`, {
+      method: 'GET',
+      headers: { 'cf-connecting-ip': '203.0.113.70' }
+    }),
+    env
+  );
+  assert.equal(cbOk.status, 200);
+  assert.match(cbOk.headers.get('cache-control') || '', /no-store/i);
+  assert.equal(cbOk.headers.get('referrer-policy'), 'no-referrer');
+  assert.equal(cbOk.headers.get('x-robots-tag'), 'noindex, nofollow');
+  assert.match(cbOk.headers.get('content-security-policy') || '', /default-src 'none'/);
+  const cbOkHtml = await cbOk.text();
+  assert.ok(cbOkHtml.includes(`intent://darayi.example/auth/app-callback?code=${validCode}#Intent;scheme=https;package=ir.daraeiman.app;end`));
+
+  const cbXss = await worker.fetch(
+    new Request('https://darayi.example/auth/app-callback?error=%3Cscript%3Ealert(1)%3C/script%3E', {
+      method: 'GET',
+      headers: { 'cf-connecting-ip': '203.0.113.70' }
+    }),
+    env
+  );
+  assert.equal(cbXss.status, 200);
+  const cbXssHtml = await cbXss.text();
+  assert.equal(cbXssHtml.includes('<script>'), false, 'Error parameter must never be reflected into HTML');
+
+  const cbInvalid = await worker.fetch(
+    new Request('https://darayi.example/auth/app-callback?code=short', {
+      method: 'GET',
+      headers: { 'cf-connecting-ip': '203.0.113.70' }
+    }),
+    env
+  );
+  assert.equal(cbInvalid.status, 400);
+
+  // 3. D1-primary rate limiting persists across Isolate resets (does NOT rely on in-memory Map as primary guard)
+  const rlIp = '203.0.113.88';
+  for (let i = 0; i < 15; i++) {
+    // Wipe in-memory Map before every single request to simulate a brand new Cloudflare Worker Isolate
+    __resetWorkerStateForTests();
+    const res = await worker.fetch(
+      new Request('https://darayi.example/api/auth/app/exchange', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'cf-connecting-ip': rlIp },
+        body: JSON.stringify({ code: 'b'.repeat(43) })
+      }),
+      env
+    );
+    assert.equal(res.status, 401, `Attempt ${i + 1} should reach code check (401), got ${res.status}`);
+  }
+  __resetWorkerStateForTests();
+  const rlBlocked = await worker.fetch(
+    new Request('https://darayi.example/api/auth/app/exchange', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'cf-connecting-ip': rlIp },
+      body: JSON.stringify({ code: 'b'.repeat(43) })
+    }),
+    env
+  );
+  assert.equal(rlBlocked.status, 429, '16th attempt across fresh isolates must be blocked by D1 rate_limits');
+  assert.match(rlBlocked.headers.get('cache-control') || '', /no-store/i);
+
+  // Strict rate limit fails closed (503) if DB is unavailable instead of falling back to memory Map
+  await assert.rejects(
+    async () => rateLimit({}, 'ip:strict_test', 10, 60, true, { strict: true }),
+    (err) => err && err.status === 503
+  );
+
+  // 4. wrangler.toml routes /auth/app-callback and /.well-known/assetlinks.json through Worker first
+  const wrangler = fs.readFileSync(new URL('./wrangler.toml', import.meta.url), 'utf8');
+  assert.ok(wrangler.includes('/auth/app-callback'));
+  assert.ok(wrangler.includes('/.well-known/assetlinks.json'));
+
+  // 5. refreshMeta cleans up expired and old consumed app_auth_codes
+  const now = Math.floor(Date.now() / 1000);
+  db.prepare('INSERT INTO app_auth_codes(code_hash,user_id,session_id_hash,token_enc,expires_at,created_at,consumed_at) VALUES(?,?,?,?,?,?,?)')
+    .run('expired_hash_1', 'u1', 's1', 'enc', now - 10, now - 70, null);
+  db.prepare('INSERT INTO app_auth_codes(code_hash,user_id,session_id_hash,token_enc,expires_at,created_at,consumed_at) VALUES(?,?,?,?,?,?,?)')
+    .run('fresh_hash_1', 'u1', 's1', 'enc', now + 50, now, null);
+  await refreshMeta({ DB });
+  const remaining = db.prepare('SELECT code_hash FROM app_auth_codes').all().map((r) => r.code_hash);
+  assert.deepEqual(remaining, ['fresh_hash_1']);
+});
+
 
 
 

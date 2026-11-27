@@ -22,7 +22,7 @@
  * ============================================================================
  */
 import { NERKHARA_MAP, BONBAST_MAP, parseBonbastPayload, preservePricePrecision, DOMESTIC_META, ALL_DOMESTIC_IDS, D1_HISTORY_ASSET_IDS, KV_SNAPSHOT_KEY, KV_SNAPSHOT_VERSION, parseUtcTimestamp, isTehranMarketOpen, getStaleThresholdSec, isPriceItemStale, normalizeCandleOpenTimeSec, parseBinanceKlineEntry, buildHistoryMetadata, resolveCryptoIconByAssetId, filterIsolatedHistorySpikes, pruneStaleCryptoItems, setBoundedMapEntry } from './modules/market-core.js';
-import { enc, SEC_HEADERS, PROD_CSP, buildHtmlCsp, b64u, b64uDec, teq, sha256, hmacB64u, createMemoryRateLimiter, cleanEmail, isEmail, okPass, normCode, getAdminEmails, getPrimaryAdminEmail, isEmailAdmin, getConfiguredAdminPassword, getAdminSecret, PBKDF2_DEFAULT, iterOf, pbkdf2, parsePbkdf2Hash, hashPassword, verifyPassword, isSafePublicUrl, cleanData, validateTransactions } from './modules/security.js';
+import { enc, SEC_HEADERS, PROD_CSP, buildHtmlCsp, b64u, b64uDec, teq, sha256, sha256Hex, hmacB64u, isValidAndroidPackageName, parseAndroidCertFingerprints, buildAndroidAssetLinks, isValidAppExchangeCode, createSignedOAuthState, verifySignedOAuthState, encryptAppExchangeToken, decryptAppExchangeToken, createMemoryRateLimiter, cleanEmail, isEmail, okPass, normCode, getAdminEmails, getPrimaryAdminEmail, isEmailAdmin, getConfiguredAdminPassword, getAdminSecret, PBKDF2_DEFAULT, iterOf, pbkdf2, parsePbkdf2Hash, hashPassword, verifyPassword, isSafePublicUrl, cleanData, validateTransactions } from './modules/security.js';
 import { buildLocalCryptoIconsMap } from './modules/local-icons.js';
 export { cleanData, validateTransactions, isSafePublicUrl, hashPassword, verifyPassword, normCode, getAdminEmails, getPrimaryAdminEmail, isEmailAdmin, parseBonbastPayload, getAdminSecret };
 
@@ -201,6 +201,7 @@ let inMemoryPrimaryAdminLoaded = false;
 let inMemorySecondaryAdmins = null;
 let inMemorySecondaryAdminsTime = 0;
 let adminRolesTableEnsured = false;
+let appAuthCodesTableEnsured = false;
 let schemaMigrationsEnsured = false;
 const sessionUserCache = new Map();
 const userDataCache = new Map();
@@ -264,6 +265,7 @@ for (const id of Object.keys(DOMESTIC_EXTRA)) NON_CRYPTO.add(id);
 for (const id of Object.keys(IRAN_MARKET_MAP)) NON_CRYPTO.add(id);
 
 const SESSION_S = 30 * 86400;
+const APP_AUTH_CODE_TTL_S = 60;
 const RANGES = { '1H': 3600, '1D': 86400, '3D': 259200, '1W': 604800, '1M': 2592000, '1Y': 31536000 };
 
 const nowS = () => Math.floor(Date.now() / 1000);
@@ -300,9 +302,10 @@ const REQUIRED_SCHEMA_COLUMNS = {
   rate_limits: ['k', 'count', 'reset_at'],
   mail_deliveries: ['delivery_id', 'status', 'updated_at'],
   admin_roles: ['user_id', 'email', 'role', 'granted_by', 'created_at'],
-  schema_migrations: ['version', 'name', 'applied_at', 'status', 'details']
+  schema_migrations: ['version', 'name', 'applied_at', 'status', 'details'],
+  app_auth_codes: ['code_hash', 'user_id', 'session_id_hash', 'token_enc', 'expires_at', 'created_at', 'consumed_at']
 };
-const CURRENT_SCHEMA_FINGERPRINT = 'v4_17t_9i_64c';
+const CURRENT_SCHEMA_FINGERPRINT = 'v5_18t_11i_71c';
 
 async function getTableColumnsSet(env, tableName, errors = null) {
   if (!env || !env.DB || !/^[a-zA-Z0-9_]+$/.test(tableName)) return new Set();
@@ -377,8 +380,29 @@ async function executeRateLimitDbUpsert(env, key, resetAt, now) {
   }
 }
 
-export async function rateLimit(env, key, limit, windowS, persistDb = false) {
+export async function rateLimit(env, key, limit, windowS, persistDb = false, opts = {}) {
   const now = nowS();
+  const strictDb = Boolean(opts && opts.strict);
+  if (strictDb) {
+    if (!env || !env.DB) {
+      throw new HttpError(503, 'دیتابیس برای بررسی محدودیت نرخ درخواست‌ها در دسترس نیست.');
+    }
+    const resetAt = now + windowS;
+    let row;
+    try {
+      row = await executeRateLimitDbUpsert(env, key, resetAt, now);
+    } catch (e) {
+      if (e instanceof HttpError) throw e;
+      throw new HttpError(503, 'خطا در بررسی محدودیت نرخ درخواست‌ها.');
+    }
+    const dbCount = Number(row?.count) || 1;
+    const dbResetAt = Number(row?.reset_at) || resetAt;
+    memRateLimiter.sync(key, dbCount, dbResetAt);
+    if (dbCount > limit) {
+      throw new HttpError(429, 'تعداد درخواست‌ها زیاد است؛ کمی بعد دوباره تلاش کن.');
+    }
+    return;
+  }
   const mem = memRateLimiter.check(key, limit, windowS, now);
   if (!mem.allowed) {
     throw new HttpError(429, 'تعداد درخواست‌ها زیاد است؛ کمی بعد دوباره تلاش کن.');
@@ -812,7 +836,7 @@ async function sessionCookie(env, url, uid, userMeta = {}) {
     },
     exp: Math.min(created + SESSION_CACHE_TTL_S, exp)
   });
-  return { cookie: `sid=${encodeURIComponent(token)}; ${cookieOpts(url, SESSION_S)}`, token };
+  return { cookie: `sid=${encodeURIComponent(token)}; ${cookieOpts(url, SESSION_S)}`, token, sidHash: h, expiresAt: exp };
 }
 async function upsertUser(env, { email, name, sub }) {
   email = email.toLowerCase();
@@ -1205,29 +1229,126 @@ async function resetFinish(req, env, url) {
   const sess = await sessionCookie(env, url, u.id, userObj);
   return json({ ok: true, user: userObj, token: sess.token }, 200, { 'set-cookie': sess.cookie });
 }
-async function googleStart(env, url) {
-  getAuthSecret(env);
-  if (!env.GOOGLE_CLIENT_ID || !env.GOOGLE_CLIENT_SECRET || !env.DB) {
+async function ensureAppAuthCodesTable(env) {
+  if (!env || !env.DB) throw new HttpError(503, 'دیتابیس در دسترس نیست.');
+  if (appAuthCodesTableEnsured) return;
+  await env.DB.prepare('CREATE TABLE IF NOT EXISTS app_auth_codes (code_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL, session_id_hash TEXT NOT NULL, token_enc TEXT NOT NULL, expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL DEFAULT 0, consumed_at INTEGER)').run();
+  await env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_app_auth_codes_expires ON app_auth_codes(expires_at)').run();
+  await env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_app_auth_codes_user ON app_auth_codes(user_id)').run();
+  appAuthCodesTableEnsured = true;
+}
+
+const APP_AUTH_ERROR_MESSAGES = {
+  denied: 'ورود با حساب گوگل لغو شد یا دسترسی تأیید نشد.',
+  google_not_configured: 'ورود با گوگل روی سرور پیکربندی نشده است.',
+  state: 'نشست ورود منقضی شده است؛ لطفاً دوباره از داخل اپلیکیشن تلاش کنید.',
+  token: 'تأیید ورود با گوگل ناموفق بود؛ لطفاً دوباره تلاش کنید.',
+  claims: 'اطلاعات حساب گوگل معتبر نبود.',
+  invalid: 'درخواست ورود نامعتبر است؛ لطفاً دوباره تلاش کنید.'
+};
+
+function getAppCallbackBaseUrl(env, url) {
+  const base = (env && typeof env.APP_URL === 'string' && env.APP_URL.trim()) ? env.APP_URL.trim().replace(/\/+$/, '') : url.origin;
+  return `${base}/auth/app-callback`;
+}
+
+async function googleStart(env, url, req) {
+  const secret = getAuthSecret(env);
+  const rawApp = (url.searchParams.get('app') || '').trim().toLowerCase();
+  if (rawApp && rawApp !== 'android') {
     return new Response(null, {
       status: 302,
-      headers: { location: '/?auth_error=google_not_configured', 'cache-control': 'no-store' }
+      headers: {
+        location: '/?auth_error=invalid',
+        'cache-control': 'no-store, no-cache, private, must-revalidate',
+        'referrer-policy': 'no-referrer'
+      }
     });
   }
-  const state = rand(24), verifier = rand(48);
-  await env.DB.prepare('INSERT INTO oauth_states(state_hash,verifier,expires_at) VALUES(?,?,?)').bind(await sha256(state), verifier, nowS() + 600).run();
+  const flow = rawApp === 'android' ? 'android' : 'web';
+  if (!env.GOOGLE_CLIENT_ID || !env.GOOGLE_CLIENT_SECRET || !env.DB) {
+    const loc = flow === 'android'
+      ? `${getAppCallbackBaseUrl(env, url)}?error=google_not_configured`
+      : '/?auth_error=google_not_configured';
+    return new Response(null, {
+      status: 302,
+      headers: {
+        location: loc,
+        'cache-control': 'no-store, no-cache, private, must-revalidate',
+        'referrer-policy': 'no-referrer'
+      }
+    });
+  }
+  if (req) {
+    await rateLimit(env, `ip:google_start:${clientIp(req)}`, 25, 900, true, { strict: true });
+  }
+  const now = nowS();
+  const state = await createSignedOAuthState(secret, flow, 600, now);
+  const verifier = rand(48);
+  await env.DB.prepare('INSERT INTO oauth_states(state_hash,verifier,expires_at) VALUES(?,?,?)').bind(await sha256(state), verifier, now + 600).run();
   const challenge = b64u(await crypto.subtle.digest('SHA-256', enc.encode(verifier)));
-  const q = new URLSearchParams({ client_id: env.GOOGLE_CLIENT_ID, redirect_uri: `${env.APP_URL || url.origin}/api/auth/google/callback`, response_type: 'code', scope: 'openid email profile', state, code_challenge: challenge, code_challenge_method: 'S256', prompt: 'select_account' });
-  return new Response(null, { status: 302, headers: { location: 'https://accounts.google.com/o/oauth2/v2/auth?' + q, 'cache-control': 'no-store', 'set-cookie': `oauth_state=${state}; ${cookieOpts(url,600)}` } });
+  const q = new URLSearchParams({
+    client_id: env.GOOGLE_CLIENT_ID,
+    redirect_uri: `${env.APP_URL || url.origin}/api/auth/google/callback`,
+    response_type: 'code',
+    scope: 'openid email profile',
+    state,
+    code_challenge: challenge,
+    code_challenge_method: 'S256',
+    prompt: 'select_account'
+  });
+  return new Response(null, {
+    status: 302,
+    headers: {
+      location: 'https://accounts.google.com/o/oauth2/v2/auth?' + q,
+      'cache-control': 'no-store, no-cache, private, must-revalidate',
+      'referrer-policy': 'no-referrer',
+      'set-cookie': `oauth_state=${state}; ${cookieOpts(url, 600)}`
+    }
+  });
 }
+
 function decodeJwt(t) { const p = t.split('.')[1]; const bin = atob(p.replace(/-/g, '+').replace(/_/g, '/')); return JSON.parse(new TextDecoder().decode(Uint8Array.from(bin, (c) => c.charCodeAt(0)))); }
+
 async function googleCallback(env, url, req) {
-  getAuthSecret(env);
-  const fail = (code) => new Response(null, { status: 302, headers: { location: `/?auth_error=${code}`, 'cache-control': 'no-store' } });
-  if (url.searchParams.get('error')) return fail('denied');
+  const secret = getAuthSecret(env);
+  if (env && env.DB) {
+    await rateLimit(env, `ip:google_cb:${clientIp(req)}`, 30, 900, true, { strict: true });
+  }
+  const code = url.searchParams.get('code');
+  const state = url.searchParams.get('state');
+  const now = nowS();
+  const parsedState = state ? await verifySignedOAuthState(secret, state, now) : null;
+  const isAndroid = parsedState?.flow === 'android';
+
+  const fail = (errCode) => {
+    const safeCode = Object.prototype.hasOwnProperty.call(APP_AUTH_ERROR_MESSAGES, errCode) ? errCode : 'invalid';
+    const loc = isAndroid
+      ? `${getAppCallbackBaseUrl(env, url)}?error=${encodeURIComponent(safeCode)}`
+      : `/?auth_error=${encodeURIComponent(safeCode)}`;
+    const res = new Response(null, {
+      status: 302,
+      headers: {
+        location: loc,
+        'cache-control': 'no-store, no-cache, private, must-revalidate',
+        'referrer-policy': 'no-referrer'
+      }
+    });
+    res.headers.append('set-cookie', `oauth_state=; ${cookieOpts(url, 0)}`);
+    return res;
+  };
+
+  if (url.searchParams.get('error')) {
+    if (env.DB && state && parsedState && teq(getCookie(req, 'oauth_state'), state)) {
+      try {
+        await env.DB.prepare('DELETE FROM oauth_states WHERE state_hash=?').bind(await sha256(state)).run();
+      } catch {}
+    }
+    return fail('denied');
+  }
   if (!env.DB) return fail('invalid');
-  const code = url.searchParams.get('code'), state = url.searchParams.get('state');
-  if (!code || !state || !teq(getCookie(req, 'oauth_state'), state)) return fail('invalid');
-  const st = await env.DB.prepare('DELETE FROM oauth_states WHERE state_hash=? AND expires_at>? RETURNING verifier').bind(await sha256(state), nowS()).first();
+  if (!code || !state || !parsedState || !teq(getCookie(req, 'oauth_state'), state)) return fail('invalid');
+  const st = await env.DB.prepare('DELETE FROM oauth_states WHERE state_hash=? AND expires_at>? RETURNING verifier').bind(await sha256(state), now).first();
   if (!st) return fail('state');
   const redirect = `${env.APP_URL || url.origin}/api/auth/google/callback`;
   let tr;
@@ -1261,9 +1382,244 @@ async function googleCallback(env, url, req) {
   }
   if (suspended) return fail('denied');
   const sess = await sessionCookie(env, url, uid, { email: claims.email, name: claims.name, isAdmin: admStatus.isAdmin, isPrimaryAdmin: admStatus.isPrimaryAdmin, adminTier: admStatus.adminTier, role: admStatus.role });
+
+  if (isAndroid) {
+    const rawExchangeCode = rand(32); // 256-bit cryptographic one-time code
+    const codeHash = await sha256Hex(rawExchangeCode);
+    const tokenEnc = await encryptAppExchangeToken(secret, rawExchangeCode, codeHash, sess.token);
+    const createdAt = nowS();
+    const expiresAt = createdAt + APP_AUTH_CODE_TTL_S;
+    const insertCode = () => env.DB.prepare(
+      'INSERT INTO app_auth_codes(code_hash,user_id,session_id_hash,token_enc,expires_at,created_at,consumed_at) VALUES(?,?,?,?,?,?,NULL)'
+    ).bind(codeHash, uid, sess.sidHash, tokenEnc, expiresAt, createdAt).run();
+    try {
+      await insertCode();
+    } catch (err) {
+      if (!/no such table:\s*app_auth_codes/i.test(String(err?.message || ''))) {
+        return fail('invalid');
+      }
+      try {
+        await ensureAppAuthCodesTable(env);
+        await insertCode();
+      } catch {
+        return fail('invalid');
+      }
+    }
+    const response = new Response(null, {
+      status: 302,
+      headers: {
+        location: `${getAppCallbackBaseUrl(env, url)}?code=${encodeURIComponent(rawExchangeCode)}`,
+        'cache-control': 'no-store, no-cache, private, must-revalidate',
+        'referrer-policy': 'no-referrer'
+      }
+    });
+    response.headers.append('set-cookie', `oauth_state=; ${cookieOpts(url, 0)}`);
+    return response;
+  }
+
   const response = new Response(null, { status: 302, headers: { location: `/#login_token=${encodeURIComponent(sess.token)}`, 'set-cookie': sess.cookie, 'cache-control': 'no-store' } });
   response.headers.append('set-cookie', `oauth_state=; ${cookieOpts(url, 0)}`);
   return response;
+}
+
+async function appAuthExchange(req, env) {
+  const secret = getAuthSecret(env);
+  if (!env || !env.DB) {
+    throw new HttpError(503, 'دیتابیس در دسترس نیست.');
+  }
+  await rateLimit(env, `ip:app_exchange:${clientIp(req)}`, 15, 300, true, { strict: true });
+
+  const b = await readJson(req);
+  const rawCode = typeof b.code === 'string' ? b.code.trim() : '';
+  if (!isValidAppExchangeCode(rawCode)) {
+    throw new HttpError(400, 'کد احراز هویت نامعتبر است.');
+  }
+
+  const codeHash = await sha256Hex(rawCode);
+  const now = nowS();
+  let consumed = null;
+  try {
+    consumed = await env.DB.prepare(
+      'UPDATE app_auth_codes SET consumed_at=? WHERE code_hash=? AND consumed_at IS NULL AND expires_at>? AND created_at<=? AND (expires_at - created_at)<=? RETURNING code_hash, user_id, session_id_hash, token_enc, created_at, expires_at'
+    ).bind(now, codeHash, now, now + 5, APP_AUTH_CODE_TTL_S).first();
+  } catch (err) {
+    if (/no such table:\s*app_auth_codes/i.test(String(err?.message || ''))) {
+      throw new HttpError(401, 'کد احراز هویت نامعتبر، منقضی یا قبلاً استفاده شده است.');
+    }
+    throw new HttpError(503, 'خطا در بررسی کد احراز هویت.');
+  }
+
+  if (!consumed) {
+    throw new HttpError(401, 'کد احراز هویت نامعتبر، منقضی یا قبلاً استفاده شده است.');
+  }
+
+  // پاک‌سازی فوری محتوای رمزنگاری‌شده پس از مصرف اتمیک کد
+  try {
+    await env.DB.prepare("UPDATE app_auth_codes SET token_enc='' WHERE code_hash=?").bind(codeHash).run();
+  } catch {}
+
+  const sessionIdHash = String(consumed.session_id_hash || '');
+  if (!sessionIdHash || isSessionRevoked(sessionIdHash)) {
+    throw new HttpError(401, 'نشست کاربری معتبر نیست یا باطل شده است.');
+  }
+
+  let sRow = null;
+  try {
+    sRow = await env.DB.prepare(
+      'SELECT s.id_hash, s.user_id, s.expires_at, u.id, u.email, u.name FROM sessions s INNER JOIN users u ON u.id = s.user_id WHERE s.id_hash=? AND s.user_id=? AND s.expires_at>? LIMIT 1'
+    ).bind(sessionIdHash, consumed.user_id, now).first();
+  } catch {
+    throw new HttpError(503, 'خطا در بررسی اعتبار نشست.');
+  }
+
+  if (!sRow || !sRow.id || !sRow.email) {
+    markSessionRevoked(sessionIdHash);
+    sessionUserCache.delete(sessionIdHash);
+    throw new HttpError(401, 'نشست کاربری معتبر نیست یا باطل شده است.');
+  }
+
+  if (await isUserSuspended(env, sRow.id, sRow.email, true)) {
+    markSessionRevoked(sessionIdHash);
+    sessionUserCache.delete(sessionIdHash);
+    try {
+      await env.DB.prepare('DELETE FROM sessions WHERE id_hash=?').bind(sessionIdHash).run();
+    } catch {}
+    throw new HttpError(403, 'حساب کاربری شما مسدود شده است.');
+  }
+
+  const token = await decryptAppExchangeToken(secret, rawCode, codeHash, consumed.token_enc);
+  if (!token) {
+    throw new HttpError(401, 'نشست کاربری معتبر نیست یا باطل شده است.');
+  }
+
+  const verified = await verifySignedToken(env, token);
+  if (
+    !verified ||
+    !verified.sid ||
+    !verified.user ||
+    !teq(await sha256(verified.sid), sessionIdHash) ||
+    String(verified.user.id) !== String(sRow.id) ||
+    cleanEmail(verified.user.email) !== cleanEmail(sRow.email)
+  ) {
+    markSessionRevoked(sessionIdHash);
+    sessionUserCache.delete(sessionIdHash);
+    throw new HttpError(401, 'نشست کاربری معتبر نیست یا باطل شده است.');
+  }
+
+  const admStatus = await resolveAdminStatus(env, sRow.id, sRow.email, true);
+  return json({
+    ok: true,
+    token,
+    expiresAt: Number(sRow.expires_at),
+    user: {
+      id: sRow.id,
+      email: sRow.email,
+      name: sRow.name || sRow.email.split('@')[0],
+      isAdmin: Boolean(admStatus.isAdmin),
+      isPrimaryAdmin: Boolean(admStatus.isPrimaryAdmin),
+      adminTier: admStatus.adminTier || null,
+      role: admStatus.isAdmin ? 'admin' : 'user'
+    }
+  }, 200);
+}
+
+async function appAuthCallbackPage(req, env, url) {
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    return new Response('Method Not Allowed', {
+      status: 405,
+      headers: {
+        ...SEC_HEADERS,
+        allow: 'GET, HEAD',
+        'content-type': 'text/plain; charset=utf-8',
+        'cache-control': 'no-store, no-cache, private, must-revalidate',
+        'referrer-policy': 'no-referrer',
+        'x-frame-options': 'DENY'
+      }
+    });
+  }
+  if (env && env.DB) {
+    await rateLimit(env, `ip:app_callback:${clientIp(req)}`, 30, 300, true, { strict: true });
+  }
+
+  const rawCode = (url.searchParams.get('code') || '').trim();
+  const rawError = (url.searchParams.get('error') || '').trim().toLowerCase();
+  const hasCode = Boolean(rawCode);
+  const validCode = hasCode && isValidAppExchangeCode(rawCode);
+  const hasError = !hasCode && Boolean(rawError);
+
+  let status = 200;
+  let title = 'بازگشت به اپلیکیشن دارایی من';
+  let message = 'ورود با موفقیت انجام شد. اگر اپلیکیشن به‌صورت خودکار باز نشد، روی دکمه زیر بزنید یا به برنامه بازگردید.';
+  let actionHtml = '';
+
+  if (validCode) {
+    const pkg = isValidAndroidPackageName(env?.ANDROID_PACKAGE_NAME) ? env.ANDROID_PACKAGE_NAME.trim() : '';
+    if (pkg) {
+      let targetHost = url.host;
+      if (env && typeof env.APP_URL === 'string' && env.APP_URL.trim()) {
+        try {
+          targetHost = new URL(env.APP_URL.trim()).host;
+        } catch {}
+      }
+      const intentUri = `intent://${targetHost}/auth/app-callback?code=${encodeURIComponent(rawCode)}#Intent;scheme=https;package=${pkg};end`;
+      actionHtml = `<a class="btn" href="${esc(intentUri)}" rel="noreferrer noopener">باز کردن اپلیکیشن دارایی من</a>`;
+    }
+  } else if (hasError) {
+    title = 'ورود تکمیل نشد';
+    message = APP_AUTH_ERROR_MESSAGES[rawError] || APP_AUTH_ERROR_MESSAGES.invalid;
+  } else {
+    status = 400;
+    title = 'درخواست نامعتبر';
+    message = APP_AUTH_ERROR_MESSAGES.invalid;
+  }
+
+  const html = `<!doctype html><html lang="fa" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="no-referrer"><meta name="robots" content="noindex,nofollow"><title>${esc(title)}</title><style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0e1412;color:#f3f5f4;font-family:Tahoma,Arial,sans-serif;padding:24px;box-sizing:border-box}.card{max-width:420px;width:100%;background:#17211d;border:1px solid #263630;border-radius:18px;padding:24px;text-align:center}h1{font-size:18px;margin:0 0 12px}p{font-size:14px;line-height:1.9;color:#b9c7c1;margin:0 0 18px}.btn{display:inline-block;background:#d7ff61;color:#101a16;text-decoration:none;font-weight:700;padding:12px 20px;border-radius:12px;font-size:14px}</style></head><body><main class="card"><h1>${esc(title)}</h1><p>${esc(message)}</p>${actionHtml}</main></body></html>`;
+
+  return new Response(req.method === 'HEAD' ? null : html, {
+    status,
+    headers: {
+      ...SEC_HEADERS,
+      'content-type': 'text/html; charset=utf-8',
+      'cache-control': 'no-store, no-cache, private, must-revalidate',
+      'cdn-cache-control': 'no-store',
+      'cloudflare-cdn-cache-control': 'no-store',
+      'pragma': 'no-cache',
+      'expires': '0',
+      'referrer-policy': 'no-referrer',
+      'x-robots-tag': 'noindex, nofollow',
+      'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+      'x-frame-options': 'DENY'
+    }
+  });
+}
+
+function androidAssetLinksResponse(req, env) {
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    return new Response('Method Not Allowed', {
+      status: 405,
+      headers: {
+        allow: 'GET, HEAD',
+        'content-type': 'text/plain; charset=utf-8',
+        'cache-control': 'no-store',
+        ...SEC_HEADERS
+      }
+    });
+  }
+  const links = buildAndroidAssetLinks(env);
+  if (!links.configured) {
+    return json({ error: 'تنظیمات Android App Links روی سرور کامل نیست.' }, 503, {
+      'cache-control': 'no-store, no-cache, private, must-revalidate'
+    });
+  }
+  const body = req.method === 'HEAD' ? null : JSON.stringify(links.statements);
+  return new Response(body, {
+    status: 200,
+    headers: {
+      'content-type': 'application/json; charset=utf-8',
+      'cache-control': 'public, max-age=300',
+      ...SEC_HEADERS
+    }
+  });
 }
 
 // ---------- داده‌های کاربر و مدیریت سبد ----------
@@ -4157,7 +4513,7 @@ export async function ensureDatabaseMigrations(env, opts = {}) {
       missingColumns: [],
       missingIndexes: [],
       rateLimitSchemaMode,
-      appliedMigrations: ['001_fix', '002_admin_roles', '003_legacy_columns', '004_schema_reconcile']
+      appliedMigrations: ['001_fix', '002_admin_roles', '003_legacy_columns', '004_schema_reconcile', '005_android_app_auth']
     };
   }
 
@@ -4165,7 +4521,7 @@ export async function ensureDatabaseMigrations(env, opts = {}) {
   if (!force) {
     try {
       const migRow = await env.DB.prepare(
-        "SELECT version, status, details FROM schema_migrations WHERE version = '004_schema_reconcile' LIMIT 1"
+        "SELECT version, status, details FROM schema_migrations WHERE version = '005_android_app_auth' LIMIT 1"
       ).first();
       if (migRow && migRow.status === 'applied' && migRow.details) {
         const parsed = JSON.parse(migRow.details);
@@ -4175,6 +4531,7 @@ export async function ensureDatabaseMigrations(env, opts = {}) {
           }
           schemaMigrationsEnsured = true;
           adminRolesTableEnsured = true;
+          appAuthCodesTableEnsured = true;
           return {
             ok: true,
             healthy: true,
@@ -4186,7 +4543,7 @@ export async function ensureDatabaseMigrations(env, opts = {}) {
             missingColumns: [],
             missingIndexes: [],
             rateLimitSchemaMode,
-            appliedMigrations: ['001_fix', '002_admin_roles', '003_legacy_columns', '004_schema_reconcile']
+            appliedMigrations: ['001_fix', '002_admin_roles', '003_legacy_columns', '004_schema_reconcile', '005_android_app_auth']
           };
         }
       }
@@ -4214,7 +4571,8 @@ export async function ensureDatabaseMigrations(env, opts = {}) {
     'CREATE TABLE IF NOT EXISTS api_keys (key_hash TEXT PRIMARY KEY, label TEXT, active INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL DEFAULT 0)',
     'CREATE TABLE IF NOT EXISTS rate_limits (k TEXT PRIMARY KEY, count INTEGER NOT NULL DEFAULT 0, reset_at INTEGER NOT NULL DEFAULT 0)',
     'CREATE TABLE IF NOT EXISTS mail_deliveries (delivery_id TEXT PRIMARY KEY, status TEXT NOT NULL, updated_at INTEGER NOT NULL DEFAULT 0)',
-    "CREATE TABLE IF NOT EXISTS admin_roles (user_id TEXT PRIMARY KEY, email TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'secondary_admin', granted_by TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL DEFAULT 0)"
+    "CREATE TABLE IF NOT EXISTS admin_roles (user_id TEXT PRIMARY KEY, email TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'secondary_admin', granted_by TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL DEFAULT 0)",
+    'CREATE TABLE IF NOT EXISTS app_auth_codes (code_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL, session_id_hash TEXT NOT NULL, token_enc TEXT NOT NULL, expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL DEFAULT 0, consumed_at INTEGER)'
   ];
 
   for (const sql of tableDdls) {
@@ -4242,7 +4600,8 @@ export async function ensureDatabaseMigrations(env, opts = {}) {
     ['rate_limits', [['count', 'INTEGER NOT NULL DEFAULT 0'], ['reset_at', 'INTEGER NOT NULL DEFAULT 0']]],
     ['mail_deliveries', [['status', "TEXT NOT NULL DEFAULT ''"], ['updated_at', 'INTEGER NOT NULL DEFAULT 0']]],
     ['admin_roles', [['email', "TEXT NOT NULL DEFAULT ''"], ['role', "TEXT NOT NULL DEFAULT 'secondary_admin'"], ['granted_by', "TEXT NOT NULL DEFAULT ''"], ['created_at', 'INTEGER NOT NULL DEFAULT 0']]],
-    ['schema_migrations', [['name', "TEXT NOT NULL DEFAULT ''"], ['applied_at', 'INTEGER NOT NULL DEFAULT 0'], ['status', "TEXT NOT NULL DEFAULT 'applied'"], ['details', "TEXT NOT NULL DEFAULT '{}'"]]]
+    ['schema_migrations', [['name', "TEXT NOT NULL DEFAULT ''"], ['applied_at', 'INTEGER NOT NULL DEFAULT 0'], ['status', "TEXT NOT NULL DEFAULT 'applied'"], ['details', "TEXT NOT NULL DEFAULT '{}'"]]],
+    ['app_auth_codes', [['user_id', "TEXT NOT NULL DEFAULT ''"], ['session_id_hash', "TEXT NOT NULL DEFAULT ''"], ['token_enc', "TEXT NOT NULL DEFAULT ''"], ['expires_at', 'INTEGER NOT NULL DEFAULT 0'], ['created_at', 'INTEGER NOT NULL DEFAULT 0'], ['consumed_at', 'INTEGER']]]
   ];
 
   const addedColumns = [];
@@ -4273,7 +4632,9 @@ export async function ensureDatabaseMigrations(env, opts = {}) {
     'CREATE INDEX IF NOT EXISTS idx_alerts_user ON alerts(user_id)',
     'CREATE INDEX IF NOT EXISTS idx_alerts_active ON alerts(triggered_at)',
     'CREATE INDEX IF NOT EXISTS idx_rate_limits_reset ON rate_limits(reset_at)',
-    'CREATE INDEX IF NOT EXISTS idx_admin_roles_email ON admin_roles(email)'
+    'CREATE INDEX IF NOT EXISTS idx_admin_roles_email ON admin_roles(email)',
+    'CREATE INDEX IF NOT EXISTS idx_app_auth_codes_expires ON app_auth_codes(expires_at)',
+    'CREATE INDEX IF NOT EXISTS idx_app_auth_codes_user ON app_auth_codes(user_id)'
   ];
   for (const sql of indexDdls) {
     try {
@@ -4296,6 +4657,11 @@ export async function ensureDatabaseMigrations(env, opts = {}) {
     ['003_legacy_columns', 'Non-destructive legacy column additions for rate_limits, sessions, and alerts', JSON.stringify({ file: '003_legacy_columns.sql', addedColumns, verified: isHealthy })],
     ['004_schema_reconcile', 'Idempotent schema, index, and migration tracking reconciliation', JSON.stringify({
       file: '004_schema_reconcile.sql',
+      verified: isHealthy,
+      destructive: false
+    })],
+    ['005_android_app_auth', 'Android OAuth one-time SHA-256 exchange codes table and indexes', JSON.stringify({
+      file: '005_android_app_auth.sql',
       fingerprint: CURRENT_SCHEMA_FINGERPRINT,
       verified: isHealthy,
       addedColumns,
@@ -4321,6 +4687,7 @@ export async function ensureDatabaseMigrations(env, opts = {}) {
   schemaMigrationsEnsured = finalOk;
   if (finalOk) {
     adminRolesTableEnsured = true;
+    appAuthCodesTableEnsured = true;
   }
   return {
     ok: finalOk,
@@ -4344,7 +4711,8 @@ export async function getDatabaseMigrationStatus(env) {
   const requiredTables = Object.keys(REQUIRED_SCHEMA_COLUMNS);
   const requiredIndexes = [
     'idx_ph2_t', 'idx_sessions_user', 'idx_sessions_expires', 'idx_otp_expires',
-    'idx_oauth_expires', 'idx_alerts_user', 'idx_alerts_active', 'idx_rate_limits_reset', 'idx_admin_roles_email'
+    'idx_oauth_expires', 'idx_alerts_user', 'idx_alerts_active', 'idx_rate_limits_reset',
+    'idx_admin_roles_email', 'idx_app_auth_codes_expires', 'idx_app_auth_codes_user'
   ];
 
   const errors = [];
@@ -4432,6 +4800,7 @@ export async function refreshMeta(env) {
       () => env.DB.prepare('DELETE FROM sessions WHERE expires_at < ?').bind(t).run(),
       () => env.DB.prepare('DELETE FROM otp_codes WHERE expires_at < ?').bind(t).run(),
       () => env.DB.prepare('DELETE FROM oauth_states WHERE expires_at < ?').bind(t).run(),
+      () => env.DB.prepare('DELETE FROM app_auth_codes WHERE expires_at < ? OR (consumed_at IS NOT NULL AND consumed_at < ?)').bind(t, t - 3600).run(),
       async () => {
         try {
           await env.DB.prepare('DELETE FROM rate_limits WHERE reset_at > 0 AND reset_at < ?').bind(t).run();
@@ -4514,6 +4883,7 @@ export function __resetWorkerStateForTests() {
   inMemoryPrimaryAdminLoaded = false;
   inMemorySystemFeeds = null;
   adminRolesTableEnsured = false;
+  appAuthCodesTableEnsured = false;
   schemaMigrationsEnsured = false;
 }
 
@@ -5038,8 +5408,9 @@ async function route(req, env, url, ctx) {
   if (p === '/api/auth/reset/start' && m === 'POST') { await ensureNotMaintenance(); return resetStart(req, env); }
   if (p === '/api/auth/reset/verify' && m === 'POST') { await ensureNotMaintenance(); return resetVerify(req, env); }
   if (p === '/api/auth/reset/finish' && m === 'POST') { await ensureNotMaintenance(); return resetFinish(req, env, url); }
-  if (p === '/api/auth/google/start' && m === 'GET') return googleStart(env, url);
+  if (p === '/api/auth/google/start' && m === 'GET') return googleStart(env, url, req);
   if (p === '/api/auth/google/callback' && m === 'GET') return googleCallback(env, url, req);
+  if (p === '/api/auth/app/exchange' && m === 'POST') return appAuthExchange(req, env);
   if (p === '/api/auth/logout' && m === 'POST') {
     const authHeader = req.headers.get('authorization') || '';
     const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : null;
@@ -5942,13 +6313,13 @@ const MANIFEST = {
     { src: '/icons/icon-maskable-512.png', sizes: '512x512', type: 'image/png', purpose: 'maskable' }
   ]
 };
-const SW_JS = `const V='darayi-shell-v17';
+const SW_JS = `const V='darayi-shell-v18';
 self.addEventListener('install',e=>{self.skipWaiting();e.waitUntil(caches.open(V).then(c=>c.addAll(['/','/manifest.webmanifest','/icons/icon-192.png','/icons/icon-512.png','/coin-face.png','/coin-splash.js'])).catch(()=>{}))});
 self.addEventListener('activate',e=>{e.waitUntil(caches.keys().then(k=>Promise.all(k.filter(x=>x!==V).map(x=>caches.delete(x)))).then(()=>self.clients.claim()))});
 self.addEventListener('message',e=>{if(e.data&&(e.data.type==='SKIP_WAITING'||e.data==='skipWaiting')){self.skipWaiting()}else if(e.data&&e.data.type==='CLEAR_RUNTIME_CACHE'){e.waitUntil(caches.keys().then(k=>Promise.all(k.filter(x=>x.startsWith('darayi-shell-')).map(x=>caches.delete(x)))).catch(()=>{}))}});
 self.addEventListener('fetch',e=>{
   const r=e.request,u=new URL(r.url);
-  if(r.method!=='GET'||u.origin!==location.origin||u.pathname.startsWith('/api/')||u.pathname.startsWith('/v1/'))return;
+  if(r.method!=='GET'||u.origin!==location.origin||u.pathname.startsWith('/api/')||u.pathname.startsWith('/v1/')||u.pathname.startsWith('/auth/')||u.pathname.startsWith('/.well-known/'))return;
   if(r.mode==='navigate'||u.pathname==='/'||u.pathname.endsWith('.html')){
     e.respondWith(fetch(r).then(res=>{if(res&&res.status===200){const c=res.clone();caches.open(V).then(x=>x.put('/',c))}return res}).catch(()=>caches.match('/').then(m=>m||caches.match(r)).then(m=>m||new Response('Offline',{status:503,headers:{'content-type':'text/plain; charset=utf-8'}}))));
     return;
@@ -5986,7 +6357,7 @@ function staticResponse(path) {
   return icon ? new Response(b64bytes(icon), { headers: { 'content-type': 'image/png', 'cache-control': 'public, max-age=604800, immutable' } }) : null;
 }
 
-const SENSITIVE_PRIVATE_PREFIXES = ['/api/auth/', '/api/admin/', '/api/me', '/v1/'];
+const SENSITIVE_PRIVATE_PREFIXES = ['/api/auth/', '/api/admin/', '/api/me', '/v1/', '/auth/'];
 
 function withIsolatedPrivateHeaders(res) {
   if (!res) return res;
@@ -5995,12 +6366,30 @@ function withIsolatedPrivateHeaders(res) {
   h.set('cdn-cache-control', 'no-store');
   h.set('cloudflare-cdn-cache-control', 'no-store');
   h.set('pragma', 'no-cache');
+  h.set('expires', '0');
   return new Response(res.body, { status: res.status, statusText: res.statusText, headers: h });
 }
 
 export default {
   async fetch(req, env, ctx) {
     const url = new URL(req.url);
+
+    // مسیر Verified App Links اندروید
+    if (url.pathname === '/.well-known/assetlinks.json') {
+      return androidAssetLinksResponse(req, env);
+    }
+
+    // مسیر بازگشت امن اپلیکیشن اندروید (با هدرهای no-store و بدون نشت اطلاعات حساس)
+    if (url.pathname === '/auth/app-callback') {
+      try {
+        return withIsolatedPrivateHeaders(await appAuthCallbackPage(req, env, url));
+      } catch (e) {
+        const errRes = (e instanceof HttpError)
+          ? json({ error: e.message }, e.status, { 'referrer-policy': 'no-referrer' })
+          : (console.error('unhandled app-callback error:', e?.name || 'Error'), json({ error: 'خطای داخلی سرور رخ داده است.' }, 500, { 'referrer-policy': 'no-referrer' }));
+        return withIsolatedPrivateHeaders(errRes);
+      }
+    }
 
     // پاسخ‌دهی به فایل‌های استاتیک PWA
     const st = staticResponse(url.pathname);
@@ -6015,7 +6404,7 @@ export default {
       } catch (e) {
         const errRes = (e instanceof HttpError)
           ? json({ error: e.message, ...(e.extra && typeof e.extra === 'object' ? e.extra : {}) }, e.status)
-          : (console.error('unhandled route error:', e && e.stack || e), json({ error: 'خطای داخلی سرور رخ داده است.' }, 500));
+          : (console.error('unhandled route error:', isPrivateRoute ? (e?.name || 'Error') : (e && e.stack || e)), json({ error: 'خطای داخلی سرور رخ داده است.' }, 500));
         return isPrivateRoute ? withIsolatedPrivateHeaders(errRes) : errRes;
       }
     }

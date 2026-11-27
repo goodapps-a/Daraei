@@ -134,3 +134,15 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
   status TEXT NOT NULL DEFAULT 'applied',
   details TEXT NOT NULL DEFAULT '{}'
 );
+
+CREATE TABLE IF NOT EXISTS app_auth_codes (
+  code_hash TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL,
+  session_id_hash TEXT NOT NULL,
+  token_enc TEXT NOT NULL,
+  expires_at INTEGER NOT NULL,
+  created_at INTEGER NOT NULL DEFAULT 0,
+  consumed_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_app_auth_codes_expires ON app_auth_codes(expires_at);
+CREATE INDEX IF NOT EXISTS idx_app_auth_codes_user ON app_auth_codes(user_id);
