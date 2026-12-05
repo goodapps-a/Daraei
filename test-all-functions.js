@@ -4319,6 +4319,847 @@ test('Android /auth/app-callback, /.well-known/assetlinks.json, D1-primary rate 
   assert.deepEqual(remaining, ['fresh_hash_1']);
 });
 
+// ============================================================================
+// End-to-End Tests for Guest Migration (Email & Google), Conflict Resolution,
+// Asset Detail Watchlist Toggle, Featured Picker Save, and Offline Recovery
+// ============================================================================
+
+function createClientHarness({ workerEnv, storage = new Map(), network = { offline: false, failPut: false }, cookies = new Map() }) {
+  const html = fs.readFileSync(new URL('./src/index.html', import.meta.url), 'utf8');
+
+  const sliceBetween = (startMarker, endMarker) => {
+    const s = html.indexOf(startMarker);
+    assert.notEqual(s, -1, `Missing startMarker: ${startMarker}`);
+    const e = html.indexOf(endMarker, s);
+    assert.notEqual(e, -1, `Missing endMarker: ${endMarker}`);
+    return html.slice(s, e);
+  };
+
+  // Minimal DOM element implementation supporting classList, dataset, attributes, listeners, closest, and simple HTML parsing
+  function makeEl(tag = 'div', attrs = {}, parent = null) {
+    const attrMap = new Map(Object.entries(attrs));
+    const listeners = new Map();
+    const children = [];
+    const el = {
+      tagName: tag.toUpperCase(),
+      parentNode: parent,
+      children,
+      style: {},
+      value: attrs.value || '',
+      scrollTop: 0,
+      clientHeight: 300,
+      scrollHeight: 300,
+      textContent: '',
+      _innerHTML: '',
+      get id() { return attrMap.get('id') || ''; },
+      set id(v) { attrMap.set('id', String(v)); },
+      get className() { return attrMap.get('class') || ''; },
+      set className(v) { attrMap.set('class', String(v)); },
+      get innerHTML() { return this._innerHTML; },
+      set innerHTML(v) {
+        this._innerHTML = String(v ?? '');
+        this.children.length = 0;
+        parseInto(this, this._innerHTML);
+      },
+      insertAdjacentHTML(_pos, str) {
+        this._innerHTML += String(str ?? '');
+        parseInto(this, String(str ?? ''));
+      },
+      getAttribute(k) { return attrMap.has(k) ? attrMap.get(k) : null; },
+      setAttribute(k, v) { attrMap.set(k, String(v)); },
+      removeAttribute(k) { attrMap.delete(k); },
+      hasAttribute(k) { return attrMap.has(k); },
+      get dataset() {
+        return new Proxy({}, {
+          get(_t, prop) {
+            const kebab = String(prop).replace(/[A-Z]/g, (m) => '-' + m.toLowerCase());
+            return attrMap.get('data-' + kebab);
+          },
+          set(_t, prop, val) {
+            const kebab = String(prop).replace(/[A-Z]/g, (m) => '-' + m.toLowerCase());
+            attrMap.set('data-' + kebab, String(val));
+            return true;
+          }
+        });
+      },
+      classList: {
+        add(...cls) {
+          const cur = new Set((attrMap.get('class') || '').split(/\s+/).filter(Boolean));
+          for (const c of cls) cur.add(c);
+          attrMap.set('class', [...cur].join(' '));
+        },
+        remove(...cls) {
+          const cur = new Set((attrMap.get('class') || '').split(/\s+/).filter(Boolean));
+          for (const c of cls) cur.delete(c);
+          attrMap.set('class', [...cur].join(' '));
+        },
+        toggle(c, force) {
+          const cur = new Set((attrMap.get('class') || '').split(/\s+/).filter(Boolean));
+          const on = force === undefined ? !cur.has(c) : Boolean(force);
+          if (on) cur.add(c); else cur.delete(c);
+          attrMap.set('class', [...cur].join(' '));
+          return on;
+        },
+        contains(c) {
+          return (attrMap.get('class') || '').split(/\s+/).filter(Boolean).includes(c);
+        }
+      },
+      addEventListener(ev, fn) {
+        if (!listeners.has(ev)) listeners.set(ev, []);
+        listeners.get(ev).push(fn);
+      },
+      dispatchEvent(evObj) {
+        const type = evObj.type;
+        const e = {
+          preventDefault() {},
+          stopPropagation() {},
+          target: el,
+          currentTarget: el,
+          ...evObj
+        };
+        if (type === 'click' && typeof el.onclick === 'function') el.onclick(e);
+        if (type === 'input' && typeof el.oninput === 'function') el.oninput(e);
+        for (const fn of (listeners.get(type) || [])) fn(e);
+        if (el.parentNode && !evObj._noBubble) {
+          el.parentNode.dispatchEvent({ ...e, currentTarget: el.parentNode });
+        }
+      },
+      click() {
+        return this.dispatchEvent({ type: 'click', target: this });
+      },
+      matches(sel) {
+        sel = sel.trim();
+        if (sel.startsWith('#')) return this.id === sel.slice(1);
+        if (sel.startsWith('.')) return this.classList.contains(sel.slice(1));
+        if (sel.startsWith('[') && sel.endsWith(']')) {
+          const inner = sel.slice(1, -1);
+          const eqIdx = inner.indexOf('=');
+          if (eqIdx === -1) return this.hasAttribute(inner);
+          const k = inner.slice(0, eqIdx).trim();
+          const v = inner.slice(eqIdx + 1).trim().replace(/^["']|["']$/g, '');
+          return this.getAttribute(k) === v;
+        }
+        return this.tagName.toLowerCase() === sel.toLowerCase();
+      },
+      closest(sel) {
+        let cur = this;
+        while (cur) {
+          if (cur.matches(sel)) return cur;
+          cur = cur.parentNode;
+        }
+        return null;
+      },
+      querySelectorAll(sel) {
+        const parts = sel.trim().split(/\s+/);
+        const out = [];
+        const walk = (node) => {
+          for (const ch of node.children) {
+            if (parts.length === 1) {
+              if (ch.matches(parts[0])) out.push(ch);
+            } else if (parts.length === 2) {
+              if (ch.matches(parts[1])) {
+                let p = ch.parentNode;
+                while (p) {
+                  if (p.matches(parts[0])) { out.push(ch); break; }
+                  p = p.parentNode;
+                }
+              }
+            }
+            walk(ch);
+          }
+        };
+        walk(this);
+        return out;
+      },
+      querySelector(sel) {
+        return this.querySelectorAll(sel)[0] || null;
+      }
+    };
+    return el;
+  }
+
+  function parseInto(parentEl, rawHtml) {
+    // Parse open/close tags for structural elements needed by modal/list interactions
+    const tokenRe = /<(\/?)(button|article|div|span|input|b|p|small|strong)\b([^>]*)>/gi;
+    const stack = [parentEl];
+    let m;
+    while ((m = tokenRe.exec(rawHtml)) !== null) {
+      const closing = m[1] === '/';
+      const tag = m[2].toLowerCase();
+      const attrStr = m[3] || '';
+      if (closing) {
+        if (stack.length > 1) stack.pop();
+        continue;
+      }
+      const attrs = {};
+      const attrRe = /([a-zA-Z0-9_-]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/g;
+      let am;
+      while ((am = attrRe.exec(attrStr)) !== null) {
+        attrs[am[1]] = am[2] ?? am[3] ?? am[4] ?? '';
+      }
+      const top = stack[stack.length - 1];
+      const child = makeEl(tag, attrs, top);
+      top.children.push(child);
+      const selfClosing = tag === 'input' || attrStr.trim().endsWith('/');
+      if (!selfClosing) stack.push(child);
+    }
+  }
+
+  const root = makeEl('body');
+  const modalBackdrop = makeEl('div', { id: 'modalBackdrop', class: 'modal-backdrop' }, root);
+  const modalBody = makeEl('div', { id: 'modalBody' }, modalBackdrop);
+  const modalTitle = makeEl('div', { id: 'modalTitle' }, modalBackdrop);
+  const homeWatchList = makeEl('div', { id: 'homeWatchList' }, root);
+  const homeWatchCount = makeEl('div', { id: 'homeWatchCount' }, root);
+  const featuredGrid = makeEl('div', { id: 'featuredGrid' }, root);
+  const toastEl = makeEl('div', { id: 'toast' }, root);
+  root.children.push(modalBackdrop, homeWatchList, homeWatchCount, featuredGrid, toastEl);
+  modalBackdrop.children.push(modalTitle, modalBody);
+
+  const localStorageMock = {
+    getItem(k) { return storage.has(k) ? storage.get(k) : null; },
+    setItem(k, v) { storage.set(k, String(v)); },
+    removeItem(k) { storage.delete(k); },
+    clear() { storage.clear(); }
+  };
+
+  const toasts = [];
+  let modalOnClose = null;
+  let activeDetailId = null;
+  const locationObj = { href: 'https://darayi.example/', pathname: '/', search: '', hash: '' };
+  const putCalls = [];
+
+  const syntheticAssets = [
+    { id: 'usd', name: 'دلار آمریکا', en: 'US Dollar', symbol: 'USD', cat: 'currency', icon: '$', price: 85000, change: 1.2, color: '#2ea44f', currency: 'IRT' },
+    { id: 'eur', name: 'یورو', en: 'Euro', symbol: 'EUR', cat: 'currency', icon: '€', price: 92000, change: 0.4, color: '#2563eb', currency: 'IRT' },
+    { id: 'gbp', name: 'پوند انگلیس', en: 'British Pound', symbol: 'GBP', cat: 'currency', icon: '£', price: 108000, change: -0.3, color: '#7c3aed', currency: 'IRT' },
+    { id: 'try', name: 'لیر ترکیه', en: 'Turkish Lira', symbol: 'TRY', cat: 'currency', icon: '₺', price: 2400, change: -0.1, color: '#dc2626', currency: 'IRT' },
+    { id: 'cad', name: 'دلار کانادا', en: 'Canadian Dollar', symbol: 'CAD', cat: 'currency', icon: 'C$', price: 61000, change: 0.2, color: '#ef4444', currency: 'IRT' },
+    { id: 'gold18', name: 'طلای ۱۸ عیار', en: 'Gold 18K', symbol: 'GOLD18', cat: 'gold', icon: 'Au', price: 6500000, change: 2.1, color: '#d97706', currency: 'IRT' },
+    { id: 'coin', name: 'سکه امامی', en: 'Emami Coin', symbol: 'COIN', cat: 'gold', icon: '●', price: 75000000, change: 1.5, color: '#b45309', currency: 'IRT' },
+    { id: 'usdt', name: 'تتر', en: 'Tether', symbol: 'USDT', cat: 'crypto', icon: '₮', price: 85500, change: 0.1, color: '#26a17b', currency: 'IRT' },
+    { id: 'btc', name: 'بیت‌کوین', en: 'Bitcoin', symbol: 'BTC', cat: 'crypto', icon: '₿', price: 95000, change: 3.4, color: '#f7931a', currency: 'USDT' },
+    { id: 'eth', name: 'اتریوم', en: 'Ethereum', symbol: 'ETH', cat: 'crypto', icon: 'Ξ', price: 3200, change: 2.2, color: '#627eea', currency: 'USDT' },
+    { id: 'sol', name: 'سولانا', en: 'Solana', symbol: 'SOL', cat: 'crypto', icon: 'S', price: 185, change: 5.1, color: '#14f195', currency: 'USDT' }
+  ];
+
+  const fetchBridge = async (path, opt = {}) => {
+    if (network.offline) throw new Error('Network offline');
+    const method = (opt.method || 'GET').toUpperCase();
+    if (network.failPut && method === 'PUT' && String(path).includes('/api/me/data')) {
+      return new Response(JSON.stringify({ ok: false, error: 'سرویس موقتاً در دسترس نیست' }), {
+        status: 503,
+        headers: { 'content-type': 'application/json' }
+      });
+    }
+    const headers = new Headers(opt.headers || {});
+    headers.set('cf-connecting-ip', '198.51.100.77');
+    if (cookies.size) {
+      headers.set('cookie', [...cookies.entries()].map(([k, v]) => `${k}=${v}`).join('; '));
+    }
+    const url = path.startsWith('http') ? path : `https://darayi.example${path}`;
+    if (method === 'PUT' && String(path).includes('/api/me/data')) {
+      putCalls.push(JSON.parse(opt.body || '{}'));
+    }
+    const req = new Request(url, { method, headers, body: opt.body });
+    const res = await worker.fetch(req, workerEnv);
+    const setCookie = res.headers.get('set-cookie');
+    if (setCookie) {
+      const m = setCookie.match(/^([^=]+)=([^;]*)/);
+      if (m) {
+        if (m[2]) cookies.set(m[1], m[2]);
+        else cookies.delete(m[1]);
+      }
+    }
+    return res;
+  };
+
+  let uidCounter = 1;
+  const ctx = {
+    window: { authConfig: { google: true } },
+    document: { hidden: false, body: root },
+    navigator: { get onLine() { return !network.offline; } },
+    location: locationObj,
+    history: {
+      replaceState(_s, _t, u) {
+        locationObj.pathname = String(u || '/').split('?')[0];
+        locationObj.search = '';
+        locationObj.hash = '';
+      }
+    },
+    localStorage: localStorageMock,
+    fetch: fetchBridge,
+    URLSearchParams,
+    AbortController,
+    setTimeout: (fn, _ms) => { const id = ++uidCounter; ctx._timers.set(id, fn); return id; },
+    clearTimeout: (id) => { ctx._timers.delete(id); },
+    queueMicrotask: (fn) => Promise.resolve().then(fn),
+    _timers: new Map(),
+    assets: syntheticAssets,
+    snapshots: [],
+    activeDetailId: null,
+    fmt: new Intl.NumberFormat('en-US', { maximumFractionDigits: 2 }),
+    fmtP: (n) => String(n),
+    pct: new Intl.NumberFormat('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }),
+    uid: () => 'id_' + (++uidCounter),
+    $: (sel) => root.querySelector(sel),
+    $$: (sel) => root.querySelectorAll(sel),
+    escapeHtml: (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])),
+    safeColor: (c, def = '#7357ff') => String(c || def),
+    normFa: (s) => String(s || '').toLowerCase().replace(/\s+/g, ''),
+    sortAssetsStandard: (arr) => arr.slice(),
+    assetTitles: (a) => ({ title: a.cat === 'crypto' ? a.symbol : a.name, sub: a.name, isCrypto: a.cat === 'crypto' }),
+    getCryptoFullName: (a) => a.en || a.name,
+    assetIcon: (a) => `<span class="ico">${a.id}</span>`,
+    quote: (a) => String(a.price || 0),
+    quoteToman: (a) => Number(a.price || 0),
+    rialOn: () => ctx.__get().state.unit === 'rial',
+    formatEnPrice: (n) => String(n),
+    spark: () => '<svg></svg>',
+    srcLabel: () => 'live',
+    hydrateSparks: () => {},
+    updateTrust: () => {},
+    renderAlertsPreview: () => {},
+    loadChart: () => {},
+    buyForm: () => {},
+    alertForm: () => {},
+    renderFeatured: () => {
+      const st = ctx.__get().state;
+      featuredGrid.className = st.homeView === 'list' ? 'market-list-mode' : 'market-grid';
+      featuredGrid.innerHTML = (st.featured || []).map((id) => `<article class="market-card" data-detail="${id}"></article>`).join('');
+    },
+    renderAll: () => {
+      ctx.renderFeatured();
+      ctx.renderWatch();
+    },
+    openModal: (title, bodyHtml, opt = {}) => {
+      modalTitle.textContent = title;
+      modalBody.innerHTML = bodyHtml;
+      modalBackdrop.classList.add('open');
+      modalOnClose = typeof opt.onClose === 'function' ? opt.onClose : null;
+    },
+    closeModal: (skipOnClose = false) => {
+      modalBackdrop.classList.remove('open');
+      activeDetailId = null;
+      ctx.activeDetailId = null;
+      const cb = modalOnClose;
+      modalOnClose = null;
+      if (!skipOnClose && typeof cb === 'function') cb();
+    },
+    toast: (msg) => { toasts.push(String(msg)); },
+    toasts,
+    putCalls,
+    Set, Map, Array, String, Number, Object, Boolean, Math, Date, JSON, Promise, Error
+  };
+
+  // Extract actual production logic from src/index.html
+  const partState = sliceBetween('const PORTFOLIO_UNIT_IDS=', 'function toast(t){');
+  const partSnaps = sliceBetween('function loadSnapshotsFor(email){', 'function snapshot(){');
+  const partPickerAndSync = sliceBetween('const PICKER_BATCH_SIZE=60;', 'const faDigits=v=>');
+  const partGoogle = sliceBetween('function handleGoogleSignIn(', 'const authLogin =');
+  const partRenderWatch = sliceBetween('function renderWatch(){', 'function renderAllocation(');
+  const partDetail = sliceBetween('function detail(id) {', 'function setupFeaturedDrag(){');
+  const partToggleWatch = sliceBetween('function toggleWatch(id){', 'function download(');
+
+  // Replace internal toast definition omitted by slice and expose let bindings on ctx for assertions
+  const fullCode = [
+    partState,
+    partSnaps,
+    partPickerAndSync,
+    partGoogle,
+    partRenderWatch,
+    partDetail,
+    partToggleWatch,
+    `
+    globalThis.__get = () => ({
+      state,
+      snapshots,
+      remoteRevision,
+      syncDirty,
+      syncBlocked,
+      syncConflict,
+      needsAfterLoginRetry,
+      activeDetailId,
+      DEFAULT_FEATURED,
+      GUEST_STATE_KEY,
+      GUEST_SNAP_KEY,
+      acctStateKey,
+      acctSnapKey,
+      acctGuestDismissKey
+    });
+    globalThis.__setSnapshots = (arr) => { snapshots = arr; saveSnapshotsFor(state.ownerEmail, snapshots); };
+    `
+  ].join('\n');
+
+  vm.createContext(ctx);
+  vm.runInContext(fullCode, ctx);
+  // Hydrate initial snapshots matching runtime boot
+  vm.runInContext('snapshots = loadSnapshotsFor(state.ownerEmail);', ctx);
+
+  return {
+    ctx,
+    get: () => {
+      const g = ctx.__get();
+      return {
+        ...g,
+        state: JSON.parse(JSON.stringify(g.state)),
+        snapshots: JSON.parse(JSON.stringify(g.snapshots))
+      };
+    },
+    rawState: () => ctx.__get().state,
+    root,
+    modalBackdrop,
+    modalTitle,
+    modalBody,
+    homeWatchList,
+    homeWatchCount,
+    featuredGrid,
+    toasts,
+    putCalls,
+    locationObj,
+    storage,
+    cookies
+  };
+}
+
+async function createRealUserSession(db, env, cookies, { id, email, name, password = 'StrongPass!123' }) {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const ph = await hashPassword(password, env);
+  db.prepare('INSERT OR REPLACE INTO users(id,email,name,password_hash,created_at) VALUES(?,?,?,?,?)')
+    .run(id, email.toLowerCase(), name, ph, nowSec);
+  const loginRes = await worker.fetch(
+    new Request('https://darayi.example/api/auth/login', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'cf-connecting-ip': '198.51.100.77',
+        'x-requested-with': 'XMLHttpRequest'
+      },
+      body: JSON.stringify({ email, password })
+    }),
+    env
+  );
+  assert.equal(loginRes.status, 200, `Login for ${email} must succeed`);
+  const loginJson = await loginRes.json();
+  const sc = loginRes.headers.get('set-cookie') || '';
+  const m = sc.match(/^sid=([^;]+)/);
+  if (m && m[1]) cookies.set('sid', m[1]);
+  return loginJson.token || (m ? m[1] : '');
+}
+
+test('Scenario 1: Guest with 3 trades, custom featured, watchlist, alerts, settings, and snapshots auto-migrates on first Email registration AND Google OAuth login', async () => {
+  __resetWorkerStateForTests();
+  const db = new DatabaseSync(':memory:');
+  db.exec(fs.readFileSync(new URL('./migrations/004_schema_reconcile.sql', import.meta.url), 'utf8'));
+  db.exec(fs.readFileSync(new URL('./migrations/005_android_app_auth.sql', import.meta.url), 'utf8'));
+  const { DB } = createSqliteD1Wrapper(db);
+  const env = {
+    DB,
+    APP_URL: 'https://darayi.example',
+    AUTH_SECRET: 'test-auth-secret-key-minimum-32-chars!!',
+    GOOGLE_CLIENT_ID: 'cid-test',
+    GOOGLE_CLIENT_SECRET: 'csec-test'
+  };
+
+  // --- Part A: First-time Email Registration ---
+  const storageA = new Map();
+  const cookiesA = new Map();
+  const clientA = createClientHarness({ workerEnv: env, storage: storageA, cookies: cookiesA });
+
+  // Guest enters 3 trades (buy, transfer, sell), custom featured + order + list view, watchlist, alert, settings, snapshots
+  const stA = clientA.rawState();
+  stA.holdings = [
+    { id: 'tx_g1', assetId: 'usd', side: 'buy', qty: 100, buyPrice: 80000, fee: 0, wallet: 'کیف اصلی', toWallet: '', date: '1404/01/10', createdAt: 1000, note: 'خرید دلار مهمان' },
+    { id: 'tx_g2', assetId: 'usd', side: 'transfer', qty: 40, buyPrice: 80000, fee: 0, wallet: 'کیف اصلی', toWallet: 'صندوق', date: '1404/01/11', createdAt: 2000, note: 'انتقال به صندوق' },
+    { id: 'tx_g3', assetId: 'gold18', side: 'buy', qty: 5, buyPrice: 6200000, fee: 10000, wallet: 'کیف اصلی', toWallet: '', date: '1404/01/12', createdAt: 3000, note: 'خرید طلا' }
+  ];
+  stA.watch = ['btc', 'eth', 'gold18'];
+  stA.featured = ['btc', 'gold18', 'usd', 'eur'];
+  stA.featuredCustomized = true;
+  stA.homeView = 'list';
+  stA.portfolioUnit = 'usd';
+  stA.theme = 'dark';
+  stA.alerts = [{ id: 'al_g1', assetId: 'btc', direction: 'above', price: 100000, currency: 'USDT', attempts: 0, triggeredAt: null }];
+  clientA.ctx.persist();
+  clientA.ctx.__setSnapshots([[1710000000, 15000000], [1710086400, 16500000]]);
+
+  // Register a brand-new user and issue real Worker HMAC-signed session (simulating /api/auth/register/verify result)
+  const emailA = 'newuser@example.com';
+  const userIdA = 'u_new_email_1';
+  await createRealUserSession(db, env, cookiesA, { id: userIdA, email: emailA, name: 'کاربر جدید' });
+
+  // Trigger checkSession() -> switchAccountContext() -> afterLogin() (exact path after register/verify!)
+  await clientA.ctx.checkSession(true);
+
+  const afterA = clientA.get();
+  assert.equal(afterA.state.user?.email, emailA);
+  assert.equal(afterA.state.holdings.length, 3, 'All 3 guest trades must be preserved after first registration');
+  assert.deepEqual(afterA.state.watch, ['btc', 'eth', 'gold18']);
+  assert.deepEqual(afterA.state.featured, ['btc', 'gold18', 'usd', 'eur'], 'Featured order must be preserved');
+  assert.equal(afterA.state.homeView, 'list');
+  assert.equal(afterA.state.portfolioUnit, 'usd');
+  assert.equal(afterA.state.theme, 'dark');
+  assert.equal(afterA.state.alerts.length, 1);
+  assert.equal(afterA.snapshots.length, 2, 'Guest valuation snapshots must be migrated');
+  assert.equal(afterA.state.dirty, false, 'Migrated data must be cleanly synced to server');
+  assert.equal(afterA.state.pendingGuestCleanup, false);
+  assert.equal(storageA.has(afterA.GUEST_STATE_KEY), false, 'Guest backup must be deleted only after confirmed server save');
+
+  // Verify persisted in D1 on server!
+  const { data: srvDataA } = await loadData(env, userIdA);
+  assert.equal(srvDataA.holdings.length, 3);
+  assert.deepEqual(srvDataA.watch, ['btc', 'eth', 'gold18']);
+  assert.deepEqual(srvDataA.featured, ['btc', 'gold18', 'usd', 'eur']);
+  assert.equal(srvDataA.settings.homeView, 'list');
+  assert.equal(srvDataA.settings.portfolioUnit, 'usd');
+  assert.equal(srvDataA.settings.theme, 'dark');
+  assert.equal(srvDataA.alerts.length, 1);
+
+  // Simulate full browser page refresh with the same localStorage & cookie
+  const clientAReloaded = createClientHarness({ workerEnv: env, storage: storageA, cookies: cookiesA });
+  await clientAReloaded.ctx.checkSession(false);
+  const reloadedA = clientAReloaded.get();
+  assert.equal(reloadedA.state.holdings.length, 3);
+  assert.deepEqual(reloadedA.state.featured, ['btc', 'gold18', 'usd', 'eur']);
+  assert.equal(reloadedA.state.homeView, 'list');
+  assert.equal(reloadedA.state.portfolioUnit, 'usd');
+  assert.deepEqual(reloadedA.state.watch, ['btc', 'eth', 'gold18']);
+  assert.equal(reloadedA.snapshots.length, 2);
+
+  // --- Part B: First-time Google OAuth Login ---
+  const storageG = new Map();
+  const cookiesG = new Map();
+  const clientG1 = createClientHarness({ workerEnv: env, storage: storageG, cookies: cookiesG });
+
+  // Guest creates trades + featured + watch + snapshots
+  const stG = clientG1.rawState();
+  stG.holdings = [
+    { id: 'tx_goog1', assetId: 'btc', side: 'buy', qty: 0.25, buyPrice: 90000, fee: 5, wallet: 'صرافی', toWallet: '', date: '1404/02/01', createdAt: 4000, note: 'گوگل تست' }
+  ];
+  stG.watch = ['sol', 'usd'];
+  stG.featured = ['sol', 'btc', 'usd'];
+  stG.featuredCustomized = true;
+  stG.homeView = 'list';
+  clientG1.ctx.persist();
+  clientG1.ctx.__setSnapshots([[1710200000, 99000000]]);
+
+  // Click Google sign-in: must flush guest snapshot to GUEST_STATE_KEY and GUEST_SNAP_KEY before redirecting
+  clientG1.ctx.handleGoogleSignIn();
+  assert.equal(clientG1.locationObj.href, '/api/auth/google/start');
+  assert.equal(storageG.has('darayi-guest-v1'), true, 'Google redirect must persist guest state first');
+  assert.equal(storageG.has('darayi-valuations-guest-v1'), true, 'Google redirect must persist guest snapshots first');
+
+  // Simulate return from Google OAuth callback creating a brand-new Google user with real signed session cookie
+  const emailG = 'google-new@example.com';
+  const userIdG = 'u_new_google_1';
+  await createRealUserSession(db, env, cookiesG, { id: userIdG, email: emailG, name: 'کاربر گوگل' });
+
+  // Fresh page load after Google OAuth redirect back to /
+  const clientG2 = createClientHarness({ workerEnv: env, storage: storageG, cookies: cookiesG });
+  await clientG2.ctx.checkSession(false);
+
+  const afterG = clientG2.get();
+  assert.equal(afterG.state.user?.email, emailG);
+  assert.equal(afterG.state.holdings.length, 1);
+  assert.equal(afterG.state.holdings[0].id, 'tx_goog1');
+  assert.deepEqual(afterG.state.watch, ['sol', 'usd']);
+  assert.deepEqual(afterG.state.featured, ['sol', 'btc', 'usd']);
+  assert.equal(afterG.state.homeView, 'list');
+  assert.equal(afterG.snapshots.length, 1);
+  assert.equal(storageG.has('darayi-guest-v1'), false, 'Guest backup cleaned after confirmed Google account server save');
+
+  const { data: srvDataG } = await loadData(env, userIdG);
+  assert.equal(srvDataG.holdings.length, 1);
+  assert.deepEqual(srvDataG.watch, ['sol', 'usd']);
+  assert.deepEqual(srvDataG.featured, ['sol', 'btc', 'usd']);
+  assert.equal(srvDataG.settings.homeView, 'list');
+});
+
+test('Scenario 2: Existing server account + differing guest data opens comparison modal and supports Merge (no duplicates), Server, and Local choices', async () => {
+  __resetWorkerStateForTests();
+  const db = new DatabaseSync(':memory:');
+  db.exec(fs.readFileSync(new URL('./migrations/004_schema_reconcile.sql', import.meta.url), 'utf8'));
+  const { DB } = createSqliteD1Wrapper(db);
+  const env = { DB, APP_URL: 'https://darayi.example', AUTH_SECRET: 'test-auth-secret-key-minimum-32-chars!!' };
+
+  const email = 'existing@example.com';
+  const userId = 'u_existing_1';
+  const baseCookies = new Map();
+  await createRealUserSession(db, env, baseCookies, { id: userId, email, name: 'کاربر قدیمی' });
+  const sessToken = baseCookies.get('sid');
+
+  // Seed existing server data with 1 holding + 1 duplicate-candidate holding + watch + alert
+  await saveData(env, userId, {
+    holdings: [
+      { id: 'tx_srv_1', assetId: 'gold18', side: 'buy', qty: 2, buyPrice: 6000000, fee: 0, wallet: 'اصلی', toWallet: '', date: '1404/01/01', createdAt: 100, note: 'سرور' },
+      { id: 'tx_shared', assetId: 'usd', side: 'buy', qty: 50, buyPrice: 80000, fee: 0, wallet: 'اصلی', toWallet: '', date: '1404/01/02', createdAt: 200, note: 'مشترک' }
+    ],
+    watch: ['gold18', 'usd'],
+    featured: ['gold18', 'usd'],
+    alerts: [{ id: 'al_srv_1', assetId: 'gold18', direction: 'above', price: 7000000, currency: 'IRT' }],
+    settings: { theme: 'light', unit: 'toman', portfolioUnit: 'toman', homeView: 'grid', privacy: false, filter: 'all' }
+  });
+
+  // --- Sub-case A: User chooses Merge (#syncMerge) ---
+  const storageMerge = new Map();
+  const cookiesMerge = new Map([['sid', sessToken]]);
+  const clientM = createClientHarness({ workerEnv: env, storage: storageMerge, cookies: cookiesMerge });
+  const stM = clientM.rawState();
+  stM.holdings = [
+    // Exact duplicate of tx_shared with different id to verify content-fingerprint deduplication!
+    { id: 'tx_dup_copy', assetId: 'usd', side: 'buy', qty: 50, buyPrice: 80000, fee: 0, wallet: 'اصلی', toWallet: '', date: '1404/01/02', createdAt: 200, note: 'مشترک' },
+    { id: 'tx_guest_new', assetId: 'btc', side: 'buy', qty: 0.1, buyPrice: 92000, fee: 1, wallet: 'صرافی', toWallet: '', date: '1404/01/05', createdAt: 500, note: 'مهمان' }
+  ];
+  stM.watch = ['btc', 'usd'];
+  stM.featured = ['btc', 'eth', 'usd'];
+  stM.featuredCustomized = true;
+  stM.alerts = [{ id: 'al_g_1', assetId: 'btc', direction: 'above', price: 110000, currency: 'USDT', attempts: 0, triggeredAt: null }];
+  clientM.ctx.persist();
+
+  await clientM.ctx.checkSession(false);
+
+  // Conflict modal MUST be open with all 3 choices
+  assert.equal(clientM.modalBackdrop.classList.contains('open'), true, 'Conflict modal must open when both server and guest have data');
+  const mergeBtn = clientM.root.querySelector('#syncMerge');
+  const srvBtn = clientM.root.querySelector('#syncUseServer');
+  const localBtn = clientM.root.querySelector('#syncUseLocal');
+  assert.ok(mergeBtn && srvBtn && localBtn, 'Conflict modal must expose Merge, Server, and Local buttons');
+
+  // Click Merge and await async handler
+  await mergeBtn.onclick();
+  assert.equal(clientM.modalBackdrop.classList.contains('open'), false);
+  const merged = clientM.get().state;
+  assert.equal(merged.holdings.length, 3, 'Merge must combine server + guest without duplicating tx_shared (2 + 1 = 3)');
+  assert.deepEqual(merged.watch, ['gold18', 'usd', 'btc']);
+  assert.equal(merged.alerts.length, 2);
+  assert.equal(storageMerge.has('darayi-guest-v1'), false, 'Guest backup cleaned after confirmed merge push');
+
+  const { data: srvAfterMerge } = await loadData(env, userId);
+  assert.equal(srvAfterMerge.holdings.length, 3);
+  assert.deepEqual(srvAfterMerge.watch, ['gold18', 'usd', 'btc']);
+
+  // --- Sub-case B: User chooses Use Server (#syncUseServer) ---
+  const storageSrv = new Map();
+  const cookiesSrv = new Map([['sid', sessToken]]);
+  const clientS = createClientHarness({ workerEnv: env, storage: storageSrv, cookies: cookiesSrv });
+  clientS.rawState().holdings = [
+    { id: 'tx_g_only', assetId: 'eth', side: 'buy', qty: 1, buyPrice: 3000, fee: 0, wallet: 'اصلی', toWallet: '', date: '1404/01/09', createdAt: 900, note: '' }
+  ];
+  clientS.ctx.persist();
+  await clientS.ctx.checkSession(false);
+  assert.equal(clientS.modalBackdrop.classList.contains('open'), true);
+  clientS.root.querySelector('#syncUseServer').onclick();
+  assert.equal(clientS.get().state.holdings.length, 3, 'Use Server applies server holdings');
+  assert.equal(clientS.get().state.holdings.some((h) => h.id === 'tx_g_only'), false);
+
+  // --- Sub-case C: User chooses Replace with Local (#syncUseLocal) ---
+  const storageLoc = new Map();
+  const cookiesLoc = new Map([['sid', sessToken]]);
+  const clientL = createClientHarness({ workerEnv: env, storage: storageLoc, cookies: cookiesLoc });
+  clientL.rawState().holdings = [
+    { id: 'tx_loc_replace', assetId: 'sol', side: 'buy', qty: 12, buyPrice: 180, fee: 0, wallet: 'اصلی', toWallet: '', date: '1404/01/15', createdAt: 1500, note: '' }
+  ];
+  clientL.ctx.persist();
+  await clientL.ctx.checkSession(false);
+  assert.equal(clientL.modalBackdrop.classList.contains('open'), true);
+  await clientL.root.querySelector('#syncUseLocal').onclick();
+  assert.equal(clientL.get().state.holdings.length, 1);
+  assert.equal(clientL.get().state.holdings[0].id, 'tx_loc_replace');
+  const { data: srvAfterLoc } = await loadData(env, userId);
+  assert.equal(srvAfterLoc.holdings.length, 1);
+  assert.equal(srvAfterLoc.holdings[0].id, 'tx_loc_replace');
+});
+
+test('Scenario 3: Watchlist is unified with dashboard featured list — adding/removing from Asset Detail updates dashboard #featuredGrid, management modal, and persists across refresh', async () => {
+  __resetWorkerStateForTests();
+  const db = new DatabaseSync(':memory:');
+  db.exec(fs.readFileSync(new URL('./migrations/004_schema_reconcile.sql', import.meta.url), 'utf8'));
+  const { DB } = createSqliteD1Wrapper(db);
+  const env = { DB, APP_URL: 'https://darayi.example', AUTH_SECRET: 'test-auth-secret-key-minimum-32-chars!!' };
+
+  const storage = new Map();
+  const client1 = createClientHarness({ workerEnv: env, storage });
+
+  // Open detail modal for SOL (not in DEFAULT_FEATURED)
+  client1.ctx.detail('sol');
+  assert.equal(client1.modalBackdrop.classList.contains('open'), true);
+  const watchBtn = client1.root.querySelector('#detailWatch');
+  assert.ok(watchBtn, 'Asset detail modal must contain #detailWatch button');
+  assert.equal(watchBtn.getAttribute('aria-pressed'), 'false');
+  assert.ok(watchBtn.innerHTML.includes('افزودن به واچ‌لیست'));
+
+  // Click Add to Watchlist -> must add directly into state.featured + state.watch + #featuredGrid on dashboard!
+  watchBtn.click();
+  assert.equal(client1.get().state.featured.includes('sol'), true, 'SOL must be added to dashboard watchlist (state.featured)');
+  assert.deepEqual(client1.get().state.watch, client1.get().state.featured, 'state.watch must stay unified with state.featured');
+  assert.equal(watchBtn.getAttribute('aria-pressed'), 'true', 'Button state must update live without reload');
+  assert.equal(watchBtn.classList.contains('detail-watch-active'), true);
+  assert.ok(watchBtn.innerHTML.includes('حذف از واچ‌لیست'));
+  assert.ok(client1.featuredGrid.innerHTML.includes('data-detail="sol"'), 'Dashboard #featuredGrid must render SOL immediately');
+
+  // Open management modal ("مدیریت واچ‌لیست") and verify SOL is checked there too
+  client1.ctx.closeModal();
+  client1.ctx.featuredPicker();
+  assert.equal(client1.modalTitle.textContent, 'مدیریت واچ‌لیست');
+  assert.equal(client1.root.querySelector('[data-feat="sol"]').getAttribute('aria-checked'), 'true');
+  client1.ctx.closeModal();
+
+  // Simulate full browser refresh
+  const client2 = createClientHarness({ workerEnv: env, storage });
+  client2.ctx.renderAll();
+  assert.equal(client2.get().state.featured.includes('sol'), true, 'Watchlist must persist across page refresh');
+  assert.ok(client2.featuredGrid.innerHTML.includes('data-detail="sol"'));
+
+  // Reopen SOL detail after refresh -> must show "حذف از واچ‌لیست" and remove on click
+  client2.ctx.detail('sol');
+  const watchBtn2 = client2.root.querySelector('#detailWatch');
+  assert.equal(watchBtn2.getAttribute('aria-pressed'), 'true');
+  assert.ok(watchBtn2.innerHTML.includes('حذف از واچ‌لیست'));
+  watchBtn2.click();
+  assert.equal(client2.get().state.featured.includes('sol'), false);
+  assert.equal(client2.get().state.watch.includes('sol'), false);
+  assert.equal(watchBtn2.getAttribute('aria-pressed'), 'false');
+  assert.ok(watchBtn2.innerHTML.includes('افزودن به واچ‌لیست'));
+  assert.equal(client2.featuredGrid.innerHTML.includes('data-detail="sol"'), false);
+});
+
+test('Scenario 4: مدیریت واچ‌لیست modal saves custom selection, order, and grid/list homeView (guest + logged-in sync), supports Cancel, and CSS prevents footer clipping', async () => {
+  __resetWorkerStateForTests();
+  const db = new DatabaseSync(':memory:');
+  db.exec(fs.readFileSync(new URL('./migrations/004_schema_reconcile.sql', import.meta.url), 'utf8'));
+  const { DB } = createSqliteD1Wrapper(db);
+  const env = { DB, APP_URL: 'https://darayi.example', AUTH_SECRET: 'test-auth-secret-key-minimum-32-chars!!' };
+
+  // Verify CSS fix prevents #featSave footer clipping inside .modal:has(#featList)
+  const html = fs.readFileSync(new URL('./src/index.html', import.meta.url), 'utf8');
+  assert.ok(html.includes('.modal:has(#featList) #modalBody'), 'Modal body must use flex column + min-height:0');
+  assert.ok(html.includes('.modal:has(#featList) .asset-picker'), 'Asset picker wrapper must use flex:1 + min-height:0');
+
+  // Create logged-in user with real signed session
+  const email = 'feat@example.com';
+  const userId = 'u_feat_1';
+  const storage = new Map();
+  const cookies = new Map();
+  await createRealUserSession(db, env, cookies, { id: userId, email, name: 'کاربر منتخب' });
+  const client1 = createClientHarness({ workerEnv: env, storage, cookies });
+  await client1.ctx.checkSession(false);
+
+  // Open featuredPicker -> verify title is "مدیریت واچ‌لیست", change view to list and toggle an item -> click Cancel -> MUST NOT persist!
+  client1.ctx.featuredPicker();
+  assert.equal(client1.modalTitle.textContent, 'مدیریت واچ‌لیست');
+  const origFeatured = client1.get().state.featured.slice();
+  const listToggleBtn = client1.root.querySelector('[data-home-view="list"]');
+  listToggleBtn.click();
+  client1.root.querySelector('[data-feat="sol"]').click();
+  client1.root.querySelector('#featCancel').click();
+  assert.equal(client1.get().state.homeView, 'grid', 'Cancel must not mutate state.homeView');
+  assert.deepEqual(client1.get().state.featured, origFeatured, 'Cancel must not mutate state.featured');
+
+  // Reopen featuredPicker -> deselect coin, cad, try, gbp, eur, usdt, gold18 and add sol, eth -> set list view -> Save
+  client1.ctx.featuredPicker();
+  for (const id of ['coin', 'cad', 'try', 'gbp', 'eur', 'usdt', 'gold18']) {
+    client1.root.querySelector(`[data-feat="${id}"]`).click();
+  }
+  client1.root.querySelector('[data-feat="sol"]').click();
+  client1.root.querySelector('[data-feat="eth"]').click();
+  client1.root.querySelector('[data-home-view="list"]').click();
+  client1.root.querySelector('#featSave').click();
+
+  // Wait for immediate pushRemote() flush triggered by #featSave
+  await new Promise((r) => setTimeout(r, 30));
+
+  const expectedOrder = ['usd', 'btc', 'sol', 'eth'];
+  assert.deepEqual(client1.get().state.featured, expectedOrder, 'Watchlist selection and exact order must be saved');
+  assert.deepEqual(client1.get().state.watch, expectedOrder, 'state.watch must match unified watchlist');
+  assert.equal(client1.get().state.homeView, 'list', 'Dashboard homeView must be saved');
+  assert.equal(client1.get().state.featuredCustomized, true);
+  assert.equal(client1.featuredGrid.className, 'market-list-mode');
+  assert.equal(client1.modalBackdrop.classList.contains('open'), false);
+  assert.ok(client1.putCalls.length >= 1, 'Logged-in #featSave must immediately PUT /api/me/data');
+
+  // Verify saved on server (D1)
+  const { data: srvFeat } = await loadData(env, userId);
+  assert.deepEqual(srvFeat.featured, expectedOrder);
+  assert.deepEqual(srvFeat.watch, expectedOrder);
+  assert.equal(srvFeat.settings.homeView, 'list');
+
+  // Reopen modal and verify selections + list toggle reflect saved state
+  client1.ctx.featuredPicker();
+  assert.equal(client1.root.querySelector('[data-feat="sol"]').getAttribute('aria-checked'), 'true');
+  assert.equal(client1.root.querySelector('[data-feat="gold18"]').getAttribute('aria-checked'), 'false');
+  assert.equal(client1.root.querySelector('[data-home-view="list"]').getAttribute('aria-pressed'), 'true');
+  client1.ctx.closeModal();
+
+  // Simulate full browser refresh and verify persisted from both localStorage and server
+  const client2 = createClientHarness({ workerEnv: env, storage, cookies });
+  await client2.ctx.checkSession(false);
+  assert.deepEqual(client2.get().state.featured, expectedOrder);
+  assert.equal(client2.get().state.homeView, 'list');
+});
+
+test('Scenario 5: Server disconnect during guest migration and edits preserves local data and guest backup, then syncs cleanly upon reconnect', async () => {
+  __resetWorkerStateForTests();
+  const db = new DatabaseSync(':memory:');
+  db.exec(fs.readFileSync(new URL('./migrations/004_schema_reconcile.sql', import.meta.url), 'utf8'));
+  const { DB } = createSqliteD1Wrapper(db);
+  const env = { DB, APP_URL: 'https://darayi.example', AUTH_SECRET: 'test-auth-secret-key-minimum-32-chars!!' };
+
+  const email = 'offline-test@example.com';
+  const userId = 'u_offline_1';
+  const storage = new Map();
+  const cookies = new Map();
+  await createRealUserSession(db, env, cookies, { id: userId, email, name: 'کاربر آفلاین' });
+  const network = { offline: false, failPut: true }; // GET works, PUT fails with 503 simulating server drop mid-migration
+
+  const client = createClientHarness({ workerEnv: env, storage, cookies, network });
+
+  // Guest creates trade + watchlist + custom featured
+  const st = client.rawState();
+  st.holdings = [
+    { id: 'tx_off_1', assetId: 'usd', side: 'buy', qty: 200, buyPrice: 84000, fee: 0, wallet: 'اصلی', toWallet: '', date: '1404/03/01', createdAt: 7000, note: 'تست قطع اتصال' }
+  ];
+  st.watch = ['btc'];
+  st.featured = ['btc', 'usd'];
+  st.featuredCustomized = true;
+  client.ctx.persist();
+
+  // First login happens while PUT /api/me/data fails (503)
+  await client.ctx.checkSession(false);
+
+  const mid = client.get();
+  assert.equal(mid.state.holdings.length, 1, 'Local migrated trade must remain intact on PUT failure');
+  assert.deepEqual(mid.state.watch, ['btc']);
+  assert.deepEqual(mid.state.featured, ['btc', 'usd']);
+  assert.equal(mid.state.dirty, true, 'dirty flag must stay true until server confirms');
+  assert.equal(mid.state.pendingGuestCleanup, true, 'pendingGuestCleanup must stay true until server confirms');
+  assert.equal(storage.has('darayi-guest-v1'), true, 'Guest backup MUST NOT be deleted when server save fails');
+
+  // While still offline, user adds ETH to unified watchlist
+  network.offline = true;
+  client.ctx.toggleWatch('eth');
+  assert.deepEqual(client.get().state.featured, ['btc', 'usd', 'eth']);
+  assert.deepEqual(client.get().state.watch, ['btc', 'usd', 'eth']);
+
+  // Server reconnects! Trigger pushRemote() (as window online event does)
+  network.offline = false;
+  network.failPut = false;
+  const ok = await client.ctx.pushRemote();
+  assert.equal(ok, true, 'Reconnect sync must succeed');
+
+  const recovered = client.get();
+  assert.equal(recovered.state.dirty, false);
+  assert.equal(recovered.state.pendingGuestCleanup, false);
+  assert.equal(storage.has('darayi-guest-v1'), false, 'Guest backup deleted only AFTER confirmed server sync');
+
+  // Verify server has ALL data (migrated guest trade + unified watchlist with offline edit)
+  const { data: srvRecovered } = await loadData(env, userId);
+  assert.equal(srvRecovered.holdings.length, 1);
+  assert.equal(srvRecovered.holdings[0].id, 'tx_off_1');
+  assert.deepEqual(srvRecovered.watch, ['btc', 'usd', 'eth']);
+  assert.deepEqual(srvRecovered.featured, ['btc', 'usd', 'eth']);
+});
+
+
 
 
 

@@ -2395,7 +2395,7 @@ body:has(.modal-backdrop.open) .bottom-nav {
 .modal:has(#featuredManageList) {
   display: flex !important;
   flex-direction: column !important;
-  max-height: min(84dvh, 480px) !important;
+  max-height: min(88dvh, 560px) !important;
   padding: 14px 16px !important;
   box-sizing: border-box !important;
   overflow: hidden !important;
@@ -2405,6 +2405,20 @@ body:has(.modal-backdrop.open) .bottom-nav {
   flex: none !important;
   margin-bottom: 8px !important;
 }
+.modal:has(#featList) #modalBody,
+.modal:has(#featuredManageList) #modalBody {
+  flex: 1 1 auto !important;
+  min-height: 0 !important;
+  display: flex !important;
+  flex-direction: column !important;
+  overflow: hidden !important;
+}
+.modal:has(#featList) .asset-picker {
+  flex: 1 1 auto !important;
+  min-height: 0 !important;
+  display: flex !important;
+  flex-direction: column !important;
+}
 .modal:has(#featList) .asset-picker-search {
   flex: none !important;
   margin-bottom: 6px !important;
@@ -2412,16 +2426,22 @@ body:has(.modal-backdrop.open) .bottom-nav {
 }
 #featList {
   flex: 1 1 auto !important;
-  max-height: min(42dvh, 250px) !important;
+  min-height: 120px !important;
+  max-height: none !important;
   overflow-y: auto !important;
   display: grid !important;
+  align-content: start !important;
   gap: 4px !important;
   padding: 2px 1px !important;
 }
 #featuredManageList {
   flex: 1 1 auto !important;
-  max-height: min(42dvh, 250px) !important;
+  min-height: 120px !important;
+  max-height: none !important;
   overflow-y: auto !important;
+}
+.modal:has(#featList) .feat-view-row {
+  flex: none !important;
 }
 #featList .asset-option {
   padding: 7px 10px !important;
@@ -2440,18 +2460,57 @@ body:has(.modal-backdrop.open) .bottom-nav {
   margin-top: 10px !important;
   padding-top: 4px !important;
 }
+.detail-actions {
+  display: flex !important;
+  flex-wrap: wrap !important;
+  gap: 8px !important;
+}
+.detail-actions .btn {
+  min-height: 40px;
+}
+#detailWatch.detail-watch-active {
+  background: rgba(245, 158, 11, 0.14) !important;
+  color: #b45309 !important;
+  border: 1px solid rgba(245, 158, 11, 0.36) !important;
+}
+:root[data-theme=dark] #detailWatch.detail-watch-active {
+  background: rgba(251, 191, 36, 0.16) !important;
+  color: #fbbf24 !important;
+  border-color: rgba(251, 191, 36, 0.34) !important;
+}
+.watch-card-remove {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  width: 26px;
+  height: 26px;
+  border-radius: 99px;
+  border: 1px solid var(--line);
+  background: var(--paper);
+  color: #f59e0b;
+  font-size: 14px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  z-index: 2;
+}
+.watch-card-remove.off {
+  color: var(--muted);
+}
 
 @media (min-width: 650px) {
   .modal:has(#featList),
   .modal:has(#featuredManageList) {
     width: 500px !important;
     max-width: 500px !important;
-    max-height: 500px !important;
+    max-height: 580px !important;
     padding: 20px 22px !important;
   }
   #featList,
   #featuredManageList {
-    max-height: 300px !important;
+    max-height: none !important;
   }
 
   /* Desktop Buy Modal (both new and edit): Balanced, spacious, elegant proportions */
@@ -3586,7 +3645,7 @@ body:has(.modal-backdrop.open) .bottom-nav {
     <div class="top-actions" id="homeTopActions">
       <button class="login-btn" id="loginBtn" type="button">ورود</button>
       <button class="icon-btn" id="themeBtn" type="button" aria-label="حالت تیره / روشن">☾</button>
-      <button class="icon-btn" id="editFeatured" type="button" aria-label="مدیریت ارزها" title="مدیریت ارزها"><svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" style="display:block" aria-hidden="true"><circle cx="12" cy="5" r="1.9"/><circle cx="12" cy="12" r="1.9"/><circle cx="12" cy="19" r="1.9"/></svg></button>
+      <button class="icon-btn" id="editFeatured" type="button" aria-label="مدیریت واچ‌لیست" title="مدیریت واچ‌لیست"><svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" style="display:block" aria-hidden="true"><circle cx="12" cy="5" r="1.9"/><circle cx="12" cy="12" r="1.9"/><circle cx="12" cy="19" r="1.9"/></svg></button>
     </div>
   </header>
 
@@ -3743,6 +3802,7 @@ body:has(.modal-backdrop.open) .bottom-nav {
       <button class="filter" data-filter="currency">ارز</button>
       <button class="filter" data-filter="gold">طلا و سکه</button>
       <button class="filter" data-filter="crypto">رمزارز</button>
+      <button class="filter" data-filter="watch">واچ‌لیست</button>
     </div>
   </div>
 
@@ -4174,8 +4234,8 @@ const seed=[
 {id:'bnb',name:'بایننس کوین',symbol:'BNB',cat:'crypto',icon:'◆',price:38500000,change:-1.1,color:'#f3ba2f',cg:'binancecoin'},
 {id:'xrp',name:'ریپل',symbol:'XRP',cat:'crypto',icon:'✕',price:33000,change:-.8,color:'#5a6b80',cg:'ripple'},
 {id:'sp500',name:'شاخص S&P 500',symbol:'SPX',cat:'global',icon:'SPX',price:5800,change:.28,color:'#398a65'}
-];let assets=seed.filter(x=>x.id!=='sp500').map(x=>({...x,price:null,change:null,source:null,stale:true,currency:x.cat==='crypto'&&x.id!=='usdt'?'USDT':x.id==='silver'?'USD':'IRT'}));try{for(const x of JSON.parse(localStorage.getItem('darayi-assets')||'[]'))if(x&&/^[a-z0-9]{1,20}$/.test(x.id)&&!assets.some(a=>a.id===x.id))assets.push({...x,name:String(x.name||x.id).slice(0,80),en:String(x.en||x.id).slice(0,80),icon:String(x.icon||x.id[0]).slice(0,12),symbol:String(x.symbol||x.id).slice(0,24),color:/^#[a-f0-9]{3,8}$/i.test(x.color)?x.color:'#7357ff',price:null,change:null,stale:true,currency:'USDT'})}catch{};const PORTFOLIO_UNIT_IDS=['toman','rial','usd','eur','gbp','aed','try','cny','cad','aud','chf','sar','qar','kwd','omr','iqd','afn','rub','inr','usdt','btc','eth','sol','gold18','gold24','gram','coin','bahar','halfcoin','quartercoin','gramcoin','silver999'];const DEFAULT_FEATURED=['usd','usdt','gold18','btc','eur','gbp','try','cad','coin'];const GUEST_STATE_KEY='darayi-guest-v1';const GUEST_SNAP_KEY='darayi-valuations-guest-v1';const acctStateKey=(email)=>email?'darayi-acct-'+encodeURIComponent(String(email).toLowerCase()):GUEST_STATE_KEY;const acctSnapKey=(email)=>email?'darayi-valuations-acct-'+encodeURIComponent(String(email).toLowerCase()):GUEST_SNAP_KEY;const acctGuestDismissKey=(email)=>'darayi-guest-dismissed-'+encodeURIComponent(String(email||'').toLowerCase());let state={ownerEmail:null,featuredCustomized:false,dirty:false,remoteRevision:0,syncedSig:'',holdings:[],watch:[],alerts:[],featured:DEFAULT_FEATURED.slice(),homeView:'grid',theme:'light',unit:'toman',portfolioUnit:'toman',privacy:false,filter:'all',query:'',lastSync:null};
-try{const saved=JSON.parse(localStorage.getItem('darayi-v5'));if(saved&&typeof saved==='object'){if(Array.isArray(saved.featured))saved.featuredCustomized=(saved.featuredCustomized===undefined?true:!!saved.featuredCustomized);state={...state,...saved};if(!state.ownerEmail&&state.user?.email)state.ownerEmail=String(state.user.email).toLowerCase();}}catch{};let fd=null,suppress=false;
+];let assets=seed.filter(x=>x.id!=='sp500').map(x=>({...x,price:null,change:null,source:null,stale:true,currency:x.cat==='crypto'&&x.id!=='usdt'?'USDT':x.id==='silver'?'USD':'IRT'}));try{for(const x of JSON.parse(localStorage.getItem('darayi-assets')||'[]'))if(x&&/^[a-z0-9]{1,20}$/.test(x.id)&&!assets.some(a=>a.id===x.id))assets.push({...x,name:String(x.name||x.id).slice(0,80),en:String(x.en||x.id).slice(0,80),icon:String(x.icon||x.id[0]).slice(0,12),symbol:String(x.symbol||x.id).slice(0,24),color:/^#[a-f0-9]{3,8}$/i.test(x.color)?x.color:'#7357ff',price:null,change:null,stale:true,currency:'USDT'})}catch{};const PORTFOLIO_UNIT_IDS=['toman','rial','usd','eur','gbp','aed','try','cny','cad','aud','chf','sar','qar','kwd','omr','iqd','afn','rub','inr','usdt','btc','eth','sol','gold18','gold24','gram','coin','bahar','halfcoin','quartercoin','gramcoin','silver999'];const DEFAULT_FEATURED=['usd','usdt','gold18','btc','eur','gbp','try','cad','coin'];const GUEST_STATE_KEY='darayi-guest-v1';const GUEST_SNAP_KEY='darayi-valuations-guest-v1';const acctStateKey=(email)=>email?'darayi-acct-'+encodeURIComponent(String(email).toLowerCase()):GUEST_STATE_KEY;const acctSnapKey=(email)=>email?'darayi-valuations-acct-'+encodeURIComponent(String(email).toLowerCase()):GUEST_SNAP_KEY;const acctGuestDismissKey=(email)=>'darayi-guest-dismissed-'+encodeURIComponent(String(email||'').toLowerCase());let state={ownerEmail:null,featuredCustomized:false,pendingGuestCleanup:false,dirty:false,remoteRevision:0,syncedSig:'',holdings:[],watch:[],alerts:[],featured:DEFAULT_FEATURED.slice(),homeView:'grid',theme:'light',unit:'toman',portfolioUnit:'toman',privacy:false,filter:'all',query:'',lastSync:null};
+try{const saved=JSON.parse(localStorage.getItem('darayi-v5'));if(saved&&typeof saved==='object'){if(Array.isArray(saved.featured))saved.featuredCustomized=(saved.featuredCustomized===undefined?(saved.featured.join(',')!==DEFAULT_FEATURED.join(',')):!!saved.featuredCustomized);state={...state,...saved};if(!state.ownerEmail&&state.user?.email)state.ownerEmail=String(state.user.email).toLowerCase();}}catch{};let fd=null,suppress=false;
 function sanitizeState(){const ok=id=>typeof id==='string'&&/^[a-z0-9]{1,20}$/.test(id);
 if(!Array.isArray(state.holdings))state.holdings=[];state.holdings=state.holdings.filter(h=>h&&ok(h.assetId)&&Number(h.qty)>0&&(h.side==='transfer'?Number(h.buyPrice)>=0:Number(h.buyPrice)>0)).map(h=>({...h,id:typeof h.id==='string'&&/^[A-Za-z0-9_-]{1,40}$/.test(h.id)?h.id:uid(),qty:Number(h.qty),buyPrice:h.side==='transfer'&&!(Number(h.buyPrice)>0)?0:Number(h.buyPrice),fee:Math.max(0,Number(h.fee)||0)}));
 if(!Array.isArray(state.watch))state.watch=[];state.watch=[...new Set(state.watch)].filter(ok);
@@ -6181,13 +6241,14 @@ function renderFeaturedPickerRow(a,isChecked){
 }
 function featuredPicker(){
   const MAX=24;
-  let sel=state.featured.slice();
+  const okId=id=>typeof id==='string'&&/^[a-z0-9]{1,20}$/.test(id);
+  let sel=[...new Set((Array.isArray(state.featured)?state.featured:DEFAULT_FEATURED).filter(okId))].slice(0,MAX);
   let selView=state.homeView==='list'?'list':'grid';
   const sorted=sortAssetsStandard(assets);
   const searchEntries=sorted.map(a=>({a,s:pickerSearchKey(a)}));
   let filtered=sorted;
   let renderedCount=0;
-  openModal('ارزهای منتخب',`<p class="muted" style="font-size:11.5px;margin:0 0 10px">هر ارزی را خواستی تیک بزن (تا ${fmt.format(MAX)} ارز). انتخاب‌شده: <b id="featCount"></b></p><div class="asset-picker"><input id="featSearch" class="asset-picker-search" type="search" placeholder="جست‌وجوی ارز، طلا یا رمزارز…" autocomplete="off" aria-label="جست‌وجوی دارایی" style="margin-bottom:8px;height:40px"><div class="asset-picker-list" id="featList"></div></div><div class="feat-view-row"><span class="feat-view-label">حالت نمایش داشبورد</span><div class="feat-view-toggle" id="featViewToggle" role="group" aria-label="حالت نمایش داشبورد"><button type="button" data-home-view="grid" class="${selView==='grid'?'active':''}" aria-pressed="${selView==='grid'}"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/></svg>گرید</button><button type="button" data-home-view="list" class="${selView==='list'?'active':''}" aria-pressed="${selView==='list'}"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><circle cx="4" cy="6" r="1.2" fill="currentColor"/><circle cx="4" cy="12" r="1.2" fill="currentColor"/><circle cx="4" cy="18" r="1.2" fill="currentColor"/></svg>لیست</button></div></div><div class="form-actions" style="margin-top:14px"><button class="btn btn-dark" type="button" id="featSave">ذخیره</button><button class="btn btn-soft" type="button" id="featCancel">انصراف</button></div>`);
+  openModal('مدیریت واچ‌لیست',`<p class="muted" style="font-size:11.5px;margin:0 0 10px">هر ارزی را خواستی تیک بزن تا در واچ‌لیست داشبورد نمایش داده شود (تا ${fmt.format(MAX)} ارز). انتخاب‌شده: <b id="featCount"></b></p><div class="asset-picker"><input id="featSearch" class="asset-picker-search" type="search" placeholder="جست‌وجوی ارز، طلا یا رمزارز…" autocomplete="off" aria-label="جست‌وجوی دارایی" style="margin-bottom:8px;height:40px"><div class="asset-picker-list" id="featList"></div></div><div class="feat-view-row"><span class="feat-view-label">حالت نمایش داشبورد</span><div class="feat-view-toggle" id="featViewToggle" role="group" aria-label="حالت نمایش داشبورد"><button type="button" data-home-view="grid" class="${selView==='grid'?'active':''}" aria-pressed="${selView==='grid'}"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/></svg>گرید</button><button type="button" data-home-view="list" class="${selView==='list'?'active':''}" aria-pressed="${selView==='list'}"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><circle cx="4" cy="6" r="1.2" fill="currentColor"/><circle cx="4" cy="12" r="1.2" fill="currentColor"/><circle cx="4" cy="18" r="1.2" fill="currentColor"/></svg>لیست</button></div></div><div class="form-actions" style="margin-top:14px"><button class="btn btn-dark" type="button" id="featSave">ذخیره</button><button class="btn btn-soft" type="button" id="featCancel">انصراف</button></div>`);
   const listEl=$('#featList');
   const appendBatch=()=>{
     if(!listEl||renderedCount>=filtered.length)return;
@@ -6212,7 +6273,7 @@ function featuredPicker(){
     appendBatch();
   };
   resetList('');
-  const count=()=>{$('#featCount').textContent=fmt.format(sel.length)+' از '+fmt.format(MAX)};
+  const count=()=>{const cEl=$('#featCount');if(cEl)cEl.textContent=fmt.format(sel.length)+' از '+fmt.format(MAX)};
   count();
   listEl.addEventListener('scroll',()=>{
     if(renderedCount<filtered.length&&listEl.scrollTop+listEl.clientHeight>=listEl.scrollHeight-180)appendBatch();
@@ -6220,7 +6281,10 @@ function featuredPicker(){
   listEl.onclick=e=>{
     const b=e.target.closest('[data-feat]');
     if(!b)return;
+    e.preventDefault();
+    e.stopPropagation();
     const id=b.dataset.feat;
+    if(!okId(id))return;
     if(sel.includes(id))sel=sel.filter(x=>x!==id);
     else{
       if(sel.length>=MAX){toast('حداکثر ۲۴ ارز قابل انتخاب است');return}
@@ -6232,29 +6296,36 @@ function featuredPicker(){
   $('#featViewToggle')?.addEventListener('click',e=>{
     const btn=e.target.closest('[data-home-view]');
     if(!btn)return;
+    e.preventDefault();
+    e.stopPropagation();
     selView=btn.dataset.homeView==='list'?'list':'grid';
     $$('#featViewToggle button').forEach(b=>{
       const on=b.dataset.homeView===selView;
       b.classList.toggle('active',on);
       b.setAttribute('aria-pressed',String(on));
     });
-    state.homeView=selView;
-    persist();
-    renderFeatured();
-    queueMicrotask(hydrateSparks);
   });
   $('#featSearch').oninput=e=>resetList(e.target.value);
   $('#featCancel').onclick=closeModal;
-  $('#featSave').onclick=()=>{
+  $('#featSave').onclick=e=>{
+    if(e){e.preventDefault();e.stopPropagation();}
     if(!sel.length){toast('حداقل یک ارز انتخاب کن');return}
-    state.featured=sel;
-    state.homeView=selView;
+    const nextList=[...new Set(sel.filter(okId))].slice(0,MAX);
+    state.featured=nextList;
+    state.watch=nextList.slice();
+    state.homeView=selView==='list'?'list':'grid';
     state.featuredCustomized=true;
+    sanitizeState();
     persist();
+    if(state.user&&state.user.remote&&!syncBlocked&&!syncConflict&&navigator.onLine!==false){
+      clearTimeout(syncTimer);
+      pushRemote();
+    }
     renderFeatured();
+    if(state.filter==='watch')renderMarket();
     queueMicrotask(hydrateSparks);
     closeModal();
-    toast('تنظیمات داشبورد ذخیره شد');
+    toast('واچ‌لیست و تنظیمات داشبورد ذخیره شد');
   };
 }
 const AUTH_TOKEN_KEY='darayi-auth-token';
@@ -6277,42 +6348,173 @@ const api=async(path,opt={})=>{
   }
 };
 let applying=false,syncTimer=0,afterLoginTimer=0,syncDirty=!!state.dirty,syncWarned=false,remoteRevision=Number(state.remoteRevision)||0,syncVersion=0,syncJob=null,syncConflict=false,syncBlocked=false,lastPollAt=0,syncRetryAttempt=0,needsAfterLoginRetry=false;
+function normalizeFeaturedForSig(d){
+  const raw=Array.isArray(d?.featured)?[...new Set(d.featured.filter(id=>typeof id==='string'&&/^[a-z0-9]{1,20}$/.test(id)))].slice(0,24):[];
+  if(!raw.length)return DEFAULT_FEATURED.join(',');
+  return raw.join(',');
+}
 function dataSig(d){
   if(!d)return '';
   const h=(Array.isArray(d.holdings)?d.holdings:[])
-    .map(x=>`${x.id||''}:${x.assetId||''}:${x.side||'buy'}:${Number(x.qty)||0}:${Number(x.buyPrice)||0}:${Number(x.fee)||0}:${x.wallet||''}:${x.toWallet||''}:${x.date||''}`)
+    .map(x=>`${x.id||''}:${x.assetId||''}:${x.side||'buy'}:${Number(x.qty)||0}:${Number(x.buyPrice)||0}:${Number(x.fee)||0}:${x.wallet||''}:${x.toWallet||''}:${x.date||''}:${String(x.note||'')}`)
     .sort()
     .join('|');
   const w=[...new Set(Array.isArray(d.watch)?d.watch:[])].sort().join(',');
-  const f=[...new Set(Array.isArray(d.featured)?d.featured:[])].join(',');
+  const f=normalizeFeaturedForSig(d);
   const a=(Array.isArray(d.alerts)?d.alerts:[])
     .map(x=>`${x.id||''}:${x.assetId||''}:${x.direction||'above'}:${Number(x.price)||0}:${x.currency||'IRT'}`)
     .sort()
     .join('|');
-  const st=(d.settings&&typeof d.settings==='object')?d.settings:{theme:d.theme,unit:d.unit,privacy:d.privacy,filter:d.filter};
-  const sg=`${st.theme==='dark'?'dark':'light'}:${st.unit==='rial'?'rial':'toman'}:${st.privacy?1:0}:${['all','currency','gold','crypto','global','watch'].includes(st.filter)?st.filter:'all'}`;
+  const st=(d.settings&&typeof d.settings==='object')?d.settings:d;
+  const pUnit=PORTFOLIO_UNIT_IDS.includes(st.portfolioUnit)?st.portfolioUnit:'toman';
+  const hView=st.homeView==='list'?'list':'grid';
+  const sg=`${st.theme==='dark'?'dark':'light'}:${st.unit==='rial'?'rial':'toman'}:${pUnit}:${hView}:${st.privacy?1:0}:${['all','currency','gold','crypto','global','watch'].includes(st.filter)?st.filter:'all'}`;
   return `${h}#${w}#${f}#${a}#${sg}`;
 }
 function hasMeaningfulData(d){
   if(!d)return false;
   const hasHoldings=Array.isArray(d.holdings)&&d.holdings.length>0;
-  const hasWatch=Array.isArray(d.watch)&&d.watch.length>0;
-  const hasAlerts=Array.isArray(d.alerts)&&d.alerts.length>0;
   const defFeat=DEFAULT_FEATURED.join(',');
-  const curFeat=Array.isArray(d.featured)?d.featured.join(','):defFeat;
-  const hasCustomFeatured=(d.featuredCustomized===true)||(Array.isArray(d.featured)&&curFeat!==defFeat);
+  const watchArr=Array.isArray(d.watch)?[...new Set(d.watch.filter(id=>typeof id==='string'&&/^[a-z0-9]{1,20}$/.test(id)))]:[];
+  const hasWatch=watchArr.length>0&&watchArr.join(',')!==defFeat;
+  const hasAlerts=Array.isArray(d.alerts)&&d.alerts.length>0;
+  const featArr=Array.isArray(d.featured)?[...new Set(d.featured.filter(id=>typeof id==='string'&&/^[a-z0-9]{1,20}$/.test(id)))]:[];
+  const hasCustomFeatured=(d.featuredCustomized===true&&featArr.length>0)||(featArr.length>0&&featArr.join(',')!==defFeat);
   const st=(d.settings&&typeof d.settings==='object')?d.settings:d;
-  const hasNonDefaultSettings=Boolean(st&&(st.theme==='dark'||st.unit==='rial'||st.privacy===true||(st.filter&&st.filter!=='all')||(st.portfolioUnit&&st.portfolioUnit!=='toman')));
+  const hasNonDefaultSettings=Boolean(st&&(st.theme==='dark'||st.unit==='rial'||st.privacy===true||st.homeView==='list'||(st.filter&&st.filter!=='all')||(st.portfolioUnit&&st.portfolioUnit!=='toman')));
   return Boolean(hasHoldings||hasWatch||hasAlerts||hasCustomFeatured||hasNonDefaultSettings);
 }
 function readStoredAccount(email){
   try{const raw=localStorage.getItem(acctStateKey(email));if(!raw)return null;const p=JSON.parse(raw);return(p&&typeof p==='object')?p:null;}catch{return null;}
+}
+function mergeSnapshots(baseList,extraList){
+  const map=new Map();
+  for(const arr of [baseList,extraList]){
+    if(!Array.isArray(arr))continue;
+    for(const pt of arr){
+      if(Array.isArray(pt)&&pt.length===2&&Number.isFinite(pt[0])&&Number.isFinite(pt[1])){
+        map.set(pt[0],pt[1]);
+      }
+    }
+  }
+  return [...map.entries()].sort((a,b)=>a[0]-b[0]).slice(-5000);
+}
+function clearGuestBackup(emailLower){
+  try{
+    localStorage.removeItem(GUEST_STATE_KEY);
+    localStorage.removeItem(GUEST_SNAP_KEY);
+    if(emailLower)localStorage.removeItem(acctGuestDismissKey(emailLower));
+  }catch{}
+}
+function applyLocalDataToState(localData){
+  if(!localData||localData===state)return;
+  state.holdings=Array.isArray(localData.holdings)?localData.holdings.map(h=>({...h})):[];
+  state.watch=Array.isArray(localData.watch)?[...new Set(localData.watch)]:[];
+  state.alerts=Array.isArray(localData.alerts)?localData.alerts.map(a=>({...a})):[];
+  const featArr=Array.isArray(localData.featured)?[...new Set(localData.featured.filter(id=>typeof id==='string'&&/^[a-z0-9]{1,20}$/.test(id)))].slice(0,24):[];
+  if(featArr.length){
+    state.featured=featArr;
+    state.featuredCustomized=localData.featuredCustomized===true||featArr.join(',')!==DEFAULT_FEATURED.join(',');
+  }
+  const ls=(localData.settings&&typeof localData.settings==='object')?localData.settings:localData;
+  if(ls.theme==='dark'||ls.theme==='light')state.theme=ls.theme;
+  if(ls.unit==='rial'||ls.unit==='toman')state.unit=ls.unit;
+  if(PORTFOLIO_UNIT_IDS.includes(ls.portfolioUnit))state.portfolioUnit=ls.portfolioUnit;
+  if(ls.homeView==='list'||ls.homeView==='grid')state.homeView=ls.homeView;
+  if(ls.privacy!==undefined)state.privacy=!!ls.privacy;
+  if(['all','currency','gold','crypto','global','watch'].includes(ls.filter))state.filter=ls.filter;
+  sanitizeState();
+}
+function mergeAccountData(serverData,localData){
+  const srv=serverData||{};
+  const loc=localData||{};
+  const txFp=h=>`${h.assetId||''}|${h.side||'buy'}|${Number(h.qty)||0}|${Number(h.buyPrice)||0}|${Number(h.fee)||0}|${String(h.wallet||'').trim()}|${String(h.toWallet||'').trim()}|${String(h.date||'').trim()}|${String(h.note||'').trim()}`;
+  const seenIds=new Set();
+  const seenFps=new Set();
+  const mergedHoldings=[];
+  const addHoldings=(list,isLocal)=>{
+    if(!Array.isArray(list))return;
+    for(const raw of list){
+      if(!raw||typeof raw!=='object')continue;
+      const h={...raw};
+      const fp=txFp(h);
+      if(seenFps.has(fp))continue;
+      if(h.id&&seenIds.has(h.id)){
+        if(!isLocal)continue;
+        h.id=uid();
+      }
+      if(!h.id||!/^[A-Za-z0-9_-]{1,40}$/.test(h.id))h.id=uid();
+      seenIds.add(h.id);
+      seenFps.add(fp);
+      mergedHoldings.push(h);
+    }
+  };
+  addHoldings(srv.holdings,false);
+  addHoldings(loc.holdings,true);
+  const sideRank=s=>s==='buy'?0:s==='transfer'?1:2;
+  mergedHoldings.sort((a,b)=>String(a.date||'').localeCompare(String(b.date||''))||(sideRank(a.side||'buy')-sideRank(b.side||'buy'))||((Number(a.createdAt)||0)-(Number(b.createdAt)||0)));
+
+  const mergedWatch=[...new Set([...(Array.isArray(srv.watch)?srv.watch:[]),...(Array.isArray(loc.watch)?loc.watch:[])])].slice(0,50);
+
+  const okId=id=>typeof id==='string'&&/^[a-z0-9]{1,20}$/.test(id);
+  const srvFeat=(Array.isArray(srv.featured)?srv.featured:[]).filter(okId);
+  const locFeat=(Array.isArray(loc.featured)?loc.featured:[]).filter(okId);
+  const defStr=DEFAULT_FEATURED.join(',');
+  const srvFeatCustom=srvFeat.length>0&&srvFeat.join(',')!==defStr;
+  const locFeatCustom=(loc.featuredCustomized===true&&locFeat.length>0)||(locFeat.length>0&&locFeat.join(',')!==defStr);
+  let mergedFeatured=DEFAULT_FEATURED.slice();
+  if(srvFeatCustom&&locFeatCustom)mergedFeatured=[...new Set([...locFeat,...srvFeat])].slice(0,24);
+  else if(locFeatCustom)mergedFeatured=[...new Set(locFeat)].slice(0,24);
+  else if(srvFeat.length)mergedFeatured=[...new Set(srvFeat)].slice(0,24);
+
+  const alertIds=new Set();
+  const alertFps=new Set();
+  const mergedAlerts=[];
+  const addAlerts=(list,isLocal)=>{
+    if(!Array.isArray(list))return;
+    for(const raw of list){
+      if(!raw||typeof raw!=='object')continue;
+      const a={...raw};
+      const fp=`${a.assetId||''}|${a.direction||'above'}|${Number(a.price)||0}|${a.currency||'IRT'}`;
+      if(alertFps.has(fp))continue;
+      if(a.id&&alertIds.has(a.id)){
+        if(!isLocal)continue;
+        a.id=uid();
+      }
+      if(!a.id||!/^[A-Za-z0-9_-]{1,40}$/.test(a.id))a.id=uid();
+      alertIds.add(a.id);
+      alertFps.add(fp);
+      mergedAlerts.push(a);
+    }
+  };
+  addAlerts(srv.alerts,false);
+  addAlerts(loc.alerts,true);
+
+  const ss=(srv.settings&&typeof srv.settings==='object')?srv.settings:srv;
+  const ls=(loc.settings&&typeof loc.settings==='object')?loc.settings:loc;
+  const mergedSettings={
+    theme:(ls.theme==='dark'||ss.theme==='dark')?'dark':'light',
+    unit:(ls.unit==='rial'||ss.unit==='rial')?'rial':'toman',
+    portfolioUnit:(PORTFOLIO_UNIT_IDS.includes(ls.portfolioUnit)&&ls.portfolioUnit!=='toman')?ls.portfolioUnit:(PORTFOLIO_UNIT_IDS.includes(ss.portfolioUnit)?ss.portfolioUnit:'toman'),
+    homeView:(ls.homeView==='list'||ss.homeView==='list')?'list':'grid',
+    privacy:Boolean(ls.privacy||ss.privacy),
+    filter:(['all','currency','gold','crypto','global','watch'].includes(ls.filter)&&ls.filter!=='all')?ls.filter:(['all','currency','gold','crypto','global','watch'].includes(ss.filter)?ss.filter:'all')
+  };
+  return {
+    holdings:mergedHoldings.slice(0,500),
+    watch:mergedWatch,
+    featured:mergedFeatured,
+    featuredCustomized:Boolean(srvFeatCustom||locFeatCustom),
+    alerts:mergedAlerts.slice(0,50),
+    settings:mergedSettings
+  };
 }
 function buildCleanUserState(u,prevPrefs={}){
   const isAdm=!!u.isAdmin;
   return {
     ownerEmail:String(u.email).toLowerCase(),
     featuredCustomized:false,
+    pendingGuestCleanup:false,
     dirty:false,
     remoteRevision:0,
     syncedSig:'',
@@ -6320,6 +6522,7 @@ function buildCleanUserState(u,prevPrefs={}){
     watch:[],
     alerts:[],
     featured:DEFAULT_FEATURED.slice(),
+    homeView:prevPrefs.homeView==='list'?'list':'grid',
     theme:prevPrefs.theme==='dark'?'dark':'light',
     unit:prevPrefs.unit==='rial'?'rial':'toman',
     portfolioUnit:PORTFOLIO_UNIT_IDS.includes(prevPrefs.portfolioUnit)?prevPrefs.portfolioUnit:'toman',
@@ -6352,7 +6555,7 @@ function switchAccountContext(u){
   if(prevOwner){
     saveLocalOnly();
     saveSnapshotsFor(prevOwner,snapshots);
-  }else if(hasMeaningfulData(state)){
+  }else if(hasMeaningfulData(state)||(Array.isArray(snapshots)&&snapshots.length>0)){
     try{localStorage.setItem(GUEST_STATE_KEY,JSON.stringify({...state,user:null,ownerEmail:null}));}catch{}
     saveSnapshotsFor(null,snapshots);
   }
@@ -6371,35 +6574,81 @@ function switchAccountContext(u){
   saveLocalOnly();
   applying=false;
 }
-const payload=()=>({baseRevision:remoteRevision,holdings:state.holdings,watch:state.watch,featured:state.featured,alerts:state.alerts.map(({id,assetId,direction,price,currency,triggeredAt})=>({id,assetId,direction,price,currency,triggeredAt:triggeredAt||null})),settings:{theme:state.theme,unit:state.unit,privacy:state.privacy,filter:state.filter}});
+const payload=()=>({baseRevision:remoteRevision,holdings:state.holdings,watch:state.watch,featured:state.featured,alerts:state.alerts.map(({id,assetId,direction,price,currency,triggeredAt})=>({id,assetId,direction,price,currency,triggeredAt:triggeredAt||null})),settings:{theme:state.theme,unit:state.unit,portfolioUnit:state.portfolioUnit,homeView:state.homeView,privacy:state.privacy,filter:state.filter}});
 function scheduleSync(){if(!(state.user&&state.user.remote)||applying||syncBlocked||syncConflict)return;syncDirty=true;syncVersion++;clearTimeout(syncTimer);syncTimer=setTimeout(pushRemote,700)}
 function promptSyncChoice({title,message,localData,serverResp,isGuestImport=false,guestEmail=null,onDone=null}){
   syncConflict=true;
   clearTimeout(syncTimer);
   const srvHold=serverResp?.data?.holdings?.length||0;
   const locHold=localData?.holdings?.length||0;
+  const srvWatch=(Array.isArray(serverResp?.data?.featured)&&serverResp.data.featured.length)?serverResp.data.featured.length:(serverResp?.data?.watch?.length||0);
+  const locWatch=(Array.isArray(localData?.featured)&&localData.featured.length)?localData.featured.length:(localData?.watch?.length||0);
   const srvAlert=serverResp?.data?.alerts?.length||0;
   const locAlert=localData?.alerts?.length||0;
+  const canMerge=Boolean(serverResp?.exists&&hasMeaningfulData(serverResp?.data)&&hasMeaningfulData(localData));
+  let resolved=false;
   openModal(title,`
     <div style="display:flex;flex-direction:column;gap:12px">
       <p style="margin:0;line-height:1.8;font-size:12.5px">${escapeHtml(message)}</p>
       <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
         <div style="padding:10px;border-radius:12px;background:var(--bg);border:1px solid var(--line);font-size:11px">
           <strong style="display:block;margin-bottom:4px">اطلاعات حساب ابری</strong>
-          <div class="muted">معاملات: ${fmt.format(srvHold)} | هشدارها: ${fmt.format(srvAlert)}</div>
+          <div class="muted">معاملات: ${fmt.format(srvHold)} | واچ‌لیست: ${fmt.format(srvWatch)} | هشدارها: ${fmt.format(srvAlert)}</div>
         </div>
         <div style="padding:10px;border-radius:12px;background:var(--bg);border:1px solid var(--line);font-size:11px">
           <strong style="display:block;margin-bottom:4px">اطلاعات این دستگاه</strong>
-          <div class="muted">معاملات: ${fmt.format(locHold)} | هشدارها: ${fmt.format(locAlert)}</div>
+          <div class="muted">معاملات: ${fmt.format(locHold)} | واچ‌لیست: ${fmt.format(locWatch)} | هشدارها: ${fmt.format(locAlert)}</div>
         </div>
       </div>
       <div class="form-actions" style="flex-direction:column;gap:8px;margin-top:4px">
-        <button class="btn btn-dark" type="button" id="syncUseServer">${serverResp?.exists?'استفاده از اطلاعات حساب (پیشنهادی)':'شروع با حساب خالی'}</button>
+        ${canMerge?`<button class="btn btn-lime" type="button" id="syncMerge">ادغام هر دو نسخه بدون حذف معاملات (پیشنهادی)</button>`:''}
+        <button class="btn btn-dark" type="button" id="syncUseServer">${serverResp?.exists?'استفاده از اطلاعات حساب ابری':'شروع با حساب خالی'}</button>
         <button class="btn btn-soft" type="button" id="syncUseLocal">${serverResp?.exists?'جایگزینی حساب با اطلاعات این دستگاه':'انتقال اطلاعات این دستگاه به حساب'}</button>
       </div>
     </div>
-  `);
+  `,()=>{
+    if(!resolved){
+      needsAfterLoginRetry=true;
+    }
+  });
+  if($('#syncMerge')){
+    $('#syncMerge').onclick=async()=>{
+      resolved=true;
+      syncConflict=false;
+      closeModal();
+      const merged=mergeAccountData(serverResp?.data,localData);
+      applying=true;
+      applyLocalDataToState(merged);
+      if(isGuestImport){
+        const guestSnaps=loadSnapshotsFor(null);
+        if(guestSnaps.length){
+          snapshots=mergeSnapshots(snapshots,guestSnaps);
+          saveSnapshotsFor(state.ownerEmail,snapshots);
+        }
+        state.pendingGuestCleanup=true;
+      }
+      const baseRev=Number(serverResp?.updatedAt);
+      remoteRevision=Number.isFinite(baseRev)?baseRev:0;
+      state.remoteRevision=remoteRevision;
+      state.dirty=true;
+      syncDirty=true;
+      syncVersion++;
+      syncBlocked=false;
+      saveLocalOnly();
+      applying=false;
+      renderAll();
+      const pushed=await pushRemote();
+      if(pushed&&isGuestImport){
+        clearGuestBackup(guestEmail||state.ownerEmail);
+        state.pendingGuestCleanup=false;
+        saveLocalOnly();
+        toast('اطلاعات مهمان و حساب با موفقیت ادغام و ذخیره شدند.');
+      }
+      if(typeof onDone==='function')onDone();
+    };
+  }
   $('#syncUseServer').onclick=()=>{
+    resolved=true;
     syncConflict=false;
     if(isGuestImport&&guestEmail){try{localStorage.setItem(acctGuestDismissKey(guestEmail),dataSig(localData)||'1')}catch{}}
     closeModal();
@@ -6411,6 +6660,7 @@ function promptSyncChoice({title,message,localData,serverResp,isGuestImport=fals
       state.remoteRevision=0;
       state.holdings=[];state.watch=[];state.alerts=[];
       state.featured=DEFAULT_FEATURED.slice();state.featuredCustomized=false;
+      state.pendingGuestCleanup=false;
       state.dirty=false;syncDirty=false;syncBlocked=false;
       state.syncedSig=dataSig(state);
       saveLocalOnly();
@@ -6420,34 +6670,35 @@ function promptSyncChoice({title,message,localData,serverResp,isGuestImport=fals
     if(typeof onDone==='function')onDone();
   };
   $('#syncUseLocal').onclick=async()=>{
+    resolved=true;
     syncConflict=false;
     closeModal();
     applying=true;
-    if(localData&&localData!==state){
-      state.holdings=Array.isArray(localData.holdings)?localData.holdings:[];
-      state.watch=Array.isArray(localData.watch)?localData.watch:[];
-      state.alerts=Array.isArray(localData.alerts)?localData.alerts:[];
-      if(Array.isArray(localData.featured)){state.featured=localData.featured;state.featuredCustomized=true;}
-      const ls=(localData.settings&&typeof localData.settings==='object')?localData.settings:localData;
-      if(ls.theme==='dark'||ls.theme==='light')state.theme=ls.theme;
-      if(ls.unit==='rial'||ls.unit==='toman')state.unit=ls.unit;
-      if(PORTFOLIO_UNIT_IDS.includes(ls.portfolioUnit))state.portfolioUnit=ls.portfolioUnit;
-      if(ls.privacy!==undefined)state.privacy=!!ls.privacy;
-      if(['all','currency','gold','crypto','global','watch'].includes(ls.filter))state.filter=ls.filter;
-      sanitizeState();
+    applyLocalDataToState(localData);
+    if(isGuestImport){
+      const guestSnaps=loadSnapshotsFor(null);
+      if(guestSnaps.length){
+        snapshots=mergeSnapshots(snapshots,guestSnaps);
+        saveSnapshotsFor(state.ownerEmail,snapshots);
+      }
+      state.pendingGuestCleanup=true;
     }
     const baseRev=Number(serverResp?.updatedAt);
     remoteRevision=Number.isFinite(baseRev)?baseRev:0;
     state.remoteRevision=remoteRevision;
     state.dirty=true;
     syncDirty=true;
+    syncVersion++;
     syncBlocked=false;
     saveLocalOnly();
     applying=false;
     renderAll();
     const pushed=await pushRemote();
     if(pushed&&isGuestImport){
-      try{localStorage.removeItem(GUEST_STATE_KEY);localStorage.removeItem(GUEST_SNAP_KEY);if(guestEmail)localStorage.removeItem(acctGuestDismissKey(guestEmail));}catch{}
+      clearGuestBackup(guestEmail||state.ownerEmail);
+      state.pendingGuestCleanup=false;
+      saveLocalOnly();
+      toast('اطلاعات این دستگاه با موفقیت به حساب منتقل شد.');
     }
     if(typeof onDone==='function')onDone();
   };
@@ -6464,6 +6715,10 @@ async function pushRemote(){
     state.syncedSig=dataSig(state);
     syncDirty=syncVersion!==version;
     state.dirty=syncDirty;
+    if(state.pendingGuestCleanup){
+      clearGuestBackup(state.ownerEmail);
+      state.pendingGuestCleanup=false;
+    }
     saveLocalOnly();
     syncWarned=false;
     syncConflict=false;
@@ -6483,9 +6738,10 @@ async function pushRemote(){
     }
     if(e.status===409){
       syncDirty=false;
-      state.dirty=false;
+      state.dirty=true;
       syncConflict=true;
       syncRetryAttempt=0;
+      saveLocalOnly();
       try{
         const j=(e.data&&e.data.data)?e.data:await api('/api/me/data?fresh=1');
         if(j&&j.ok!==false&&j.data){
@@ -6543,7 +6799,7 @@ async function pollRemote(){
   }catch{}
 }
 function mergeTriggered(list){if(!Array.isArray(list))return;let ch=false;for(const a of state.alerts){const r=list.find(x=>x.id===a.id);if(r&&((r.triggeredAt||null)!==a.triggeredAt||(r.attempts||0)!==(a.attempts||0))){a.triggeredAt=r.triggeredAt||a.triggeredAt||null;a.attempts=r.attempts||0;ch=true}}if(ch){applying=true;saveLocalOnly();applying=false;renderAlertsPreview()}}
-function applyRemote(d,rev){applying=true;if(rev!==undefined&&rev!==null&&Number.isFinite(Number(rev))){remoteRevision=Number(rev);state.remoteRevision=remoteRevision}state.holdings=Array.isArray(d?.holdings)?d.holdings:[];state.watch=Array.isArray(d?.watch)?d.watch:[];if(Array.isArray(d?.featured)){state.featured=d.featured;state.featuredCustomized=true;}else{state.featuredCustomized=false;}state.alerts=Array.isArray(d?.alerts)?d.alerts:[];if(d&&d.settings&&typeof d.settings==='object'){const s=d.settings;state.theme=s.theme==='dark'?'dark':'light';state.unit=s.unit==='rial'?'rial':'toman';state.privacy=!!s.privacy;state.filter=['all','currency','gold','crypto','global','watch'].includes(s.filter)?s.filter:'all';}sanitizeState();syncDirty=false;syncBlocked=false;syncConflict=false;needsAfterLoginRetry=false;syncRetryAttempt=0;state.dirty=false;state.remoteRevision=remoteRevision;state.syncedSig=dataSig(state);saveLocalOnly();applying=false;renderAll()}
+function applyRemote(d,rev){applying=true;if(rev!==undefined&&rev!==null&&Number.isFinite(Number(rev))){remoteRevision=Number(rev);state.remoteRevision=remoteRevision}state.holdings=Array.isArray(d?.holdings)?d.holdings:[];state.watch=Array.isArray(d?.watch)?d.watch:[];const remoteFeat=Array.isArray(d?.featured)?d.featured.filter(id=>typeof id==='string'&&/^[a-z0-9]{1,20}$/.test(id)):[];if(remoteFeat.length){state.featured=remoteFeat;state.featuredCustomized=true;}else{state.featured=DEFAULT_FEATURED.slice();state.featuredCustomized=false;}state.alerts=Array.isArray(d?.alerts)?d.alerts:[];if(d&&d.settings&&typeof d.settings==='object'){const s=d.settings;state.theme=s.theme==='dark'?'dark':'light';state.unit=s.unit==='rial'?'rial':'toman';if(PORTFOLIO_UNIT_IDS.includes(s.portfolioUnit))state.portfolioUnit=s.portfolioUnit;if(s.homeView==='list'||s.homeView==='grid')state.homeView=s.homeView;state.privacy=!!s.privacy;state.filter=['all','currency','gold','crypto','global','watch'].includes(s.filter)?s.filter:'all';}sanitizeState();syncDirty=false;syncBlocked=false;syncConflict=false;needsAfterLoginRetry=false;syncRetryAttempt=0;state.dirty=false;state.pendingGuestCleanup=false;state.remoteRevision=remoteRevision;state.syncedSig=dataSig(state);saveLocalOnly();applying=false;renderAll()}
 async function afterLogin(){
   if(!state.user?.remote)return;
   const emailLower=String(state.user.email||'').toLowerCase();
@@ -6555,28 +6811,62 @@ async function afterLogin(){
     needsAfterLoginRetry=false;
     const srvRev=Number(j.updatedAt)||0;
     const srvExists=!!j.exists;
+    const srvHasData=srvExists&&hasMeaningfulData(j.data);
     const srvSig=dataSig(j.data);
-    const sameAcctDirty=Boolean(state.dirty&&state.ownerEmail===emailLower&&hasMeaningfulData(state)&&dataSig(state)!==srvSig);
+    const sameAcctDirty=Boolean(state.dirty&&state.ownerEmail===emailLower&&(hasMeaningfulData(state)||state.pendingGuestCleanup)&&dataSig(state)!==srvSig);
     const guestRecRaw=readStoredAccount(null);
+    const guestSnaps=loadSnapshotsFor(null);
+    const guestHasData=Boolean(guestRecRaw&&(hasMeaningfulData(guestRecRaw)||guestSnaps.length>0));
     const guestSig=guestRecRaw?dataSig(guestRecRaw):'';
     const dismissedSig=(()=>{try{return localStorage.getItem(acctGuestDismissKey(emailLower))||''}catch{return ''}})();
     const guestDismissed=Boolean(dismissedSig&&guestSig&&dismissedSig===guestSig);
-    const guestRec=guestDismissed?null:guestRecRaw;
-    const guestDiff=Boolean(!sameAcctDirty&&guestRec&&hasMeaningfulData(guestRec)&&guestSig!==srvSig);
-    if(!srvExists){
-      remoteRevision=0;
-      state.remoteRevision=0;
+    const guestRec=(!guestDismissed&&guestHasData)?guestRecRaw:null;
+    const guestDiff=Boolean(!sameAcctDirty&&guestRec&&(guestSig!==srvSig||guestSnaps.length>0));
+    if(!srvHasData){
+      remoteRevision=srvExists?srvRev:0;
+      state.remoteRevision=remoteRevision;
       if(sameAcctDirty){
-        promptSyncChoice({title:'انتقال اطلاعات آفلاین',message:'تغییرات ذخیره نشده‌ای برای این حساب روی دستگاه وجود دارد. به حساب ابری منتقل شود؟',localData:state,serverResp:j});
+        syncDirty=true;
+        syncVersion++;
+        syncConflict=false;
+        saveLocalOnly();
         renderAll();
+        const pushed=await pushRemote();
+        if(pushed&&state.pendingGuestCleanup){
+          clearGuestBackup(emailLower);
+          state.pendingGuestCleanup=false;
+          saveLocalOnly();
+        }
         return;
       }
-      if(guestDiff){
-        promptSyncChoice({title:'انتقال اطلاعات مهمان به حساب',message:'پیش از ورود اطلاعاتی روی این دستگاه ثبت شده بود. به حساب جدید منتقل شود؟',localData:guestRec,serverResp:j,isGuestImport:true,guestEmail:emailLower});
+      if(guestRec){
+        applying=true;
+        applyLocalDataToState(guestRec);
+        if(guestSnaps.length){
+          snapshots=mergeSnapshots(snapshots,guestSnaps);
+          saveSnapshotsFor(emailLower,snapshots);
+        }
+        remoteRevision=srvExists?srvRev:0;
+        state.remoteRevision=remoteRevision;
+        state.dirty=true;
+        state.pendingGuestCleanup=true;
+        syncDirty=true;
+        syncVersion++;
+        syncConflict=false;
+        syncBlocked=false;
+        saveLocalOnly();
+        applying=false;
         renderAll();
+        const pushed=await pushRemote();
+        if(pushed){
+          clearGuestBackup(emailLower);
+          state.pendingGuestCleanup=false;
+          saveLocalOnly();
+          toast('اطلاعات مهمان با موفقیت به حساب شما منتقل شد.');
+        }
         return;
       }
-      applying=true;state.dirty=false;syncDirty=false;state.syncedSig=dataSig(state);saveLocalOnly();applying=false;
+      applying=true;state.dirty=false;state.pendingGuestCleanup=false;syncDirty=false;state.syncedSig=dataSig(state);saveLocalOnly();applying=false;
       renderAll();
       return;
     }
@@ -6603,7 +6893,7 @@ async function afterLogin(){
 }
 async function checkSession(welcome){const q=new URLSearchParams(location.search),hq=new URLSearchParams(String(location.hash||'').replace(/^#/,'')),ae=q.get('auth_error'),lt=hq.get('login_token')||q.get('login_token');if(lt)setStoredAuthToken(lt);if(ae||lt)history.replaceState(null,'',location.pathname);
 if(ae)toast(({denied:'ورود با گوگل لغو شد.',state:'ورود منقضی شد؛ دوباره تلاش کن.',token:'ورود با گوگل ناموفق بود.',claims:'حساب گوگل تأیید نشد.',invalid:'درخواست ورود نامعتبر بود.'})[ae]||'ورود ناموفق بود.');
-try{const j=await api('/api/me');if(j.user&&j.user.email){switchAccountContext(j.user);renderAll();await afterLogin();if(welcome)toast('خوش آمدی '+state.user.name)}else if(state.user&&state.user.remote){setStoredAuthToken('');state.user=null;state.ownerEmail=null;applying=true;state.holdings=[];state.watch=[];state.alerts=[];state.remoteRevision=0;state.dirty=false;state.syncedSig='';syncDirty=false;syncBlocked=false;syncConflict=false;snapshots=loadSnapshotsFor(null);saveLocalOnly();applying=false;renderAll();}}catch{if(state.user&&state.user.remote)renderAll();}}
+try{const j=await api('/api/me');if(j.user&&j.user.email){switchAccountContext(j.user);renderAll();await afterLogin();if(welcome)toast('خوش آمدی '+state.user.name)}else if(state.user&&state.user.remote){setStoredAuthToken('');state.user=null;state.ownerEmail=null;applying=true;state.holdings=[];state.watch=[];state.alerts=[];state.featured=DEFAULT_FEATURED.slice();state.featuredCustomized=false;state.remoteRevision=0;state.dirty=false;state.pendingGuestCleanup=false;state.syncedSig='';syncDirty=false;syncBlocked=false;syncConflict=false;snapshots=loadSnapshotsFor(null);try{localStorage.setItem('darayi-v5',JSON.stringify(state));}catch{}applying=false;renderAll();}}catch{if(state.user&&state.user.remote)renderAll();}}
 const faDigits=v=>String(v).replace(/[۰-۹]/g,d=>'۰۱۲۳۴۵۶۷۸۹'.indexOf(d)).replace(/[٠-٩]/g,d=>'٠١٢٣٤٥٦٧٨٩'.indexOf(d));
 const emailRe=/^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const eyeSvg = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>`;
@@ -6919,6 +7209,14 @@ function authModal(initialOpt = 'email', prefill = {}) {
 
 function handleGoogleSignIn(prefillEmail = '') {
   if (window.authConfig && window.authConfig.google) {
+    if (!(state.user && state.user.remote) && (hasMeaningfulData(state) || (Array.isArray(snapshots) && snapshots.length > 0))) {
+      try {
+        const guestSnapshot = JSON.stringify({ ...state, user: null, ownerEmail: null });
+        localStorage.setItem('darayi-v5', guestSnapshot);
+        localStorage.setItem(GUEST_STATE_KEY, guestSnapshot);
+      } catch {}
+      saveSnapshotsFor(null, snapshots);
+    }
     location.href = '/api/auth/google/start';
     return;
   }
@@ -7173,8 +7471,10 @@ function loginForm() {
     state.alerts = [];
     state.featured = DEFAULT_FEATURED.slice();
     state.featuredCustomized = false;
+    state.homeView = 'grid';
     state.remoteRevision = 0;
     state.dirty = false;
+    state.pendingGuestCleanup = false;
     state.syncedSig = '';
     snapshots = [];
     clearTimeout(syncTimer);
@@ -7209,8 +7509,10 @@ function loginForm() {
       state.alerts = [];
       state.featured = DEFAULT_FEATURED.slice();
       state.featuredCustomized = false;
+      state.homeView = 'grid';
       state.remoteRevision = 0;
       state.dirty = false;
+      state.pendingGuestCleanup = false;
       state.syncedSig = '';
       snapshots = [];
       clearTimeout(syncTimer);
@@ -8131,10 +8433,11 @@ function renderHome(){
   }
   if ($('#assetCount')) $('#assetCount').textContent = fmt.format(assets.length) + ' بازار';
   if ($('#tradeCount')) $('#tradeCount').textContent = fmt.format(state.holdings.length) + ' ثبت';
-  if ($('#watchCount')) $('#watchCount').textContent = fmt.format(new Set([...state.watch, ...state.alerts.map(x => x.assetId)]).size) + ' دارایی زیرنظر';
+  if ($('#watchCount')) $('#watchCount').textContent = fmt.format(new Set([...state.featured, ...state.alerts.map(x => x.assetId)]).size) + ' دارایی زیرنظر';
   if ($('#homeChart')) renderSnapshots($('#homeChart'), 'ALL');
   renderFeatured();
   renderMarketMovers();
+  renderWatch();
   if ($('#homeAllocation')) renderAllocation($('#homeAllocation'));
   fitHero();
   renderAlertsPreview();
@@ -8464,7 +8767,7 @@ function renderMarket(){
   
   // Market Pulse Stats for active filter/category
   const targetCategoryAssets = assets.filter(a => {
-    if (state.filter === 'watch') return state.watch.includes(a.id);
+    if (state.filter === 'watch') return state.featured.includes(a.id);
     if (state.filter !== 'all') return a.cat === state.filter;
     return true;
   });
@@ -8496,8 +8799,8 @@ function renderMarket(){
 
   // Filter items
   let filtered = assets.filter(a => {
-    if (state.filter === 'watch') return state.watch.includes(a.id);
-    if (state.filter !== 'all' && a.cat !== state.filter) return false;
+    if (state.filter === 'watch' && !state.featured.includes(a.id)) return false;
+    if (state.filter !== 'all' && state.filter !== 'watch' && a.cat !== state.filter) return false;
     if (q && !normFa(a.name + ' ' + a.symbol + ' ' + (a.en || '')).includes(q)) return false;
     return true;
   });
@@ -8549,7 +8852,9 @@ function renderMarket(){
     checkMarketAutoLoad();
   });
 }
-function renderWatch(){}
+function renderWatch(){
+  // Watchlist is unified with dashboard featured assets (#featuredGrid), rendered by renderFeatured().
+}
 function renderAllocation(target){if(!state.holdings.length){target.innerHTML=`<div class="empty" style="grid-column:1/-1"><b>هنوز خریدی ثبت نکردی</b><p style="margin:6px 0 0;line-height:1.7">بعد از ثبت خرید، ترکیب دارایی‌ها به شکل نمودار دایره‌ای نمایش داده می‌شود.</p><div style="margin-top:12px"><button class="btn btn-lime" data-open-buy="1">＋ ثبت خرید</button></div></div>`;return}const rows=safeLedger().positions.map(h=>({a:asset(h.assetId),val:currentValue(h)})).filter(x=>x.val>0);const byAsset=new Map();rows.forEach(x=>byAsset.set(x.a.id,{a:x.a,val:(byAsset.get(x.a.id)?.val||0)+x.val}));const items=[...byAsset.values()].sort((a,b)=>b.val-a.val);const total=items.reduce((sum,x)=>sum+x.val,0);const palette=['#d7ff61','#58c5a5','#7c6cff','#ffb45e','#4eb8e8','#ed7b9b','#d7a4ff','#e9c34a','#4f8fda','#f08d63'];let at=0;const stops=items.map((x,i)=>{const from=at;at+=x.val/total*100;return `${palette[i%palette.length]} ${from.toFixed(2)}% ${at.toFixed(2)}%`}).join(',');target.innerHTML=`<div class="allocation-donut-wrap"><div class="allocation-donut" role="img" aria-label="نمودار دایره‌ای ترکیب سبد" style="background:conic-gradient(${stops})"></div><div class="donut-center"><span>ارزش سبد</span><b>${fmt.format(items.length)} دارایی</b></div></div><div class="allocation-legend">${items.map((x,i)=>`<div class="allocation-legend-row"><span class="swatch" style="background:${palette[i%palette.length]}"></span><span>${escapeHtml(x.a.name)}</span><strong>${fmt.format(x.val/total*100)}٪</strong></div>`).join('')}</div>`}
 let lastMoversSig = '';
 function renderMarketMovers(){
@@ -10446,7 +10751,8 @@ function alertForm(selectedId=null,editIdx=null){
     if(!(price>0)){toast('قیمت هدف را وارد کن.');$('#alertPrice').focus();return}
     const assetId=$('#alertAsset').value,data={id:al?.id||uid(),assetId,direction:$('#alertDirection').value,price,currency:al&&al.assetId===assetId?al.currency:asset(assetId).currency,triggeredAt:null};
     if(al)state.alerts[editIdx]=data;else state.alerts.push(data);
-    if(!state.watch.includes(assetId))state.watch.push(assetId);
+    if(!state.featured.includes(assetId)&&state.featured.length<24){state.featured.push(assetId);state.featuredCustomized=true;}
+    state.watch=state.featured.slice();
     evaluateAlerts();
     persist();
     renderAll();
@@ -10527,15 +10833,21 @@ function detail(id) {
         <b>${escapeHtml(catName(a.cat))}</b>
       </div>
     </div>
-    <div class="page-actions" style="margin-top:14px">
-      <button class="btn btn-lime" id="detailBuy" style="flex:1"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-1px;margin-left:4px"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>ثبت معامله</button>
-      <button class="btn btn-soft" id="detailAlert" style="flex:1"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-1px;margin-left:4px"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>هشدار قیمت</button>
+    <div class="page-actions detail-actions" style="margin-top:14px">
+      <button class="btn btn-lime" type="button" id="detailBuy" style="flex:1 1 130px"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-1px;margin-left:4px"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>ثبت معامله</button>
+      <button class="btn btn-soft" type="button" id="detailAlert" style="flex:1 1 130px"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-1px;margin-left:4px"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>هشدار قیمت</button>
+      <button class="btn btn-soft ${state.featured.includes(id) ? 'detail-watch-active' : ''}" type="button" id="detailWatch" aria-pressed="${state.featured.includes(id)}" style="flex:1 1 100%"></button>
     </div>
   `);
   activeDetailId = id;
+  updateDetailWatchBtn(id);
 
   $('#detailBuy').onclick = () => buyForm(null, id);
   $('#detailAlert').onclick = () => alertForm(id);
+  $('#detailWatch').onclick = (e) => {
+    if (e) { e.preventDefault(); e.stopPropagation(); }
+    toggleWatch(id);
+  };
   $('#detailRanges').addEventListener('click', e => {
     const b = e.target.closest('[data-detail-range]');
     if (!b) return;
@@ -10543,6 +10855,16 @@ function detail(id) {
     loadChart(a, b.dataset.detailRange, false);
   });
   loadChart(a, defaultRange, true);
+}
+function updateDetailWatchBtn(id){
+  const btn = $('#detailWatch');
+  if (!btn) return;
+  const watched = Array.isArray(state.featured) && state.featured.includes(id);
+  btn.classList.toggle('detail-watch-active', watched);
+  btn.setAttribute('aria-pressed', String(watched));
+  btn.innerHTML = watched
+    ? `<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-2px;margin-left:5px"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>حذف از واچ‌لیست`
+    : `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-2px;margin-left:5px"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>افزودن به واچ‌لیست`;
 }
 function setupFeaturedDrag(){const grid=$('#featuredGrid');if(!grid)return;let pend=null,raf=0,px=0,py=0;const reduce=matchMedia('(prefers-reduced-motion:reduce)').matches;
 const cards=()=>[...grid.querySelectorAll('.market-card,.market-list-row')];
@@ -10554,7 +10876,7 @@ function move(){fd.ghost.style.transform=`translate(${px-fd.ox}px,${py-fd.oy}px)
 function tick(){if(!fd)return;const h=innerHeight;let dy=0;if(py<90)dy=-Math.ceil((90-py)/6);else if(py>h-120)dy=Math.ceil((py-(h-120))/6);if(dy)scrollBy(0,Math.max(-18,Math.min(18,dy)));hit();raf=requestAnimationFrame(tick)}
 function start(){const c=pend.card,r=c.getBoundingClientRect(),g=c.cloneNode(true);g.classList.add('drag-ghost');g.removeAttribute('data-detail');g.style.width=r.width+'px';g.style.height=r.height+'px';document.body.appendChild(g);
 fd={card:c,ghost:g,ox:pend.x-r.left,oy:pend.y-r.top,lock:0,orig:state.featured.join()};clearTimeout(pend.timer);pend=null;c.classList.add('drag-placeholder');document.body.classList.add('is-reordering');document.documentElement.style.scrollBehavior='auto';navigator.vibrate?.(15);move();tick()}
-function end(commit){if(!fd)return;const f=fd;cancelAnimationFrame(raf);if(commit){state.featured=cards().map(c=>c.dataset.detail);persist()}f.ghost.remove();document.body.classList.remove('is-reordering');document.documentElement.style.scrollBehavior='';fd=null;renderFeatured();if(commit&&state.featured.join()!==f.orig)toast('ترتیب جدید ذخیره شد');suppress=true;setTimeout(()=>{suppress=false},350)}
+function end(commit){if(!fd)return;const f=fd;cancelAnimationFrame(raf);if(commit){state.featured=cards().map(c=>c.dataset.detail);state.watch=state.featured.slice();state.featuredCustomized=true;persist()}f.ghost.remove();document.body.classList.remove('is-reordering');document.documentElement.style.scrollBehavior='';fd=null;renderFeatured();if(commit&&state.featured.join()!==f.orig)toast('ترتیب جدید ذخیره شد');suppress=true;setTimeout(()=>{suppress=false},350)}
 grid.addEventListener('pointerdown',e=>{if(!e.isPrimary||(e.pointerType==='mouse'&&e.button!==0)||pend||fd)return;const card=e.target.closest('.market-card,.market-list-row');if(!card)return;px=e.clientX;py=e.clientY;pend={card,id:e.pointerId,x:px,y:py,type:e.pointerType,timer:0};if(e.pointerType==='mouse'){try{card.setPointerCapture(e.pointerId)}catch{}}else pend.timer=setTimeout(()=>{if(pend)start()},320)});
 grid.addEventListener('pointermove',e=>{if(!e.isPrimary)return;px=e.clientX;py=e.clientY;if(fd){move();return}if(!pend)return;const d=Math.hypot(px-pend.x,py-pend.y);if(pend.type==='mouse'){if(d>5)start()}else if(d>8)cancelPend()});
 grid.addEventListener('pointerup',e=>{if(!e.isPrimary)return;if(fd)end(true);else cancelPend()});
@@ -10563,10 +10885,35 @@ grid.addEventListener('touchmove',e=>{if(fd)e.preventDefault()},{passive:false})
 grid.addEventListener('contextmenu',e=>{if(pend||fd)e.preventDefault()});
 grid.addEventListener('click',e=>{if(suppress){e.preventDefault();e.stopPropagation()}},true);
 addEventListener('blur',()=>{if(fd)end(false);cancelPend()})}
-function toggleWatch(id){state.watch=state.watch.includes(id)?state.watch.filter(x=>x!==id):[...state.watch,id];persist();renderAll();toast(state.watch.includes(id)?'به واچ‌لیست اضافه شد':'از واچ‌لیست حذف شد');if($('#modalBackdrop').classList.contains('open')&&activeDetailId===id)detail(id)}
+function toggleWatch(id){
+  if(typeof id!=='string'||!/^[a-z0-9]{1,20}$/.test(id))return;
+  const MAX=24;
+  const cur=Array.isArray(state.featured)?[...new Set(state.featured)]:DEFAULT_FEATURED.slice();
+  const exists=cur.includes(id);
+  if(exists){
+    if(cur.length<=1){toast('حداقل یک ارز باید در واچ‌لیست باقی بماند');return;}
+    state.featured=cur.filter(x=>x!==id);
+  }else{
+    if(cur.length>=MAX){toast('حداکثر ۲۴ ارز در واچ‌لیست قابل انتخاب است');return;}
+    state.featured=[...cur,id];
+  }
+  state.watch=state.featured.slice();
+  state.featuredCustomized=true;
+  sanitizeState();
+  persist();
+  if(state.user&&state.user.remote&&!syncBlocked&&!syncConflict&&navigator.onLine!==false){
+    clearTimeout(syncTimer);
+    pushRemote();
+  }
+  renderAll();
+  toast(state.featured.includes(id)?'به واچ‌لیست اضافه شد':'از واچ‌لیست حذف شد');
+  if($('#modalBackdrop').classList.contains('open')&&activeDetailId===id){
+    if($('#detailWatch'))updateDetailWatchBtn(id);else detail(id);
+  }
+}
 function download(name,data){const blob=new Blob([JSON.stringify(data,null,2)],{type:'application/json'}),url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000)}
 // Drag and drop is implemented in the dedicated order modal; this avoids accidental card taps on mobile.
-$$('[data-page]').forEach(b=>b.addEventListener('click',()=>goto(b.dataset.page)));document.addEventListener('click',e=>{const google=e.target.closest('.google-btn');if(google){e.preventDefault();e.stopPropagation();handleGoogleSignIn($('#aEmail')?.value||'');return}const mm=e.target.closest('[data-more-market]');if(mm){marketLimit+=60;renderMarket();return}const pick=e.target.closest('[data-pick-asset]');if(pick){const hidden=pick.closest('.asset-picker')?.querySelector('input[type=hidden]');if(hidden)hidden.value=pick.dataset.pickAsset;const ap=$('#alertPrice'),pa=asset(pick.dataset.pickAsset);if(ap&&!ap.dataset.touched)ap.value=groupedValue(String((pa.price||0)*(pa.currency==='IRT'&&rialOn()?10:1)));if($('#alertUnit')&&pa)$('#alertUnit').textContent='به قیمت ('+quoteUnit(pa)+')';$$('[data-pick-asset]').forEach(b=>b.setAttribute('aria-checked',String(b===pick)));}});document.addEventListener('click',e=>{const retry=e.target.closest('[data-retry-alert]');if(retry){retry.disabled=true;api('/api/me/alerts/'+encodeURIComponent(retry.dataset.retryAlert)+'/retry',{method:'POST'}).then(()=>{const a=state.alerts.find(a=>a.id===retry.dataset.retryAlert);if(a){a.attempts=0;a.triggeredAt=null;}toast('هشدار دوباره در صف بررسی قرار گرفت.');}).catch(()=>{retry.disabled=false;toast('تلاش مجدد ثبت نشد.');});return}const go=e.target.closest('[data-goto]');if(go){goto(go.dataset.goto);return}const buy=e.target.closest('[data-open-buy]');if(buy){buyForm();return}const d=e.target.closest('[data-detail]');if(d&&!e.target.closest('[data-watch]')&&!e.target.closest('[data-featured-handle]')&&!e.target.closest('[data-unwatch]')){detail(d.dataset.detail);return}const w=e.target.closest('[data-watch]');if(w){e.stopPropagation();toggleWatch(w.dataset.watch);return}const del=e.target.closest('[data-delete-holding]');if(del){askConfirm('این خرید حذف شود؟',()=>{const id=del.dataset.deleteHolding;const next=state.holdings.filter(h=>h.id!==id);try{ledger(next)}catch(e){toast(e.message);return}state.holdings=next;persist();renderAll();toast('خرید حذف شد')});return}const edit=e.target.closest('[data-edit-holding]');if(edit){buyForm(edit.dataset.editHolding);return}const da=e.target.closest('[data-del-alert]');if(da){e.stopPropagation();state.alerts.splice(Number(da.dataset.delAlert),1);persist();renderAll();toast('هشدار حذف شد');return}const ea=e.target.closest('[data-edit-alert]');if(ea){alertForm(null,Number(ea.dataset.editAlert));return}const uw=e.target.closest('[data-unwatch]');if(uw){e.stopPropagation();if(uw.dataset.busy)return;uw.dataset.busy='1';uw.textContent='☆';uw.classList.add('off');uw.setAttribute('aria-pressed','false');const id=uw.dataset.unwatch;setTimeout(()=>{state.watch=state.watch.filter(x=>x!==id);persist();renderAll();toast('از واچ‌لیست حذف شد')},220)}});
+$$('[data-page]').forEach(b=>b.addEventListener('click',()=>goto(b.dataset.page)));document.addEventListener('click',e=>{const google=e.target.closest('.google-btn');if(google){e.preventDefault();e.stopPropagation();handleGoogleSignIn($('#aEmail')?.value||'');return}const mm=e.target.closest('[data-more-market]');if(mm){marketLimit+=60;renderMarket();return}const pick=e.target.closest('[data-pick-asset]');if(pick){const hidden=pick.closest('.asset-picker')?.querySelector('input[type=hidden]');if(hidden)hidden.value=pick.dataset.pickAsset;const ap=$('#alertPrice'),pa=asset(pick.dataset.pickAsset);if(ap&&!ap.dataset.touched)ap.value=groupedValue(String((pa.price||0)*(pa.currency==='IRT'&&rialOn()?10:1)));if($('#alertUnit')&&pa)$('#alertUnit').textContent='به قیمت ('+quoteUnit(pa)+')';$$('[data-pick-asset]').forEach(b=>b.setAttribute('aria-checked',String(b===pick)));}});document.addEventListener('click',e=>{const retry=e.target.closest('[data-retry-alert]');if(retry){retry.disabled=true;api('/api/me/alerts/'+encodeURIComponent(retry.dataset.retryAlert)+'/retry',{method:'POST'}).then(()=>{const a=state.alerts.find(a=>a.id===retry.dataset.retryAlert);if(a){a.attempts=0;a.triggeredAt=null;}toast('هشدار دوباره در صف بررسی قرار گرفت.');}).catch(()=>{retry.disabled=false;toast('تلاش مجدد ثبت نشد.');});return}const go=e.target.closest('[data-goto]');if(go){goto(go.dataset.goto);return}const buy=e.target.closest('[data-open-buy]');if(buy){buyForm();return}const d=e.target.closest('[data-detail]');if(d&&!e.target.closest('[data-watch]')&&!e.target.closest('[data-featured-handle]')&&!e.target.closest('[data-unwatch]')){detail(d.dataset.detail);return}const w=e.target.closest('[data-watch]');if(w){e.stopPropagation();toggleWatch(w.dataset.watch);return}const del=e.target.closest('[data-delete-holding]');if(del){askConfirm('این خرید حذف شود؟',()=>{const id=del.dataset.deleteHolding;const next=state.holdings.filter(h=>h.id!==id);try{ledger(next)}catch(e){toast(e.message);return}state.holdings=next;persist();renderAll();toast('خرید حذف شد')});return}const edit=e.target.closest('[data-edit-holding]');if(edit){buyForm(edit.dataset.editHolding);return}const da=e.target.closest('[data-del-alert]');if(da){e.stopPropagation();state.alerts.splice(Number(da.dataset.delAlert),1);persist();renderAll();toast('هشدار حذف شد');return}const ea=e.target.closest('[data-edit-alert]');if(ea){alertForm(null,Number(ea.dataset.editAlert));return}const uw=e.target.closest('[data-unwatch]');if(uw){e.stopPropagation();toggleWatch(uw.dataset.unwatch);}});
 if ($('#editFeatured')) $('#editFeatured').onclick=featuredPicker;
 if ($('#loginBtn')) $('#loginBtn').onclick=loginForm;
 addEventListener('resize',fitHero);
@@ -10632,7 +10979,7 @@ function updatePrivacyUI(){
 function togglePrivacy(){state.privacy=!state.privacy;persist();renderAll();updatePrivacyUI();}
 if ($('#privacyBtn')) $('#privacyBtn').onclick=togglePrivacy;
 if ($('#themeBtn')) $('#themeBtn').onclick=()=>{state.theme=state.theme==='dark'?'light':'dark';persist();renderAll()};
-if ($('#backupBtn')) $('#backupBtn').onclick=()=>download('darayi-backup.json',{version:6,exportedAt:new Date().toISOString(),state,snapshots});if ($('#exportBtn')) $('#exportBtn').onclick=$('#backupBtn').onclick;$('#importBtn').onclick=()=>$('#importFile').click();$('#importFile').onchange=async e=>{const f=e.target.files[0];if(!f)return;try{const d=JSON.parse(await f.text()),s=d.state||d;if(!Array.isArray(s.holdings)||!Array.isArray(s.watch))throw Error('invalid');const oldState=state;state={...state,...s,user:state.user,ownerEmail:state.ownerEmail};if(Array.isArray(s.featured))state.featuredCustomized=true;sanitizeState();try{ledger()}catch(e){state=oldState;throw e}if(Array.isArray(d.snapshots))snapshots=d.snapshots.filter(p=>Array.isArray(p)&&p.length===2&&p.every(Number.isFinite));saveSnapshotsFor(state.ownerEmail,snapshots);persist();renderAll();toast('پشتیبان بازیابی شد')}catch{toast('فایل پشتیبان معتبر نیست')}e.target.value=''};$('#clearData').onclick=()=>{askConfirm('همهٔ خریدها، هشدارها و تنظیمات ذخیره‌شده روی این دستگاه حذف شوند؟',()=>{const curEmail=state.ownerEmail||state.user?.email||null;setStoredAuthToken('');applying=true;try{localStorage.removeItem('darayi-v5');localStorage.removeItem('darayi-valuations-v1');localStorage.removeItem(GUEST_STATE_KEY);localStorage.removeItem(GUEST_SNAP_KEY);if(curEmail){localStorage.removeItem(acctStateKey(curEmail));localStorage.removeItem(acctSnapKey(curEmail));}}catch{}snapshots=[];clearTimeout(syncTimer);syncDirty=false;syncConflict=false;syncBlocked=false;state={ownerEmail:null,featuredCustomized:false,dirty:false,remoteRevision:0,syncedSig:'',holdings:[],watch:[],alerts:[],featured:DEFAULT_FEATURED.slice(),theme:'light',unit:'toman',portfolioUnit:'toman',privacy:false,filter:'all',query:'',lastSync:null};saveLocalOnly();applying=false;renderAll();toast('اطلاعات این دستگاه پاک شد')})};
+if ($('#backupBtn')) $('#backupBtn').onclick=()=>download('darayi-backup.json',{version:6,exportedAt:new Date().toISOString(),state,snapshots});if ($('#exportBtn')) $('#exportBtn').onclick=$('#backupBtn').onclick;$('#importBtn').onclick=()=>$('#importFile').click();$('#importFile').onchange=async e=>{const f=e.target.files[0];if(!f)return;try{const d=JSON.parse(await f.text()),s=d.state||d;if(!Array.isArray(s.holdings)||!Array.isArray(s.watch))throw Error('invalid');const oldState=state;state={...state,...s,user:state.user,ownerEmail:state.ownerEmail};if(Array.isArray(s.featured))state.featuredCustomized=true;sanitizeState();try{ledger()}catch(e){state=oldState;throw e}if(Array.isArray(d.snapshots))snapshots=d.snapshots.filter(p=>Array.isArray(p)&&p.length===2&&p.every(Number.isFinite));saveSnapshotsFor(state.ownerEmail,snapshots);persist();renderAll();toast('پشتیبان بازیابی شد')}catch{toast('فایل پشتیبان معتبر نیست')}e.target.value=''};$('#clearData').onclick=()=>{askConfirm('همهٔ خریدها، هشدارها و تنظیمات ذخیره‌شده روی این دستگاه حذف شوند؟',()=>{const curEmail=state.ownerEmail||state.user?.email||null;setStoredAuthToken('');applying=true;try{localStorage.removeItem('darayi-v5');localStorage.removeItem('darayi-valuations-v1');localStorage.removeItem(GUEST_STATE_KEY);localStorage.removeItem(GUEST_SNAP_KEY);if(curEmail){localStorage.removeItem(acctStateKey(curEmail));localStorage.removeItem(acctSnapKey(curEmail));}}catch{}snapshots=[];clearTimeout(syncTimer);syncDirty=false;syncConflict=false;syncBlocked=false;state={ownerEmail:null,featuredCustomized:false,pendingGuestCleanup:false,dirty:false,remoteRevision:0,syncedSig:'',holdings:[],watch:[],alerts:[],featured:DEFAULT_FEATURED.slice(),homeView:'grid',theme:'light',unit:'toman',portfolioUnit:'toman',privacy:false,filter:'all',query:'',lastSync:null};saveLocalOnly();applying=false;renderAll();toast('اطلاعات این دستگاه پاک شد')})};
 const cardObserver=new MutationObserver(()=>{hydrateSparks()});['#marketGrid','#featuredGrid','#winners','#losers'].forEach(sel=>{const el=$(sel);if(el)cardObserver.observe(el,{childList:true});});loadPriceCache();loadCryptoIconsOnce();setupFeaturedDrag();setupDragToScroll();renderAll();goto('home');
 let splashPending = false;
 let statusIntroTimer = 0;

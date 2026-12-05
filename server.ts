@@ -3605,8 +3605,8 @@ function cleanUserData(raw: any, prevAlerts: any[] = []) {
     ? [...new Set(raw.watch.map((x: any) => String(x)).filter((x: string) => /^[a-z0-9]{1,20}$/.test(x)))].slice(0, 200)
     : [];
   const featured = Array.isArray(raw?.featured)
-    ? [...new Set(raw.featured.map((x: any) => String(x)).filter((x: string) => /^[a-z0-9]{1,20}$/.test(x)))].slice(0, 20)
-    : ['usd', 'gold18', 'btc', 'usdt', 'eur', 'sol'];
+    ? [...new Set(raw.featured.map((x: any) => String(x)).filter((x: string) => /^[a-z0-9]{1,20}$/.test(x)))].slice(0, 24)
+    : ['usd', 'usdt', 'gold18', 'btc', 'eur', 'gbp', 'try', 'cad', 'coin'];
   const alerts = Array.isArray(raw?.alerts)
     ? raw.alerts
         .filter((x: any) => x && /^[a-z0-9]{1,20}$/.test(String(x.assetId || '')) && (x.direction === 'above' || x.direction === 'below') && Number(x.price) > 0 && Number.isFinite(Number(x.price)))
@@ -3620,19 +3620,25 @@ function cleanUserData(raw: any, prevAlerts: any[] = []) {
             assetId: String(x.assetId),
             direction: x.direction,
             price: Number(x.price),
-            currency: x.currency === 'USD' ? 'USD' : 'IRT',
+            currency: ['USD', 'USDT'].includes(x.currency) ? x.currency : 'IRT',
             triggeredAt: sameRule ? (prev.triggeredAt || x.triggeredAt || null) : (x.triggeredAt || null),
             attempts: sameRule ? (prev.attempts || 0) : 0
           };
         })
     : [];
   const s = raw?.settings || {};
-  const settings = {
+  const settings: Record<string, any> = {
     theme: s.theme === 'dark' ? 'dark' : 'light',
     unit: s.unit === 'rial' ? 'rial' : 'toman',
     privacy: Boolean(s.privacy),
-    filter: ['all', 'gold', 'currency', 'crypto', 'watch'].includes(s.filter) ? s.filter : 'all'
+    filter: ['all', 'gold', 'currency', 'crypto', 'global', 'watch'].includes(s.filter) ? s.filter : 'all'
   };
+  if (s.homeView === 'grid' || s.homeView === 'list') {
+    settings.homeView = s.homeView;
+  }
+  if (typeof s.portfolioUnit === 'string' && /^[a-z0-9]{1,20}$/.test(s.portfolioUnit)) {
+    settings.portfolioUnit = s.portfolioUnit;
+  }
   return { holdings, watch, featured, alerts, settings };
 }
 

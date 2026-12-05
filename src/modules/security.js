@@ -404,6 +404,8 @@ export function isSafePublicUrl(rawUrl) {
 const num = (v) => (typeof v === 'number' || typeof v === 'string') && v !== '' ? Number(v) : NaN;
 const str = (v, n) => (typeof v === 'string' ? v.slice(0, n) : '');
 
+const PORTFOLIO_UNIT_IDS_ALLOWLIST = ['toman', 'rial', 'usd', 'eur', 'gbp', 'aed', 'try', 'cny', 'cad', 'aud', 'chf', 'sar', 'qar', 'kwd', 'omr', 'iqd', 'afn', 'rub', 'inr', 'usdt', 'btc', 'eth', 'sol', 'gold18', 'gold24', 'gram', 'coin', 'bahar', 'halfcoin', 'quartercoin', 'gramcoin', 'silver999'];
+
 export function cleanData(b) {
   const raw = b && typeof b === 'object' ? b : {};
   const known = (id) => typeof id === 'string' && /^[a-z0-9]{1,20}$/.test(id);
@@ -450,8 +452,14 @@ export function cleanData(b) {
     theme: s.theme === 'dark' ? 'dark' : 'light',
     unit: s.unit === 'rial' ? 'rial' : 'toman',
     privacy: !!s.privacy,
-    filter: ['all', 'currency', 'gold', 'crypto', 'global'].includes(s.filter) ? s.filter : 'all'
+    filter: ['all', 'currency', 'gold', 'crypto', 'global', 'watch'].includes(s.filter) ? s.filter : 'all'
   };
+  if (s.homeView === 'grid' || s.homeView === 'list') {
+    settings.homeView = s.homeView;
+  }
+  if (typeof s.portfolioUnit === 'string' && PORTFOLIO_UNIT_IDS_ALLOWLIST.includes(s.portfolioUnit)) {
+    settings.portfolioUnit = s.portfolioUnit;
+  }
   return { holdings, watch, featured, alerts, settings };
 }
 
