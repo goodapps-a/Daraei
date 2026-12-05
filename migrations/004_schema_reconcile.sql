@@ -107,6 +107,7 @@ CREATE TABLE IF NOT EXISTS price_history_v2 (
   asset_id TEXT NOT NULL,
   t INTEGER NOT NULL,
   price REAL NOT NULL,
+  src TEXT NOT NULL DEFAULT '',
   PRIMARY KEY (asset_id, t)
 );
 

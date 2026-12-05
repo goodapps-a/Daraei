@@ -21,7 +21,7 @@
  * | hasActiveAlertsCache          | D1 (alerts WHERE triggered_at NULL)| 30m (1800s) | جلوگیری از اسکن جدول هشدارها در صورت نبود هشدار فعال  |
  * ============================================================================
  */
-import { NERKHARA_MAP, BONBAST_MAP, parseBonbastPayload, preservePricePrecision, DOMESTIC_META, ALL_DOMESTIC_IDS, D1_HISTORY_ASSET_IDS, KV_SNAPSHOT_KEY, KV_SNAPSHOT_VERSION, parseUtcTimestamp, isTehranMarketOpen, getStaleThresholdSec, isPriceItemStale, normalizeCandleOpenTimeSec, parseBinanceKlineEntry, buildHistoryMetadata, resolveCryptoIconByAssetId, filterIsolatedHistorySpikes, pruneStaleCryptoItems, setBoundedMapEntry } from './modules/market-core.js';
+import { NERKHARA_MAP, BONBAST_MAP, parseBonbastPayload, preservePricePrecision, DOMESTIC_META, ALL_DOMESTIC_IDS, D1_HISTORY_ASSET_IDS, KV_SNAPSHOT_KEY, KV_SNAPSHOT_VERSION, SPARKS_SNAPSHOT_KEY, SPARKS_SNAPSHOT_VERSION, SPARK_MAX_POINTS, SPARK_WINDOW_SEC, downsampleSparkPoints, mergeRollingSparkPoints, emptySparksSnapshot, normalizeSparksSnapshotMeta, normalizeHistorySourceTag, selectConsistentIntradaySeries, isArchiveAnchorCompatible, parseUtcTimestamp, isTehranMarketOpen, getStaleThresholdSec, isPriceItemStale, normalizeCandleOpenTimeSec, parseBinanceKlineEntry, buildHistoryMetadata, resolveCryptoIconByAssetId, filterIsolatedHistorySpikes, pruneStaleCryptoItems, setBoundedMapEntry } from './modules/market-core.js';
 import { enc, SEC_HEADERS, PROD_CSP, buildHtmlCsp, b64u, b64uDec, teq, sha256, sha256Hex, hmacB64u, isValidAndroidPackageName, parseAndroidCertFingerprints, buildAndroidAssetLinks, isValidAppExchangeCode, createSignedOAuthState, verifySignedOAuthState, encryptAppExchangeToken, decryptAppExchangeToken, createMemoryRateLimiter, cleanEmail, isEmail, okPass, normCode, getAdminEmails, getPrimaryAdminEmail, isEmailAdmin, getConfiguredAdminPassword, getAdminSecret, PBKDF2_DEFAULT, iterOf, pbkdf2, parsePbkdf2Hash, hashPassword, verifyPassword, isSafePublicUrl, cleanData, validateTransactions } from './modules/security.js';
 import { buildLocalCryptoIconsMap } from './modules/local-icons.js';
 export { cleanData, validateTransactions, isSafePublicUrl, hashPassword, verifyPassword, normCode, getAdminEmails, getPrimaryAdminEmail, isEmailAdmin, parseBonbastPayload, getAdminSecret };
@@ -176,11 +176,19 @@ const DEFAULT_SNAPSHOT_STALE_S = 360;
 const PRICE_EDGE_CACHE_MAX_TTL_S = 15;
 const COORDINATOR_READ_TTL_S = 5;
 const PRICES_EDGE_CACHE_KEY = 'https://edge.darayi.local/api/prices';
+const SPARKS_EDGE_CACHE_KEY = 'https://edge.darayi.local/api/sparks';
+const SPARKS_EDGE_CACHE_MAX_TTL_S = 60;
+const PRIORITY_SPARK_CRYPTO_IDS = ['btc', 'eth', 'sol', 'bnb', 'xrp', 'doge', 'ada', 'trx', 'avax', 'link', 'sui', 'ton', 'shib', 'dot', 'near', 'pepe', 'ltc', 'uni', 'atom', 'xlm', 'bch', 'arb', 'op', 'apt', 'inj', 'kas', 'tia', 'fet', 'xmr', 'usdc'];
 let inMemoryPrices = null;
 let inMemoryPricesTime = 0;
 let inMemoryPricesLoadedAt = 0;
 let inMemoryCoordinatorReadAt = 0;
 let inMemoryRefreshFailureAt = 0;
+let inMemorySparks = null;
+let inMemorySparksLoadedAt = 0;
+let inMemorySparksCoordReadAt = 0;
+let lastSparksKvWriteTime = 0;
+let lastSparksKvSig = '';
 let inMemoryDynamicIcons = null;
 let inMemoryDynamicIconsTime = 0;
 let inMemoryDynamicIconsJob = null;
@@ -300,7 +308,7 @@ const REQUIRED_SCHEMA_COLUMNS = {
   alert_state: ['alert_id', 'version'],
   kv: ['k', 'v', 'updated_at'],
   price_history: ['asset_id', 't', 'price'],
-  price_history_v2: ['asset_id', 't', 'price'],
+  price_history_v2: ['asset_id', 't', 'price', 'src'],
   api_keys: ['key_hash', 'label', 'active', 'created_at'],
   rate_limits: ['k', 'count', 'reset_at'],
   mail_deliveries: ['delivery_id', 'status', 'updated_at'],
@@ -308,7 +316,7 @@ const REQUIRED_SCHEMA_COLUMNS = {
   schema_migrations: ['version', 'name', 'applied_at', 'status', 'details'],
   app_auth_codes: ['code_hash', 'user_id', 'session_id_hash', 'token_enc', 'expires_at', 'created_at', 'consumed_at']
 };
-const CURRENT_SCHEMA_FINGERPRINT = 'v5_18t_11i_71c';
+const CURRENT_SCHEMA_FINGERPRINT = 'v6_18t_11i_72c';
 
 async function getTableColumnsSet(env, tableName, errors = null) {
   if (!env || !env.DB || !/^[a-zA-Z0-9_]+$/.test(tableName)) return new Set();
@@ -2265,7 +2273,10 @@ function serializeLastHistoryMap(existing = {}) {
   const out = { ...(existing && typeof existing === 'object' ? existing : {}) };
   for (const [id, entry] of lastD1RecordedMap.entries()) {
     if (entry && Number(entry.price) > 0 && Number(entry.t) > 0) {
-      out[id] = [preservePricePrecision(entry.price), Math.floor(Number(entry.t))];
+      const cleanSrc = normalizeHistorySourceTag(entry.src);
+      out[id] = cleanSrc
+        ? [preservePricePrecision(entry.price), Math.floor(Number(entry.t)), cleanSrc]
+        : [preservePricePrecision(entry.price), Math.floor(Number(entry.t))];
     }
   }
   return out;
@@ -2278,9 +2289,9 @@ function hydrateLastHistoryFromSnapshot(snap) {
     for (const [id, val] of Object.entries(lh)) {
       if (lastD1RecordedMap.has(id)) continue;
       if (Array.isArray(val) && Number(val[0]) > 0 && Number(val[1]) > 0) {
-        lastD1RecordedMap.set(id, { price: preservePricePrecision(val[0]), t: Math.floor(Number(val[1])) });
+        lastD1RecordedMap.set(id, { price: preservePricePrecision(val[0]), t: Math.floor(Number(val[1])), src: normalizeHistorySourceTag(val[2]) });
       } else if (val && typeof val === 'object' && Number(val.price) > 0 && Number(val.t) > 0) {
-        lastD1RecordedMap.set(id, { price: preservePricePrecision(val.price), t: Math.floor(Number(val.t)) });
+        lastD1RecordedMap.set(id, { price: preservePricePrecision(val.price), t: Math.floor(Number(val.t)), src: normalizeHistorySourceTag(val.src) });
       }
     }
   }
@@ -2298,7 +2309,7 @@ function computeSnapshotSignature(items, lastHistory = {}) {
   const histKeys = Object.keys(lastHistory || {}).sort();
   for (const hk of histKeys) {
     const hv = lastHistory[hk];
-    if (Array.isArray(hv)) parts.push(`h_${hk}:${hv[0]}:${hv[1]}`);
+    if (Array.isArray(hv)) parts.push(`h_${hk}:${hv[0]}:${hv[1]}:${hv[2] || ''}`);
   }
   return parts.join('|');
 }
@@ -2388,6 +2399,212 @@ export async function writePricesKvSnapshot(env, data, forceWrite = false) {
     console.error('KV snapshot write error:', e?.message);
     return false;
   }
+}
+
+function computeSparksSignature(sparks) {
+  if (!sparks || typeof sparks !== 'object') return '';
+  const keys = Object.keys(sparks).sort();
+  const parts = [];
+  for (const k of keys) {
+    const pts = sparks[k]?.p;
+    if (!Array.isArray(pts) || !pts.length) continue;
+    const last = pts[pts.length - 1];
+    parts.push(`${k}:${sparks[k]?.r || '1D'}:${pts.length}:${last[0]}:${last[1]}`);
+  }
+  return parts.join('|');
+}
+
+async function readSparksKvSnapshot(env) {
+  if (!hasPricesKv(env)) return null;
+  try {
+    const snap = await env.PRICES_KV.get(SPARKS_SNAPSHOT_KEY, { type: 'json', cacheTtl: 60 });
+    if (snap && typeof snap === 'object' && snap.sparks && typeof snap.sparks === 'object' && Object.keys(snap.sparks).length > 0) {
+      return normalizeSparksSnapshotMeta(snap);
+    }
+  } catch (e) {
+    console.error('KV sparks snapshot read error:', e?.message);
+  }
+  return null;
+}
+
+export async function writeSparksKvSnapshot(env, data, forceWrite = false) {
+  if (!hasPricesKv(env) || !data || !data.sparks || !Object.keys(data.sparks).length) return false;
+  const now = nowS();
+  const normalized = normalizeSparksSnapshotMeta(data);
+  const sig = computeSparksSignature(normalized.sparks);
+  if (lastSparksKvWriteTime > 0 && sig && sig === lastSparksKvSig && (now - lastSparksKvWriteTime < 1800)) {
+    return false;
+  }
+  if (!forceWrite && lastSparksKvWriteTime > 0 && (now - lastSparksKvWriteTime < 280)) {
+    return false;
+  }
+  try {
+    await env.PRICES_KV.put(SPARKS_SNAPSHOT_KEY, JSON.stringify(normalized));
+    lastSparksKvWriteTime = now;
+    lastSparksKvSig = sig;
+    return true;
+  } catch (e) {
+    console.error('KV sparks snapshot write error:', e?.message);
+    return false;
+  }
+}
+
+function syncIsolateSparks(snap) {
+  if (!snap || typeof snap !== 'object' || !snap.sparks || !Object.keys(snap.sparks).length) {
+    return inMemorySparks;
+  }
+  const normalized = normalizeSparksSnapshotMeta(snap);
+  const hasCur = Boolean(inMemorySparks && inMemorySparks.sparks && Object.keys(inMemorySparks.sparks).length > 0);
+  const curChecked = Number(inMemorySparks?.checkedAt || inMemorySparks?.updatedAt || 0);
+  const curSeq = Number(inMemorySparks?.snapshotSeq || 0);
+  const nextChecked = Number(normalized.checkedAt || normalized.updatedAt || 0);
+  const nextSeq = Number(normalized.snapshotSeq || 0);
+  if (hasCur && (nextChecked < curChecked || (nextChecked === curChecked && nextSeq < curSeq))) {
+    return inMemorySparks;
+  }
+  inMemorySparks = normalized;
+  inMemorySparksLoadedAt = nowS();
+  return inMemorySparks;
+}
+
+export const getSparks = async (env, opts = {}) => {
+  const t = nowS();
+  const freshnessS = getPriceFreshnessS(env);
+  const force = Boolean(opts && opts.force);
+  const hasCur = Boolean(inMemorySparks && inMemorySparks.sparks && Object.keys(inMemorySparks.sparks).length > 0);
+  const hasCoordinator = !opts.skipCoordinator && hasPriceCoordinator(env);
+
+  if (hasCoordinator) {
+    if (!force && inMemorySparksCoordReadAt > 0 && (t - inMemorySparksCoordReadAt < COORDINATOR_READ_TTL_S)) {
+      return inMemorySparks || emptySparksSnapshot();
+    }
+    inMemorySparksCoordReadAt = t;
+    try {
+      const stub = getPriceCoordinatorStub(env);
+      const coordRes = await stub.fetch(new Request('https://price-coordinator.internal/sparks', { method: 'GET' }));
+      if (coordRes && coordRes.ok) {
+        const body = await coordRes.json();
+        if (body && body.snapshot && body.snapshot.sparks && Object.keys(body.snapshot.sparks).length > 0) {
+          syncIsolateSparks(body.snapshot);
+          return inMemorySparks;
+        }
+      }
+    } catch {}
+  } else if (!force && hasCur && inMemorySparksLoadedAt > 0 && (t - inMemorySparksLoadedAt < Math.min(freshnessS, 30))) {
+    return inMemorySparks;
+  }
+
+  const kvRefreshNeeded = !inMemorySparksLoadedAt || force || !hasCur || (t - inMemorySparksLoadedAt >= Math.min(freshnessS, 30));
+  if (!opts.skipKvRead && kvRefreshNeeded) {
+    inMemorySparksLoadedAt = t;
+    if (hasPricesKv(env)) {
+      const snap = await readSparksKvSnapshot(env);
+      if (snap) {
+        syncIsolateSparks(snap);
+      }
+    } else if (env && env.DB) {
+      try {
+        const row = await kvGet(env, SPARKS_SNAPSHOT_KEY);
+        if (row && row.v) {
+          const parsed = JSON.parse(row.v);
+          if (parsed && parsed.sparks && Object.keys(parsed.sparks).length > 0) {
+            if (!parsed.checkedAt) parsed.checkedAt = parsed.updatedAt || row.updated_at || 0;
+            syncIsolateSparks(parsed);
+          }
+        }
+      } catch {}
+    }
+  }
+
+  return inMemorySparks || emptySparksSnapshot();
+};
+
+export function publicSparks(snap, env = null, nowOverride = null) {
+  const t = Number.isFinite(nowOverride) ? Math.floor(nowOverride) : nowS();
+  const normalized = normalizeSparksSnapshotMeta(snap);
+  const count = Object.keys(normalized.sparks || {}).length;
+  const checkedAt = count > 0 ? normalized.checkedAt : 0;
+  const updatedAt = count > 0 ? normalized.updatedAt : 0;
+  const staleAfterSec = getSnapshotStaleS(env);
+  const ageSec = (count > 0 && checkedAt > 0) ? Math.max(0, t - checkedAt) : null;
+  const snapshotStatus = count === 0
+    ? 'empty'
+    : (ageSec === null || ageSec > staleAfterSec ? 'stale' : 'fresh');
+  const stale = snapshotStatus !== 'fresh';
+  const unavailable = count === 0;
+  return {
+    ok: true,
+    version: SPARKS_SNAPSHOT_VERSION,
+    snapshotId: count > 0 ? normalized.snapshotId : null,
+    snapshotSeq: count > 0 ? normalized.snapshotSeq : 0,
+    updatedAt,
+    checkedAt,
+    ageSec,
+    stale,
+    staleAfterSec,
+    snapshotStatus,
+    unavailable,
+    ...(unavailable ? { reason: 'no_sparks_snapshot_yet' } : {}),
+    source: 'server-sparks-snapshot',
+    count,
+    sparks: normalized.sparks
+  };
+}
+
+function buildPublicSparksResponse(sparksObj, env, now = nowS(), extraHeaders = {}, options = {}) {
+  const out = publicSparks(sparksObj || emptySparksSnapshot(), env, now);
+  const count = Number(out.count) || 0;
+  const staleLimit = getSnapshotStaleS(env);
+  const snapCheckedAt = Number(out.checkedAt || out.updatedAt || 0);
+  const snapAge = (count > 0 && snapCheckedAt > 0) ? Math.max(0, now - snapCheckedAt) : staleLimit;
+  const isFreshEnough = count > 0 && !out.stale && snapCheckedAt > 0 && snapAge <= staleLimit;
+  const remainingTtl = isFreshEnough
+    ? Math.max(1, Math.min(SPARKS_EDGE_CACHE_MAX_TTL_S, Math.max(1, staleLimit - snapAge)))
+    : 0;
+  const forceNoStore = Boolean(options && options.noStore);
+  const etag = out.snapshotId ? `"${out.snapshotId}"` : '"sparks-empty"';
+  const snapshotHeaders = {
+    'etag': etag,
+    'x-darayi-cached-at': String(now),
+    'x-darayi-sparks-at': String(snapCheckedAt),
+    'x-darayi-sparks-id': String(out.snapshotId || 'none'),
+    'x-darayi-sparks-seq': String(out.snapshotSeq || 0),
+    'x-darayi-sparks-status': String(out.snapshotStatus || 'empty')
+  };
+
+  if (forceNoStore || !isFreshEnough) {
+    return {
+      out,
+      cacheable: false,
+      etag,
+      snapshotAt: snapCheckedAt,
+      response: json(out, 200, {
+        ...extraHeaders,
+        'cache-control': 'no-store, no-cache, private, must-revalidate',
+        'cdn-cache-control': 'no-store',
+        'cloudflare-cdn-cache-control': 'no-store',
+        'pragma': 'no-cache',
+        ...snapshotHeaders
+      })
+    };
+  }
+
+  const cacheControl = `public, max-age=${remainingTtl}, s-maxage=${remainingTtl}, stale-while-revalidate=30`;
+  const cdnCacheControl = `public, max-age=${remainingTtl}, stale-while-revalidate=30`;
+  return {
+    out,
+    cacheable: true,
+    etag,
+    snapshotAt: snapCheckedAt,
+    response: json(out, 200, {
+      ...extraHeaders,
+      'cache-control': cacheControl,
+      'cdn-cache-control': cdnCacheControl,
+      'cloudflare-cdn-cache-control': cdnCacheControl,
+      'vary': extraHeaders.vary || 'Accept-Encoding',
+      ...snapshotHeaders
+    })
+  };
 }
 
 export function getPriceFreshnessS(env) {
@@ -2614,6 +2831,8 @@ export function publicPrices(p, env = null, nowOverride = null) {
     ...(unavailable ? { reason: 'no_snapshot_yet' } : {}),
     source: 'server-snapshot',
     marketOpen,
+    sparksSnapshotId: inMemorySparks?.snapshotId || null,
+    sparksUpdatedAt: Number(inMemorySparks?.updatedAt || inMemorySparks?.checkedAt || 0),
     items,
     feeds: normalized.feeds || {}
   };
@@ -2836,28 +3055,51 @@ async function waitForCoordinationState(getStateFn, maxWaitMs = IN_FLIGHT_WAIT_M
 let inMemoryRefreshLock = 0;
 let inFlightRefreshJob = null;
 let lastD1HistoryWriteTime = 0;
-const lastD1RecordedMap = new Map(); // asset_id -> { price, t }
+let priceHistorySrcColumnKnown = null; // null | boolean
+const lastD1RecordedMap = new Map(); // asset_id -> { price, t, src }
 const domesticIntradayTicks = new Map();
 
-function recordDomesticTick(id, ts, price) {
+async function hasPriceHistorySrcColumn(env) {
+  if (!env || !env.DB) return false;
+  if (priceHistorySrcColumnKnown !== null) return priceHistorySrcColumnKnown;
+  try {
+    const cols = await getTableColumnsSet(env, 'price_history_v2');
+    priceHistorySrcColumnKnown = cols.has('src');
+    return priceHistorySrcColumnKnown;
+  } catch {
+    return false;
+  }
+}
+
+function recordDomesticTick(id, ts, price, src = '') {
   if (!id || !(price > 0) || !(ts > 1600000000)) return;
   const exactPrice = preservePricePrecision(price);
   if (!(exactPrice > 0)) return;
+  const cleanSrc = normalizeHistorySourceTag(src);
   let arr = domesticIntradayTicks.get(id);
   if (!arr) {
     arr = [];
     domesticIntradayTicks.set(id, arr);
   }
   const last = arr[arr.length - 1];
-  if (!last || (ts - last[0] >= 180) || last[1] !== exactPrice) {
-    if (last && last[0] === ts) {
+  if (!last || (ts - last[0] >= 180) || last[1] !== exactPrice || (cleanSrc && (last[2] || '') !== cleanSrc)) {
+    if (last && last[0] === ts && (last[2] || '') === cleanSrc) {
       last[1] = exactPrice;
     } else if (!last || ts > last[0]) {
-      arr.push([ts, exactPrice]);
+      arr.push(cleanSrc ? [ts, exactPrice, cleanSrc] : [ts, exactPrice]);
+    } else {
+      // اگر نقطه منبع جدید زمان قدیمی‌تری نسبت به یک نقطهٔ منبع دیگر داشت، به صورت مرتب درج شود و منبع قبلی بازنویسی نشود
+      const dupIdx = arr.findIndex((p) => p[0] === ts && (p[2] || '') === cleanSrc);
+      if (dupIdx >= 0) {
+        arr[dupIdx][1] = exactPrice;
+      } else {
+        arr.push(cleanSrc ? [ts, exactPrice, cleanSrc] : [ts, exactPrice]);
+        arr.sort((a, b) => a[0] - b[0]);
+      }
     }
     const cutoff = ts - 172800; // 48h in memory
-    if (arr.length > 360 || (arr[0] && arr[0][0] < cutoff)) {
-      domesticIntradayTicks.set(id, arr.filter(p => p[0] >= cutoff).slice(-320));
+    if (arr.length > 420 || (arr[0] && arr[0][0] < cutoff)) {
+      domesticIntradayTicks.set(id, arr.filter(p => p[0] >= cutoff).slice(-360));
     }
   }
 }
@@ -2892,23 +3134,29 @@ export async function recordD1DomesticHistory(env, items, now = nowS(), forceCro
     const missingIds = D1_HISTORY_ASSET_IDS.filter(
       (id) => !lastD1RecordedMap.has(id) && items[id] && Number(items[id].price) > 0
     );
+    let useSrcCol = null;
     if (missingIds.length > 0) {
+      useSrcCol = await hasPriceHistorySrcColumn(env);
       try {
+        const sqlSelect = useSrcCol
+          ? 'SELECT asset_id,t,price,src FROM price_history_v2 WHERE asset_id=? ORDER BY t DESC LIMIT 1'
+          : 'SELECT asset_id,t,price FROM price_history_v2 WHERE asset_id=? ORDER BY t DESC LIMIT 1';
         const batchRes = await env.DB.batch(
-          missingIds.map((id) =>
-            env.DB.prepare('SELECT asset_id,t,price FROM price_history_v2 WHERE asset_id=? ORDER BY t DESC LIMIT 1').bind(id)
-          )
+          missingIds.map((id) => env.DB.prepare(sqlSelect).bind(id))
         );
         for (const res of (batchRes || [])) {
           const r = res && res.results && res.results[0];
           if (r && r.asset_id && Number(r.price) > 0) {
-            lastD1RecordedMap.set(r.asset_id, { price: Number(r.price), t: Number(r.t) });
+            lastD1RecordedMap.set(r.asset_id, {
+              price: Number(r.price),
+              t: Number(r.t),
+              src: normalizeHistorySourceTag(r.src)
+            });
           }
         }
       } catch {}
     }
 
-    const stmts = [];
     const pendingRecorded = [];
     for (const id of D1_HISTORY_ASSET_IDS) {
       const it = items[id];
@@ -2916,27 +3164,39 @@ export async function recordD1DomesticHistory(env, items, now = nowS(), forceCro
       if (isPriceItemStale(it, id, now)) continue;
       const price = preservePricePrecision(it.price);
       if (!(price > 0)) continue;
+      const srcTag = normalizeHistorySourceTag(it.src);
       const srcTs = Number(it.sourceTimestamp) > 0 ? Math.floor(Number(it.sourceTimestamp)) : 0;
       const itemT = Number(it.t) > 1500000000 ? Math.floor(Number(it.t)) : 0;
       // هرگز قیمت قدیمی یا بدون تغییر را با زمان فعلی (now) ثبت نکن؛ زمان معتبر منبع یا t واقعی داده حفظ می‌شود
       const effectiveTs = srcTs > 0 ? srcTs : (itemT > 0 ? itemT : now);
       const prev = lastD1RecordedMap.get(id);
       const priceChanged = !prev || prev.price !== price;
+      const sourceChanged = Boolean(prev && srcTag && prev.src && prev.src !== srcTag && effectiveTs > prev.t);
       const hasNewerTimestampHeartbeat = Boolean(prev && effectiveTs > prev.t && (effectiveTs - prev.t >= 900) && (now - effectiveTs <= 900));
-      if (priceChanged || hasNewerTimestampHeartbeat) {
-        stmts.push(
-          env.DB.prepare('INSERT OR IGNORE INTO price_history_v2 (asset_id, t, price) VALUES (?, ?, ?)').bind(id, effectiveTs, price)
-        );
-        pendingRecorded.push({ id, price, t: effectiveTs });
+      if (priceChanged || sourceChanged || hasNewerTimestampHeartbeat) {
+        pendingRecorded.push({ id, price, t: effectiveTs, src: srcTag });
       }
     }
 
-    if (stmts.length > 0) {
+    const stmts = [];
+    if (pendingRecorded.length > 0) {
+      if (useSrcCol === null) useSrcCol = await hasPriceHistorySrcColumn(env);
+      for (const rec of pendingRecorded) {
+        if (useSrcCol) {
+          stmts.push(
+            env.DB.prepare('INSERT OR IGNORE INTO price_history_v2 (asset_id, t, price, src) VALUES (?, ?, ?, ?)').bind(rec.id, rec.t, rec.price, rec.src)
+          );
+        } else {
+          stmts.push(
+            env.DB.prepare('INSERT OR IGNORE INTO price_history_v2 (asset_id, t, price) VALUES (?, ?, ?)').bind(rec.id, rec.t, rec.price)
+          );
+        }
+      }
       await env.DB.batch(stmts);
     }
 
     for (const rec of pendingRecorded) {
-      lastD1RecordedMap.set(rec.id, { price: rec.price, t: rec.t });
+      lastD1RecordedMap.set(rec.id, { price: rec.price, t: rec.t, src: rec.src });
     }
     if (inMemoryPrices && (pendingRecorded.length > 0 || missingIds.length > 0)) {
       inMemoryPrices.lastHistory = serializeLastHistoryMap(inMemoryPrices.lastHistory);
@@ -2949,19 +3209,31 @@ export async function recordD1DomesticHistory(env, items, now = nowS(), forceCro
   }
 }
 
-async function queryD1DomesticHistory(env, id, sinceTs) {
+async function queryD1DomesticHistoryRaw(env, id, sinceTs) {
   if (!env || !env.DB || !id) return [];
   try {
-    const res = await env.DB.prepare(
-      'SELECT t, price FROM price_history_v2 WHERE asset_id = ? AND t >= ? ORDER BY t ASC LIMIT 600'
-    ).bind(id, Math.floor(sinceTs)).all();
+    const useSrcCol = await hasPriceHistorySrcColumn(env);
+    const sql = useSrcCol
+      ? 'SELECT t, price, src FROM price_history_v2 WHERE asset_id = ? AND t >= ? ORDER BY t ASC LIMIT 600'
+      : 'SELECT t, price FROM price_history_v2 WHERE asset_id = ? AND t >= ? ORDER BY t ASC LIMIT 600';
+    const res = await env.DB.prepare(sql).bind(id, Math.floor(sinceTs)).all();
     return (res?.results || [])
       .filter(r => Number(r.t) > 1500000000 && Number(r.price) > 0)
-      .map(r => [Math.floor(Number(r.t)), preservePricePrecision(r.price)]);
+      .map(r => {
+        const s = normalizeHistorySourceTag(r.src);
+        return s
+          ? [Math.floor(Number(r.t)), preservePricePrecision(r.price), s]
+          : [Math.floor(Number(r.t)), preservePricePrecision(r.price)];
+      });
   } catch (e) {
     console.error('queryD1DomesticHistory error:', e?.message);
     return [];
   }
+}
+
+async function queryD1DomesticHistory(env, id, sinceTs, preferredSource = '') {
+  const raw = await queryD1DomesticHistoryRaw(env, id, sinceTs);
+  return selectConsistentIntradaySeries(raw, { preferredSource, minTs: Math.floor(sinceTs) }).points;
 }
 
 async function fetchBonbastData(nowSec = nowS()) {
@@ -3078,7 +3350,7 @@ async function refreshPricesLocal(env, force = false, skipSideEffects = false, c
         upstreamStale: false,
         ...extra
       };
-      if (unit === 'IRT') recordDomesticTick(id, effectiveT, price);
+      if (unit === 'IRT') recordDomesticTick(id, effectiveT, price, src);
       fresh.add(id);
       return true;
     };
@@ -3555,6 +3827,8 @@ export class PriceCoordinator {
     this.env = env;
     this.snapshot = null;
     this.loaded = false;
+    this.sparksSnapshot = null;
+    this.sparksLoaded = false;
     this.inFlightState = null;
     this.lastFailureAt = 0;
   }
@@ -3599,6 +3873,46 @@ export class PriceCoordinator {
     return this.snapshot;
   }
 
+  async _ensureSparksLoaded() {
+    if (this.sparksLoaded && this.sparksSnapshot && this.sparksSnapshot.sparks && Object.keys(this.sparksSnapshot.sparks).length > 0) {
+      return this.sparksSnapshot;
+    }
+    this.sparksLoaded = true;
+    try {
+      if (this.ctx && this.ctx.storage) {
+        const stored = await this.ctx.storage.get(SPARKS_SNAPSHOT_KEY);
+        if (stored && stored.sparks && Object.keys(stored.sparks).length > 0) {
+          this.sparksSnapshot = normalizeSparksSnapshotMeta(stored);
+          syncIsolateSparks(this.sparksSnapshot);
+          return this.sparksSnapshot;
+        }
+      }
+    } catch (e) {
+      console.error('PriceCoordinator sparks read error:', e?.message);
+    }
+    try {
+      if (hasPricesKv(this.env)) {
+        const kvSnap = await readSparksKvSnapshot(this.env);
+        if (kvSnap && kvSnap.sparks && Object.keys(kvSnap.sparks).length > 0) {
+          this.sparksSnapshot = kvSnap;
+          syncIsolateSparks(kvSnap);
+          return this.sparksSnapshot;
+        }
+      } else if (this.env && this.env.DB) {
+        const row = await kvGet(this.env, SPARKS_SNAPSHOT_KEY);
+        if (row && row.v) {
+          const parsed = JSON.parse(row.v);
+          if (parsed && parsed.sparks && Object.keys(parsed.sparks).length > 0) {
+            this.sparksSnapshot = normalizeSparksSnapshotMeta(parsed);
+            syncIsolateSparks(this.sparksSnapshot);
+            return this.sparksSnapshot;
+          }
+        }
+      }
+    } catch {}
+    return this.sparksSnapshot;
+  }
+
   async _persistSnapshot(nextSnap) {
     if (!nextSnap || !nextSnap.items || !Object.keys(nextSnap.items).length) return;
     this.snapshot = nextSnap;
@@ -3611,6 +3925,20 @@ export class PriceCoordinator {
     }
   }
 
+  async _persistSparksSnapshot(nextSnap) {
+    const normalized = normalizeSparksSnapshotMeta(nextSnap);
+    if (!normalized.sparks || !Object.keys(normalized.sparks).length) return;
+    this.sparksSnapshot = normalized;
+    this.sparksLoaded = true;
+    try {
+      if (this.ctx && this.ctx.storage) {
+        await this.ctx.storage.put(SPARKS_SNAPSHOT_KEY, normalized);
+      }
+    } catch (e) {
+      console.error('PriceCoordinator sparks put error:', e?.message);
+    }
+  }
+
   async fetch(req) {
     const url = new URL(req.url);
     const now = nowS();
@@ -3618,14 +3946,46 @@ export class PriceCoordinator {
     if (url.pathname === '/clear' && req.method === 'POST') {
       this.snapshot = null;
       this.loaded = false;
+      this.sparksSnapshot = null;
+      this.sparksLoaded = false;
       this.inFlightState = null;
       this.lastFailureAt = 0;
       try {
         if (this.ctx && this.ctx.storage) {
-          await this.ctx.storage.delete(KV_SNAPSHOT_KEY);
+          await Promise.allSettled([
+            this.ctx.storage.delete(KV_SNAPSHOT_KEY),
+            this.ctx.storage.delete(SPARKS_SNAPSHOT_KEY)
+          ]);
         }
       } catch {}
       return json({ ok: true });
+    }
+
+    if (url.pathname === '/sparks') {
+      await this._ensureSparksLoaded();
+      if (req.method === 'GET') {
+        return json({
+          ok: true,
+          snapshot: this.sparksSnapshot ? normalizeSparksSnapshotMeta(this.sparksSnapshot) : emptySparksSnapshot()
+        });
+      }
+      if (req.method === 'POST') {
+        let body = {};
+        try { body = await req.json(); } catch {}
+        const fromCron = Boolean(body && body.fromCron === true);
+        const source = typeof body?.source === 'string' ? body.source : (fromCron ? 'cron' : '');
+        if (!(fromCron || source === 'cron' || source === 'admin')) {
+          return json({ ok: false, blocked: true, error: 'server_scheduled_only' }, 403);
+        }
+        if (body && body.snapshot) {
+          await this._persistSparksSnapshot(body.snapshot);
+        }
+        return json({
+          ok: true,
+          snapshot: this.sparksSnapshot ? normalizeSparksSnapshotMeta(this.sparksSnapshot) : emptySparksSnapshot()
+        });
+      }
+      return json({ error: 'Not found' }, 404);
     }
 
     await this._ensureLoaded();
@@ -3937,12 +4297,13 @@ function parseArchiveRecTs(rec) {
   return 0;
 }
 
-// استخراج تاریخچه واقعی طلا، سکه و ارز بدون هیچ‌گونه نقطه مصنوعی، خط فرضی یا نقاط خارج از بازه انتخابی
+// استخراج تاریخچه واقعی طلا، سکه و ارز بدون هیچ‌گونه نقطه مصنوعی، خط فرضی، یا ترکیب منابع ناسازگار
 async function archiveHistory(id, range, liveItem = null, env = null) {
   const now = nowS();
   const span = RANGES[range] || 86400;
   const minTs = now - span;
   const maxSlice = range === '3D' ? 10 : range === '1W' ? 18 : range === '1M' ? 45 : 400;
+  const liveSrc = normalizeHistorySourceTag(liveItem?.src);
   const curPrice = (liveItem && Number(liveItem.price) > 0 && !isPriceItemStale(liveItem, id, now))
     ? preservePricePrecision(liveItem.price)
     : 0;
@@ -3950,40 +4311,48 @@ async function archiveHistory(id, range, liveItem = null, env = null) {
     ? Math.floor(Number(liveItem.sourceTimestamp))
     : (Number(liveItem?.t) > 1500000000 ? Math.floor(Number(liveItem.t)) : (Number(liveItem?.receivedAt) > 1500000000 ? Math.floor(Number(liveItem.receivedAt)) : 0));
 
-  // ۱. برای بازه‌های کوتاه‌مدت (1H و 1D): نقاط واقعی D1 + پر کردن ابتدای ۲۴ ساعت (برای 1D) با نرخ‌های بسته و باز واقعی روزانه در صورت نیاز
+  // ۱. برای بازه‌های کوتاه‌مدت (1H و 1D): نقاط واقعی یک منبع واحد در D1 + پر کردن هم‌منبع و کنترل‌شده ابتدای ۲۴ ساعت
   if (range === '1H' || range === '1D') {
     const windowStart = now - span;
-    const d1Pts = await queryD1DomesticHistory(env, id, windowStart);
-    const memPts = (id === 'usdt' && d1Pts.length >= 4) ? [] : (domesticIntradayTicks.get(id) || []).filter(p => p[0] >= windowStart && p[0] <= now + 60);
-    const combined = [...d1Pts, ...memPts];
-    if (curPrice > 0 && curTs >= windowStart && curTs <= now + 60) {
-      combined.push([curTs, curPrice]);
-    }
-    combined.sort((a, b) => a[0] - b[0]);
-    const deduped = [];
-    for (const pt of combined) {
-      if (deduped.length && deduped[deduped.length - 1][0] === pt[0]) {
-        deduped[deduped.length - 1][1] = pt[1];
-      } else {
-        deduped.push(pt);
-      }
-    }
+    const d1Pts = await queryD1DomesticHistoryRaw(env, id, windowStart);
+    const memPts = (id === 'usdt' && d1Pts.length >= 4)
+      ? []
+      : (domesticIntradayTicks.get(id) || []).filter(p => p[0] >= windowStart && p[0] <= now + 60);
+    const livePoint = (curPrice > 0 && curTs >= windowStart && curTs <= now + 60)
+      ? [curTs, curPrice, liveSrc]
+      : null;
+
+    const consistent = selectConsistentIntradaySeries([...d1Pts, ...memPts], {
+      preferredSource: liveSrc,
+      minTs: windowStart,
+      maxTs: now + 60,
+      livePoint
+    });
+    const deduped = consistent.points;
+    const canonicalSrc = consistent.canonicalSource || '';
 
     if (range === '1D' && (!deduped.length || deduped[0][0] > windowStart + 3600)) {
       const sym = id === 'usdt' ? 'USDT_IRR' : (IRAN_MARKET_MAP[id] || [])[0];
       const naId = NERKHARA_MAP[id];
-      const anchorPoints = [];
-      let foundAnchorAtWindowStart = false;
+      const targetAnchorSrc = canonicalSrc || liveSrc;
 
-      // واکشی هم‌زمان انکرهای iran-market و NerkhAra بدون انتظار پیاپی
+      // انتخاب هدفمند انکر روزانه مطابق منبع پیوسته دارایی؛ تنها در حالت Cold Start (< 2 نقطه) منبع جایگزین یکتا واکشی می‌شود
+      const needColdFallback = deduped.length < 2;
+      const shouldFetchIm = Boolean(sym) && (targetAnchorSrc === 'iran_market' || targetAnchorSrc === '' || needColdFallback);
+      const shouldFetchNa = Boolean(naId) && (targetAnchorSrc === 'nerkhara' || targetAnchorSrc === '' || needColdFallback);
+
       const [imAnchorSettled, naAnchorSettled] = await Promise.allSettled([
-        sym ? fetchIranMarketDailyRaw(sym) : Promise.resolve(null),
-        naId ? fetchNerkharaDailyRaw(naId) : Promise.resolve(null)
+        shouldFetchIm ? fetchIranMarketDailyRaw(sym) : Promise.resolve(null),
+        shouldFetchNa ? fetchNerkharaDailyRaw(naId) : Promise.resolve(null)
       ]);
       const jIm = imAnchorSettled.status === 'fulfilled' ? imAnchorSettled.value : null;
       const nj = naAnchorSettled.status === 'fulfilled' ? naAnchorSettled.value : null;
 
-      if (jIm) {
+      const upperBoundTs = deduped.length ? (deduped[0][0] - 300) : ((curTs > windowStart ? curTs : now) + 1);
+
+      const extractImAnchors = () => {
+        if (!jIm) return [];
+        const ptsOut = [];
         const records = Array.isArray(jIm?.data) ? jIm.data : jIm?.data?.records;
         const isToman = jIm?.meta?.unit === 'toman' || jIm?.meta?.currency === 'IRT';
         const div = isToman ? 1 : 10;
@@ -3998,27 +4367,29 @@ async function archiveHistory(id, range, liveItem = null, env = null) {
             if (startTs <= windowStart && (closeVal > 0 || openVal > 0)) {
               prevCloseForWindow = closeVal || openVal;
             }
-            if (openVal > 0 && startTs >= windowStart && startTs < (deduped[0]?.[0] || (curTs > windowStart ? curTs : now))) {
-              anchorPoints.push([startTs, openVal]);
+            if (openVal > 0 && startTs >= windowStart && startTs < upperBoundTs) {
+              ptsOut.push([startTs, openVal]);
             }
             if (closeVal > 0) {
               const pubMs = typeof jIm?.meta?.published_at === 'string' ? Date.parse(jIm.meta.published_at) : NaN;
               const recEndTs = (rec === recent[recent.length - 1] && Number.isFinite(pubMs))
                 ? Math.floor(pubMs / 1000)
                 : (startTs + 45000);
-              if (recEndTs >= windowStart && recEndTs <= now && (!deduped.length || recEndTs < deduped[0][0] - 300)) {
-                anchorPoints.push([recEndTs, closeVal]);
+              if (recEndTs >= windowStart && recEndTs <= now && recEndTs < upperBoundTs) {
+                ptsOut.push([recEndTs, closeVal]);
               }
             }
           }
-          if (prevCloseForWindow && prevCloseForWindow > 0) {
-            anchorPoints.unshift([windowStart, prevCloseForWindow]);
-            foundAnchorAtWindowStart = true;
+          if (prevCloseForWindow && prevCloseForWindow > 0 && windowStart < upperBoundTs) {
+            ptsOut.unshift([windowStart, prevCloseForWindow]);
           }
         }
-      }
+        return ptsOut;
+      };
 
-      if (!foundAnchorAtWindowStart && nj) {
+      const extractNaAnchors = () => {
+        if (!nj) return [];
+        const ptsOut = [];
         const pts = nj?.points;
         if (Array.isArray(pts) && pts.length) {
           const recentNa = pts.slice(-4);
@@ -4030,39 +4401,74 @@ async function archiveHistory(id, range, liveItem = null, env = null) {
             if (!/^\d{4}-\d{2}-\d{2}$/.test(dStr) || !(v > 0)) continue;
             const ts = Math.floor(Date.parse(`${dStr}T12:00:00Z`) / 1000);
             if (ts <= windowStart + 43200) bestVal = v;
-            if (ts >= windowStart && ts < (deduped[0]?.[0] || (curTs > windowStart ? curTs : now))) {
-              anchorPoints.push([ts, v]);
+            if (ts >= windowStart && ts <= now && ts < upperBoundTs) {
+              ptsOut.push([ts, v]);
             }
           }
-          if (bestVal > 0) {
-            anchorPoints.unshift([windowStart, bestVal]);
-            foundAnchorAtWindowStart = true;
+          if (bestVal > 0 && windowStart < upperBoundTs) {
+            ptsOut.unshift([windowStart, bestVal]);
           }
         }
-      }
+        return ptsOut;
+      };
 
-      if (anchorPoints.length) {
-        const merged = [...anchorPoints, ...deduped];
-        if (curPrice > 0 && curTs >= windowStart && curTs <= now + 60 && curTs > (merged.at(-1)?.[0] || 0)) {
-          merged.push([curTs, curPrice]);
-        }
-        merged.sort((a, b) => a[0] - b[0]);
-        const finalOut = [];
-        for (const pt of merged) {
-          if (finalOut.length && finalOut[finalOut.length - 1][0] === pt[0]) {
-            finalOut[finalOut.length - 1][1] = pt[1];
-          } else {
-            finalOut.push(pt);
+      const anchorCandidates = targetAnchorSrc === 'iran_market'
+        ? [{ src: 'iran_market', pts: extractImAnchors() }, { src: 'nerkhara', pts: extractNaAnchors() }]
+        : [{ src: 'nerkhara', pts: extractNaAnchors() }, { src: 'iran_market', pts: extractImAnchors() }];
+
+      if (deduped.length >= 2) {
+        // انکر فقط زمانی به ابتدای نقاط درون‌روزی اضافه می‌شود که با منبع سری اصلی هم‌خوان یا در مرز کاملاً پیوسته باشد
+        const compatibleAnchor = anchorCandidates.find(
+          (cand) => cand.pts.length > 0 && isArchiveAnchorCompatible(cand.src, canonicalSrc, cand.pts[cand.pts.length - 1][1], deduped[0][1])
+        );
+        if (compatibleAnchor) {
+          const merged = [...compatibleAnchor.pts, ...deduped];
+          merged.sort((a, b) => a[0] - b[0]);
+          const finalOut = [];
+          for (const pt of merged) {
+            if (finalOut.length && finalOut[finalOut.length - 1][0] === pt[0]) {
+              finalOut[finalOut.length - 1][1] = pt[1];
+            } else {
+              finalOut.push(pt);
+            }
           }
+          if (finalOut.length >= 2) return { points: finalOut, source: 'd1_intraday' };
         }
-        if (finalOut.length >= 2) return { points: finalOut, source: 'd1_intraday' };
+      } else {
+        // در حالت Cold Start (کمتر از ۲ نقطه درون‌روزی)، تنها از یک منبع آرشیو یکدست استفاده کن
+        const singleArchive = anchorCandidates.find((cand) => cand.pts.length > 0);
+        if (singleArchive) {
+          const merged = [...singleArchive.pts];
+          for (const pt of deduped) {
+            if (pt[0] > (merged[merged.length - 1]?.[0] || 0)) {
+              const lastP = merged[merged.length - 1]?.[1] || 0;
+              const sameSrcOrContinuous = (canonicalSrc === singleArchive.src) || (!canonicalSrc && lastP > 0 && Math.abs(pt[1] - lastP) / lastP <= 0.015);
+              if (sameSrcOrContinuous) merged.push(pt);
+            }
+          }
+          if (curPrice > 0 && curTs >= windowStart && curTs <= now + 60 && curTs > (merged.at(-1)?.[0] || 0)) {
+            const lastP = merged.at(-1)?.[1] || 0;
+            const liveCompatible = (liveSrc === singleArchive.src) || (!liveSrc && lastP > 0 && Math.abs(curPrice - lastP) / lastP <= 0.015);
+            if (liveCompatible) merged.push([curTs, curPrice]);
+          }
+          merged.sort((a, b) => a[0] - b[0]);
+          const finalOut = [];
+          for (const pt of merged) {
+            if (finalOut.length && finalOut[finalOut.length - 1][0] === pt[0]) {
+              finalOut[finalOut.length - 1][1] = pt[1];
+            } else {
+              finalOut.push(pt);
+            }
+          }
+          if (finalOut.length >= 2) return { points: finalOut, source: 'd1_intraday' };
+        }
       }
     }
 
     return { points: deduped.length >= 2 ? deduped : [], source: 'd1_intraday' };
   }
 
-  // ۲. برای بازه‌های چندروزه و بلندمدت (3D, 1W, 1M, 1Y): واکشی هم‌زمان آرشیو iran-market و NerkhAra (اولویت با iran-market)
+  // ۲. برای بازه‌های چندروزه و بلندمدت (3D, 1W, 1M, 1Y): واکشی هم‌زمان آرشیو iran-market و NerkhAra با اولویت هماهنگ با منبع زنده
   const sym = id === 'usdt' ? 'USDT_IRR' : (IRAN_MARKET_MAP[id] || [])[0];
   const naId = NERKHARA_MAP[id];
   const [imMultiSettled, naMultiSettled] = await Promise.allSettled([
@@ -4070,7 +4476,16 @@ async function archiveHistory(id, range, liveItem = null, env = null) {
     naId ? fetchNerkharaDailyRaw(naId) : Promise.resolve(null)
   ]);
 
-  if (sym && imMultiSettled.status === 'fulfilled' && imMultiSettled.value) {
+  const appendCompatibleMultiLiveTail = (out, archSource) => {
+    if (!(curPrice > 0) || curTs < minTs || curTs > now + 3600 || curTs <= (out.at(-1)?.[0] || 0)) return;
+    const lastP = out.at(-1)?.[1] || 0;
+    if (!liveSrc || liveSrc === archSource || (lastP > 0 && Math.abs(curPrice - lastP) / lastP <= 0.015)) {
+      out.push([curTs, curPrice]);
+    }
+  };
+
+  const tryImMulti = () => {
+    if (!sym || imMultiSettled.status !== 'fulfilled' || !imMultiSettled.value) return null;
     try {
       const j = imMultiSettled.value;
       const records = Array.isArray(j?.data) ? j.data : j?.data?.records;
@@ -4089,15 +4504,15 @@ async function archiveHistory(id, range, liveItem = null, env = null) {
         }
         parsedOut.sort((a, b) => a[0] - b[0]);
         const out = parsedOut.slice(-maxSlice);
-        if (curPrice > 0 && curTs >= minTs && curTs <= now + 3600 && curTs > (out.at(-1)?.[0] || 0)) {
-          out.push([curTs, curPrice]);
-        }
+        appendCompatibleMultiLiveTail(out, 'iran_market');
         if (out.length >= 2) return { points: out, source: 'iran_market' };
       }
     } catch {}
-  }
+    return null;
+  };
 
-  if (naId && naMultiSettled.status === 'fulfilled' && naMultiSettled.value) {
+  const tryNaMulti = () => {
+    if (!naId || naMultiSettled.status !== 'fulfilled' || !naMultiSettled.value) return null;
     try {
       const j = naMultiSettled.value;
       const pts = j?.points;
@@ -4115,12 +4530,17 @@ async function archiveHistory(id, range, liveItem = null, env = null) {
         }
         parsedOut.sort((a, b) => a[0] - b[0]);
         const out = parsedOut.slice(-maxSlice);
-        if (curPrice > 0 && curTs >= minTs && curTs <= now + 3600 && curTs > (out.at(-1)?.[0] || 0)) {
-          out.push([curTs, curPrice]);
-        }
+        appendCompatibleMultiLiveTail(out, 'nerkhara');
         if (out.length >= 2) return { points: out, source: 'nerkhara' };
       }
     } catch {}
+    return null;
+  };
+
+  const multiOrder = liveSrc === 'nerkhara' ? [tryNaMulti, tryImMulti] : [tryImMulti, tryNaMulti];
+  for (const fn of multiOrder) {
+    const hit = fn();
+    if (hit) return hit;
   }
 
   // منبع سوم تاریخچه روزانه (پشتیبان): آرشیو نرخ‌سنج (rates.json)
@@ -4153,9 +4573,7 @@ async function archiveHistory(id, range, liveItem = null, env = null) {
             }
             parsedOut.sort((a, b) => a[0] - b[0]);
             const out = parsedOut.slice(-maxSlice);
-            if (curPrice > 0 && curTs >= minTs && curTs <= now + 3600 && curTs > (out.at(-1)?.[0] || 0)) {
-              out.push([curTs, curPrice]);
-            }
+            appendCompatibleMultiLiveTail(out, 'nerkhsanj');
             if (out.length >= 2) return { points: out, source: 'nerkhsanj' };
           }
         }
@@ -4163,13 +4581,17 @@ async function archiveHistory(id, range, liveItem = null, env = null) {
     } catch {}
   }
 
-  // فقط در صورتی که هر سه آرشیو روزانه برای بازه 3D یا 1W در دسترس نباشند، به تاریخچه D1 مراجعه کن
+  // فقط در صورتی که هر سه آرشیو روزانه برای بازه 3D یا 1W در دسترس نباشند، به تاریخچه D1 (یک منبع پیوسته) مراجعه کن
   if (range === '3D' || range === '1W') {
-    const d1Fallback = await queryD1DomesticHistory(env, id, minTs);
-    if (curPrice > 0 && curTs >= minTs && curTs <= now + 3600 && curTs > (d1Fallback.at(-1)?.[0] || 0)) {
-      d1Fallback.push([curTs, curPrice]);
-    }
-    if (d1Fallback.length >= 2) return { points: d1Fallback, source: 'd1_intraday' };
+    const d1RawFallback = await queryD1DomesticHistoryRaw(env, id, minTs);
+    const livePtFallback = (curPrice > 0 && curTs >= minTs && curTs <= now + 3600) ? [curTs, curPrice, liveSrc] : null;
+    const consistentFallback = selectConsistentIntradaySeries(d1RawFallback, {
+      preferredSource: liveSrc,
+      minTs,
+      maxTs: now + 3600,
+      livePoint: livePtFallback
+    }).points;
+    if (consistentFallback.length >= 2) return { points: consistentFallback, source: 'd1_intraday' };
   }
   return { points: [], source: 'archive' };
 }
@@ -4365,7 +4787,9 @@ export async function history(env, url, ctx = null) {
           srcUsed = archRes.source || ((range === '1H' || range === '1D') ? 'd1_intraday' : 'archive');
         }
         if (pts.length >= 2) {
-          if (refP > 0 && liveRefTs > 1500000000 && liveRefTs <= t + 60) {
+          const itSrc = normalizeHistorySourceTag(it?.src);
+          const isWallexCompatibleLive = (srcUsed !== 'wallex' && srcUsed !== 'wallex_cache') || !itSrc || itSrc === 'wallex' || itSrc === 'wallex_depth_mid';
+          if (isWallexCompatibleLive && refP > 0 && liveRefTs > 1500000000 && liveRefTs <= t + 60) {
             const lastPt = pts[pts.length - 1];
             const roundedRef = Math.round(refP);
             if (lastPt && Math.abs(roundedRef - lastPt[1]) / (lastPt[1] || roundedRef) <= 0.15) {
@@ -4587,6 +5011,318 @@ export async function checkAlerts(env, items) {
   return sent;
 }
 
+export async function buildAndPersistServerSparks(env, pricesSnap, now = nowS(), opts = {}) {
+  const prevSnap = await getSparks(env, { force: true });
+  const prevSparks = (prevSnap && prevSnap.sparks && typeof prevSnap.sparks === 'object') ? prevSnap.sparks : {};
+  const items = (pricesSnap && pricesSnap.items && typeof pricesSnap.items === 'object') ? pricesSnap.items : {};
+  if (!Object.keys(items).length && !Object.keys(prevSparks).length) {
+    return prevSnap || emptySparksSnapshot();
+  }
+
+  const nextSparks = {};
+  for (const [id, entry] of Object.entries(prevSparks)) {
+    if (items[id] || ALL_DOMESTIC_IDS.includes(id)) {
+      nextSparks[id] = {
+        r: entry?.r || '1D',
+        p: Array.isArray(entry?.p) ? entry.p.slice() : [],
+        ...(entry?.s ? { s: entry.s } : {})
+      };
+    }
+  }
+
+  // ۱. دریافت یک‌جای تاریخچه ۲۴ ساعته تمام دارایی‌های داخلی و تتر از D1 با تنها یک کوئری (همراه با اطلاعات منبع هر نقطه)
+  const domesticSeriesMap = new Map();
+  if (env && env.DB) {
+    const useSrcCol = await hasPriceHistorySrcColumn(env);
+    try {
+      const sql1d = useSrcCol
+        ? 'SELECT asset_id, t, price, src FROM price_history_v2 WHERE t >= ? ORDER BY asset_id ASC, t ASC'
+        : 'SELECT asset_id, t, price FROM price_history_v2 WHERE t >= ? ORDER BY asset_id ASC, t ASC';
+      const res = await env.DB.prepare(sql1d).bind(Math.floor(now - SPARK_WINDOW_SEC)).all();
+      for (const r of (res?.results || [])) {
+        if (!r || !r.asset_id) continue;
+        const ts = Math.floor(Number(r.t));
+        const pr = preservePricePrecision(r.price);
+        if (ts > 1500000000 && pr > 0) {
+          let arr = domesticSeriesMap.get(r.asset_id);
+          if (!arr) { arr = []; domesticSeriesMap.set(r.asset_id, arr); }
+          const s = normalizeHistorySourceTag(r.src);
+          arr.push(s ? [ts, pr, s] : [ts, pr]);
+        }
+      }
+    } catch (e) {
+      console.error('sparks D1 1D query error:', e?.message);
+    }
+
+    // برای دارایی‌های داخلی کم‌تراکنش یا روزهای تعطیل که در ۲۴ ساعت اخیر کمتر از ۲ نقطه دارند، تنها یک کوئری پشتیبان ۷ روزه بزن
+    const sparseDomestic = D1_HISTORY_ASSET_IDS.filter(
+      (id) => id !== 'usdt' && items[id] && Number(items[id].price) > 0 && (domesticSeriesMap.get(id)?.length || 0) < 2
+    );
+    if (sparseDomestic.length > 0) {
+      try {
+        const sql7d = useSrcCol
+          ? 'SELECT asset_id, t, price, src FROM price_history_v2 WHERE t >= ? ORDER BY asset_id ASC, t ASC'
+          : 'SELECT asset_id, t, price FROM price_history_v2 WHERE t >= ? ORDER BY asset_id ASC, t ASC';
+        const res7d = await env.DB.prepare(sql7d).bind(Math.floor(now - 7 * 86400)).all();
+        const weekMap = new Map();
+        for (const r of (res7d?.results || [])) {
+          if (!r || !r.asset_id) continue;
+          const ts = Math.floor(Number(r.t));
+          const pr = preservePricePrecision(r.price);
+          if (ts > 1500000000 && pr > 0) {
+            let arr = weekMap.get(r.asset_id);
+            if (!arr) { arr = []; weekMap.set(r.asset_id, arr); }
+            const s = normalizeHistorySourceTag(r.src);
+            arr.push(s ? [ts, pr, s] : [ts, pr]);
+          }
+        }
+        for (const id of sparseDomestic) {
+          const pts7 = weekMap.get(id);
+          if (pts7 && pts7.length >= 2) {
+            domesticSeriesMap.set(id, { pts: pts7, range: '1W' });
+          }
+        }
+      } catch {}
+    }
+  }
+
+  for (const id of ALL_DOMESTIC_IDS) {
+    if (id === 'usdt') continue;
+    const item = items[id];
+    const curSrc = normalizeHistorySourceTag(item?.src);
+    const d1Entry = domesticSeriesMap.get(id);
+    const rawD1Pts = Array.isArray(d1Entry) ? d1Entry : (Array.isArray(d1Entry?.pts) ? d1Entry.pts : []);
+    const rangeUsed = (!Array.isArray(d1Entry) && d1Entry?.range) ? d1Entry.range : '1D';
+    const windowSec = rangeUsed === '1W' ? 7 * 86400 : SPARK_WINDOW_SEC;
+    const curPrice = item && Number(item.price) > 0 ? preservePricePrecision(item.price) : 0;
+    const rawTs = item ? Math.floor(Number(item.sourceTimestamp || item.t || now)) : now;
+    const curTs = (rawTs > 1500000000 && rawTs <= now + 60) ? rawTs : now;
+    const livePt = curPrice > 0 ? [curTs, curPrice, curSrc] : null;
+
+    if (rawD1Pts.length >= 2) {
+      const consistent = selectConsistentIntradaySeries(rawD1Pts, {
+        preferredSource: curSrc,
+        minTs: now - windowSec,
+        maxTs: now + 60,
+        livePoint: livePt
+      });
+      const merged = downsampleSparkPoints(consistent.points, SPARK_MAX_POINTS);
+      if (merged.length >= 2) {
+        nextSparks[id] = {
+          r: rangeUsed,
+          p: merged,
+          s: 'd1_intraday',
+          ...(consistent.canonicalSource ? { u: consistent.canonicalSource } : {})
+        };
+      }
+    } else if (Array.isArray(nextSparks[id]?.p) && nextSparks[id].p.length >= 2) {
+      const prevUpSrc = normalizeHistorySourceTag(nextSparks[id]?.u);
+      const taggedPrev = nextSparks[id].p.map((pt) => (prevUpSrc ? [pt[0], pt[1], prevUpSrc] : pt));
+      const consistent = selectConsistentIntradaySeries(taggedPrev, {
+        preferredSource: prevUpSrc || curSrc,
+        minTs: now - windowSec,
+        maxTs: now + 60,
+        livePoint: livePt
+      });
+      const merged = downsampleSparkPoints(consistent.points, SPARK_MAX_POINTS);
+      if (merged.length >= 2) {
+        nextSparks[id] = {
+          r: nextSparks[id]?.r || '1D',
+          p: merged,
+          s: nextSparks[id]?.s || 'rolling',
+          ...(consistent.canonicalSource ? { u: consistent.canonicalSource } : {})
+        };
+      }
+    }
+  }
+
+  // ۲. اسپارک‌لاین تتر (ترکیب هم‌منبع سابقه قبلی + D1 + در صورت کمبود نقطه، دریافت تک‌درخواست Wallex 1D)
+  if (items.usdt && Number(items.usdt.price) > 0) {
+    const usdtPrice = preservePricePrecision(items.usdt.price);
+    const usdtLiveSrc = normalizeHistorySourceTag(items.usdt.src);
+    const rawUsdtTs = Math.floor(Number(items.usdt.sourceTimestamp || items.usdt.t || now));
+    const usdtTs = (rawUsdtTs > 1500000000 && rawUsdtTs <= now + 60) ? rawUsdtTs : now;
+    const d1UsdtRaw = Array.isArray(domesticSeriesMap.get('usdt')) ? domesticSeriesMap.get('usdt') : [];
+    const d1Consistent = selectConsistentIntradaySeries(d1UsdtRaw, {
+      preferredSource: usdtLiveSrc,
+      minTs: now - SPARK_WINDOW_SEC,
+      maxTs: now + 60,
+      livePoint: [usdtTs, usdtPrice, usdtLiveSrc]
+    });
+    let usdtPts = downsampleSparkPoints(
+      d1Consistent.points.length >= (nextSparks.usdt?.p?.length || 0)
+        ? d1Consistent.points
+        : selectConsistentIntradaySeries(
+            (nextSparks.usdt?.p || []).map((pt) => (nextSparks.usdt?.u ? [pt[0], pt[1], nextSparks.usdt.u] : pt)),
+            {
+              preferredSource: normalizeHistorySourceTag(nextSparks.usdt?.u) || usdtLiveSrc,
+              minTs: now - SPARK_WINDOW_SEC,
+              maxTs: now + 60,
+              livePoint: [usdtTs, usdtPrice, usdtLiveSrc]
+            }
+          ).points,
+      SPARK_MAX_POINTS
+    );
+    let usdtSrc = nextSparks.usdt?.s || (d1Consistent.points.length ? 'd1_intraday' : 'rolling');
+    let usdtUpSrc = d1Consistent.points.length >= (nextSparks.usdt?.p?.length || 0)
+      ? (d1Consistent.canonicalSource || usdtLiveSrc)
+      : (normalizeHistorySourceTag(nextSparks.usdt?.u) || usdtLiveSrc);
+
+    if (usdtPts.length < 6 && !opts.skipSparksBackfill) {
+      try {
+        const wPts = await wallexHistory('USDTTMN', '1D', usdtPrice);
+        if (Array.isArray(wPts) && wPts.length >= 2) {
+          const liveWallexPrice = (!usdtLiveSrc || usdtLiveSrc === 'wallex' || usdtLiveSrc === 'wallex_depth_mid') ? usdtPrice : 0;
+          usdtPts = liveWallexPrice > 0
+            ? mergeRollingSparkPoints(wPts, usdtTs, liveWallexPrice, { windowSec: SPARK_WINDOW_SEC, maxPoints: SPARK_MAX_POINTS })
+            : downsampleSparkPoints(wPts, SPARK_MAX_POINTS);
+          usdtSrc = 'wallex';
+          usdtUpSrc = 'wallex';
+        }
+      } catch {}
+    }
+    if (usdtPts.length >= 2) {
+      nextSparks.usdt = {
+        r: '1D',
+        p: usdtPts,
+        s: usdtSrc,
+        ...(usdtUpSrc ? { u: usdtUpSrc } : {})
+      };
+    }
+  }
+
+  // ۳. به‌روزرسانی غلتان (Rolling 24h) تمام رمزارزها با قیمت لحظه‌ای جدید بدون هیچ درخواست خارجی اضافه
+  const backfillCandidates = [];
+  for (const [id, item] of Object.entries(items)) {
+    if (id === 'usdt' || !item || !item.crypto || item.unit !== 'USDT' || !(Number(item.price) > 0)) continue;
+    const curPrice = preservePricePrecision(item.price);
+    const rawTs = Math.floor(Number(item.sourceTimestamp || item.t || now));
+    const curTs = (rawTs > 1500000000 && rawTs <= now + 60) ? rawTs : now;
+    const prevArr = Array.isArray(nextSparks[id]?.p) ? nextSparks[id].p : [];
+    const merged = mergeRollingSparkPoints(prevArr, curTs, curPrice, { windowSec: SPARK_WINDOW_SEC, maxPoints: SPARK_MAX_POINTS });
+    if (merged.length >= 1) {
+      nextSparks[id] = {
+        r: '1D',
+        p: merged,
+        s: nextSparks[id]?.s || 'rolling'
+      };
+    }
+    if ((merged.length < 6) && !opts.skipSparksBackfill) {
+      backfillCandidates.push(id);
+    }
+  }
+
+  // ۴. تکمیل تدریجی رمزارزهای بدون سابقه با سقف محدود (سازگار با محدودیت ۵۰ subrequest پلن رایگان Cloudflare)
+  const maxBackfill = Math.max(0, Math.min(40, Number(opts.maxSparksBackfill ?? 16)));
+  if (backfillCandidates.length > 0 && maxBackfill > 0 && !opts.skipSparksBackfill) {
+    const priorityRank = new Map();
+    const assignRank = (id) => {
+      if (id && !priorityRank.has(id)) priorityRank.set(id, priorityRank.size);
+    };
+    PRIORITY_SPARK_CRYPTO_IDS.slice(0, 8).forEach(assignRank);
+    const cryptoRows = Object.entries(items)
+      .filter(([id, it]) => id !== 'usdt' && it && it.crypto && it.unit === 'USDT' && Number(it.price) > 0);
+    const topGainers = cryptoRows
+      .filter(([, it]) => Number(it.change) > 0)
+      .sort((a, b) => (Number(b[1].change) || 0) - (Number(a[1].change) || 0))
+      .slice(0, 8);
+    const topLosers = cryptoRows
+      .filter(([, it]) => Number(it.change) < 0)
+      .sort((a, b) => (Number(a[1].change) || 0) - (Number(b[1].change) || 0))
+      .slice(0, 8);
+    for (let k = 0; k < 8; k++) {
+      if (topGainers[k]) assignRank(topGainers[k][0]);
+      if (topLosers[k]) assignRank(topLosers[k][0]);
+    }
+    PRIORITY_SPARK_CRYPTO_IDS.slice(8).forEach(assignRank);
+    backfillCandidates.sort((a, b) => {
+      const ra = priorityRank.has(a) ? priorityRank.get(a) : 9999;
+      const rb = priorityRank.has(b) ? priorityRank.get(b) : 9999;
+      if (ra !== rb) return ra - rb;
+      return (Number(items[b]?.vol) || 0) - (Number(items[a]?.vol) || 0);
+    });
+    const batch = backfillCandidates.slice(0, maxBackfill);
+    const concurrency = 4;
+    for (let i = 0; i < batch.length; i += concurrency) {
+      const chunk = batch.slice(i, i + concurrency);
+      await Promise.allSettled(chunk.map(async (id) => {
+        const item = items[id];
+        const srcName = (item?.src && SOURCES[item.src]) ? item.src : 'kucoin';
+        const src = SOURCES[srcName];
+        if (!src || typeof src.klines !== 'function') return;
+        const base = String(item?.sym || id).toUpperCase();
+        const pair = (item?.pair)
+          ? item.pair
+          : (srcName === 'gate' ? `${base}_USDT` : srcName === 'binance' ? `${base}USDT` : `${base}-USDT`);
+        const rawTs = Math.floor(Number(item?.sourceTimestamp || item?.t || now));
+        const curTs = (rawTs > 1500000000 && rawTs <= now + 60) ? rawTs : now;
+        try {
+          const rawPts = await src.klines(pair, '1h', 25);
+          const validated = validateHistoryPoints(rawPts, '1D', now, false, Number(item.price) || 0, true, curTs);
+          if (validated.length >= 2) {
+            const merged = mergeRollingSparkPoints(validated, curTs, item.price, { windowSec: SPARK_WINDOW_SEC, maxPoints: SPARK_MAX_POINTS });
+            if (merged.length >= 2) {
+              nextSparks[id] = { r: '1D', p: merged, s: srcName };
+            }
+          }
+        } catch {}
+      }));
+    }
+  }
+
+  // حذف دارایی‌هایی که هنوز کمتر از ۲ نقطه دارند (نمودار نامعتبر هرگز نمایش داده نمی‌شود)
+  for (const [id, entry] of Object.entries(nextSparks)) {
+    if (!entry || !Array.isArray(entry.p) || entry.p.length < 2) {
+      delete nextSparks[id];
+    }
+  }
+
+  if (!Object.keys(nextSparks).length) {
+    return prevSnap || emptySparksSnapshot();
+  }
+
+  const nextSeq = (Number(prevSnap?.snapshotSeq) || 0) + 1;
+  const nextSnap = normalizeSparksSnapshotMeta({
+    version: SPARKS_SNAPSHOT_VERSION,
+    snapshotId: `spark_${now}_${nextSeq}`,
+    snapshotSeq: nextSeq,
+    updatedAt: now,
+    checkedAt: now,
+    sparks: nextSparks
+  });
+
+  syncIsolateSparks(nextSnap);
+  if (hasPriceCoordinator(env)) {
+    try {
+      const stub = getPriceCoordinatorStub(env);
+      await stub.fetch(new Request('https://price-coordinator.internal/sparks', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ fromCron: true, source: opts?.source || 'cron', snapshot: nextSnap })
+      }));
+    } catch (e) {
+      console.error('PriceCoordinator sparks persist error:', e?.message);
+    }
+  }
+  if (hasPricesKv(env)) {
+    await writeSparksKvSnapshot(env, nextSnap, true);
+  } else if (env && env.DB) {
+    try { await kvPut(env, SPARKS_SNAPSHOT_KEY, nextSnap, now); } catch {}
+  }
+  try {
+    if (typeof caches !== 'undefined' && caches.default) {
+      const built = buildPublicSparksResponse(nextSnap, env, nowS());
+      if (built.cacheable) {
+        await caches.default.put(SPARKS_EDGE_CACHE_KEY, built.response);
+      } else {
+        await caches.default.delete(SPARKS_EDGE_CACHE_KEY);
+      }
+    }
+  } catch {}
+
+  return nextSnap;
+}
+
 export async function runCron(env, opts = {}) {
   const t = nowS();
   if (env && env.DB && !schemaMigrationsEnsured) {
@@ -4605,7 +5341,16 @@ export async function runCron(env, opts = {}) {
   if (updatedCount > 0 && env && env.DB && items && Object.keys(items).length) {
     await recordD1DomesticHistory(env, items, t, true);
   }
-  // ۲. ذخیره Snapshot مرکزی معتبر در Cloudflare KV یا D1 (در صورت خطا، آخرین اسنپ‌شات معتبر قبلی دست‌نخورده می‌ماند)
+  // ۲. آماده‌سازی و ذخیره مرکزی نمودارهای کوچک (Sparklines) تمام ارزها روی سرور قبل از انتشار متادیتای اسنپ‌شات قیمت‌ها
+  let sparksSnap = null;
+  if (updatedCount > 0 && inMemoryPrices && Object.keys(inMemoryPrices.items || {}).length) {
+    try {
+      sparksSnap = await buildAndPersistServerSparks(env, inMemoryPrices, t, opts);
+    } catch (e) {
+      console.error('buildAndPersistServerSparks error:', e?.message);
+    }
+  }
+  // ۳. ذخیره Snapshot مرکزی معتبر قیمت‌ها در Cloudflare KV یا D1 (در صورت خطا، آخرین اسنپ‌شات معتبر قبلی دست‌نخورده می‌ماند)
   if (updatedCount > 0 && inMemoryPrices && Object.keys(inMemoryPrices.items || {}).length) {
     if (hasPricesKv(env)) {
       await writePricesKvSnapshot(env, inMemoryPrices, true);
@@ -4614,7 +5359,7 @@ export async function runCron(env, opts = {}) {
       await kvPut(env, KV_SNAPSHOT_KEY, inMemoryPrices, t);
     }
   }
-  // ۳. همگام‌سازی کش محلی PoP با همان اسنپ‌شات مرکزی جدید
+  // ۴. همگام‌سازی کش محلی PoP با همان اسنپ‌شات مرکزی جدید
   try {
     if (typeof caches !== 'undefined' && caches.default) {
       if (inMemoryPrices && Object.keys(inMemoryPrices.items || {}).length) {
@@ -4634,7 +5379,9 @@ export async function runCron(env, opts = {}) {
     sent,
     updated: refreshed?.updated || [],
     snapshotId: inMemoryPrices?.snapshotId || null,
-    snapshotSeq: inMemoryPrices?.snapshotSeq || 0
+    snapshotSeq: inMemoryPrices?.snapshotSeq || 0,
+    sparksSnapshotId: sparksSnap?.snapshotId || inMemorySparks?.snapshotId || null,
+    sparksCount: sparksSnap ? Object.keys(sparksSnap.sparks || {}).length : Object.keys(inMemorySparks?.sparks || {}).length
   };
 }
 
@@ -4655,7 +5402,7 @@ export async function ensureDatabaseMigrations(env, opts = {}) {
       missingColumns: [],
       missingIndexes: [],
       rateLimitSchemaMode,
-      appliedMigrations: ['001_fix', '002_admin_roles', '003_legacy_columns', '004_schema_reconcile', '005_android_app_auth']
+      appliedMigrations: ['001_fix', '002_admin_roles', '003_legacy_columns', '004_schema_reconcile', '005_android_app_auth', '006_price_history_source']
     };
   }
 
@@ -4663,7 +5410,7 @@ export async function ensureDatabaseMigrations(env, opts = {}) {
   if (!force) {
     try {
       const migRow = await env.DB.prepare(
-        "SELECT version, status, details FROM schema_migrations WHERE version = '005_android_app_auth' LIMIT 1"
+        "SELECT version, status, details FROM schema_migrations WHERE version = '006_price_history_source' LIMIT 1"
       ).first();
       if (migRow && migRow.status === 'applied' && migRow.details) {
         const parsed = JSON.parse(migRow.details);
@@ -4672,6 +5419,7 @@ export async function ensureDatabaseMigrations(env, opts = {}) {
             rateLimitSchemaMode = parsed.rateLimitSchemaMode;
           }
           schemaMigrationsEnsured = true;
+          priceHistorySrcColumnKnown = true;
           adminRolesTableEnsured = true;
           appAuthCodesTableEnsured = true;
           return {
@@ -4685,7 +5433,7 @@ export async function ensureDatabaseMigrations(env, opts = {}) {
             missingColumns: [],
             missingIndexes: [],
             rateLimitSchemaMode,
-            appliedMigrations: ['001_fix', '002_admin_roles', '003_legacy_columns', '004_schema_reconcile', '005_android_app_auth']
+            appliedMigrations: ['001_fix', '002_admin_roles', '003_legacy_columns', '004_schema_reconcile', '005_android_app_auth', '006_price_history_source']
           };
         }
       }
@@ -4737,7 +5485,7 @@ export async function ensureDatabaseMigrations(env, opts = {}) {
     ['alert_state', [['version', "TEXT NOT NULL DEFAULT 'legacy'"]]],
     ['kv', [['v', "TEXT NOT NULL DEFAULT ''"], ['updated_at', 'INTEGER NOT NULL DEFAULT 0']]],
     ['price_history', [['price', 'REAL NOT NULL DEFAULT 0']]],
-    ['price_history_v2', [['price', 'REAL NOT NULL DEFAULT 0']]],
+    ['price_history_v2', [['price', 'REAL NOT NULL DEFAULT 0'], ['src', "TEXT NOT NULL DEFAULT ''"]]],
     ['api_keys', [['label', 'TEXT'], ['active', 'INTEGER NOT NULL DEFAULT 1'], ['created_at', 'INTEGER NOT NULL DEFAULT 0']]],
     ['rate_limits', [['count', 'INTEGER NOT NULL DEFAULT 0'], ['reset_at', 'INTEGER NOT NULL DEFAULT 0']]],
     ['mail_deliveries', [['status', "TEXT NOT NULL DEFAULT ''"], ['updated_at', 'INTEGER NOT NULL DEFAULT 0']]],
@@ -4804,6 +5552,11 @@ export async function ensureDatabaseMigrations(env, opts = {}) {
     })],
     ['005_android_app_auth', 'Android OAuth one-time SHA-256 exchange codes table and indexes', JSON.stringify({
       file: '005_android_app_auth.sql',
+      verified: isHealthy,
+      destructive: false
+    })],
+    ['006_price_history_source', 'Add source (src) column to price_history_v2 for domestic chart source continuity', JSON.stringify({
+      file: '006_price_history_source.sql',
       fingerprint: CURRENT_SCHEMA_FINGERPRINT,
       verified: isHealthy,
       addedColumns,
@@ -4828,6 +5581,7 @@ export async function ensureDatabaseMigrations(env, opts = {}) {
   const finalOk = errors.length === 0 && isHealthy;
   schemaMigrationsEnsured = finalOk;
   if (finalOk) {
+    priceHistorySrcColumnKnown = true;
     adminRolesTableEnsured = true;
     appAuthCodesTableEnsured = true;
   }
@@ -4987,6 +5741,11 @@ export function __resetWorkerStateForTests() {
   inMemoryPricesLoadedAt = 0;
   inMemoryCoordinatorReadAt = 0;
   inMemoryRefreshFailureAt = 0;
+  inMemorySparks = null;
+  inMemorySparksLoadedAt = 0;
+  inMemorySparksCoordReadAt = 0;
+  lastSparksKvWriteTime = 0;
+  lastSparksKvSig = '';
   inMemoryKvLoaded = false;
   inMemoryKvLoadedAt = 0;
   lastKvWriteTime = 0;
@@ -4997,6 +5756,7 @@ export function __resetWorkerStateForTests() {
   inMemoryDynamicIconsTime = 0;
   inMemoryDynamicIconsJob = null;
   lastD1HistoryWriteTime = 0;
+  priceHistorySrcColumnKnown = null;
   lastD1RecordedMap.clear();
   domesticIntradayTicks.clear();
   dailyArchiveMemCache.clear();
@@ -5464,6 +6224,9 @@ async function route(req, env, url, ctx) {
     } catch (e) {
       console.error('getPrices error:', e?.message);
     }
+    if (!inMemorySparks?.snapshotId) {
+      try { await getSparks(env); } catch {}
+    }
 
     const responseNow = nowS();
     const canonicalBuilt = buildPublicPricesResponse(prices, env, responseNow, {}, { noStore: bypassLocalCache });
@@ -5477,6 +6240,88 @@ async function route(req, env, url, ctx) {
       } else {
         try { await edgeCache.put(PRICES_EDGE_CACHE_KEY, cacheSnapshot); } catch {}
       }
+    }
+    if (hasCrossOriginHeader) {
+      const h = new Headers(canonicalBuilt.response.headers);
+      h.set('access-control-allow-origin', corsOrig);
+      h.set('vary', 'Origin, Accept-Encoding');
+      return new Response(canonicalBuilt.response.body, { status: canonicalBuilt.response.status, headers: h });
+    }
+    return canonicalBuilt.response;
+  }
+
+  // تحویل کاملاً فقط‌خواندنی و متعارف تمام نمودارهای کوچک از پیش آماده‌شده توسط سرور؛ صفر درخواست به صرافی‌ها
+  if (p === '/api/sparks' && m === 'GET') {
+    await rateLimit(env, 'sparks_get:' + clientIp(req), 120, 60);
+    const bypassLocalCache = url.searchParams.get('refresh') === '1';
+    const ifNoneMatch = String(req.headers.get('if-none-match') || '').replace(/^W\//i, '').trim();
+    const now = nowS();
+    const staleLimit = getSnapshotStaleS(env);
+    const hasCrossOriginHeader = Boolean(corsOrig && corsOrig !== url.origin);
+    let edgeCache = null;
+    try {
+      if (typeof caches !== 'undefined' && caches.default) {
+        edgeCache = caches.default;
+      }
+    } catch {}
+
+    if (!bypassLocalCache && edgeCache) {
+      try {
+        const cachedRes = await edgeCache.match(SPARKS_EDGE_CACHE_KEY);
+        if (cachedRes) {
+          const cachedAt = Number(cachedRes.headers.get('x-darayi-cached-at') || 0);
+          const snapTs = Number(cachedRes.headers.get('x-darayi-sparks-at') || 0);
+          const snapStatus = cachedRes.headers.get('x-darayi-sparks-status') || '';
+          const cachedEtag = String(cachedRes.headers.get('etag') || '').replace(/^W\//i, '').trim();
+          const cacheAge = cachedAt > 0 ? Math.max(0, now - cachedAt) : SPARKS_EDGE_CACHE_MAX_TTL_S;
+          const snapAge = snapTs > 0 ? Math.max(0, now - snapTs) : staleLimit + 1;
+          if (snapStatus === 'fresh' && cacheAge < SPARKS_EDGE_CACHE_MAX_TTL_S && snapAge <= staleLimit) {
+            const remainingTtl = Math.max(1, Math.min(SPARKS_EDGE_CACHE_MAX_TTL_S - cacheAge, Math.max(1, staleLimit - snapAge)));
+            const h = new Headers(cachedRes.headers);
+            h.set('cache-control', `public, max-age=${remainingTtl}, s-maxage=${remainingTtl}, stale-while-revalidate=30`);
+            h.set('cdn-cache-control', `public, max-age=${remainingTtl}, stale-while-revalidate=30`);
+            h.set('cloudflare-cdn-cache-control', `public, max-age=${remainingTtl}, stale-while-revalidate=30`);
+            if (hasCrossOriginHeader) {
+              h.set('access-control-allow-origin', corsOrig);
+              h.set('vary', 'Origin, Accept-Encoding');
+            }
+            if (ifNoneMatch && cachedEtag && cachedEtag !== '"sparks-empty"' && ifNoneMatch === cachedEtag) {
+              return new Response(null, { status: 304, headers: h });
+            }
+            return new Response(cachedRes.body, { status: cachedRes.status, headers: h });
+          }
+        }
+      } catch (e) {
+        console.error('sparks edge cache match error:', e?.message);
+      }
+    }
+
+    let sparksSnap = emptySparksSnapshot();
+    try {
+      sparksSnap = await getSparks(env, { force: bypassLocalCache });
+    } catch (e) {
+      console.error('getSparks error:', e?.message);
+    }
+
+    const responseNow = nowS();
+    const canonicalBuilt = buildPublicSparksResponse(sparksSnap, env, responseNow, {}, { noStore: bypassLocalCache });
+    if (canonicalBuilt.cacheable && edgeCache && Object.keys(canonicalBuilt.out.sparks || {}).length > 0) {
+      const cacheSnapshot = bypassLocalCache
+        ? buildPublicSparksResponse(sparksSnap, env, responseNow).response
+        : canonicalBuilt.response.clone();
+      if (ctx && typeof ctx.waitUntil === 'function') {
+        try { ctx.waitUntil(edgeCache.put(SPARKS_EDGE_CACHE_KEY, cacheSnapshot)); } catch {}
+      } else {
+        try { await edgeCache.put(SPARKS_EDGE_CACHE_KEY, cacheSnapshot); } catch {}
+      }
+    }
+    if (ifNoneMatch && canonicalBuilt.out.snapshotId && ifNoneMatch === canonicalBuilt.etag) {
+      const h = new Headers(canonicalBuilt.response.headers);
+      if (hasCrossOriginHeader) {
+        h.set('access-control-allow-origin', corsOrig);
+        h.set('vary', 'Origin, Accept-Encoding');
+      }
+      return new Response(null, { status: 304, headers: h });
     }
     if (hasCrossOriginHeader) {
       const h = new Headers(canonicalBuilt.response.headers);
@@ -5775,6 +6620,11 @@ async function route(req, env, url, ctx) {
       inMemoryPricesLoadedAt = 0;
       inMemoryCoordinatorReadAt = 0;
       inMemoryRefreshFailureAt = 0;
+      inMemorySparks = null;
+      inMemorySparksLoadedAt = 0;
+      inMemorySparksCoordReadAt = 0;
+      lastSparksKvWriteTime = 0;
+      lastSparksKvSig = '';
       inMemoryRefreshLock = 0;
       inFlightRefreshJob = null;
       inMemoryKvLoaded = false;
@@ -5795,7 +6645,10 @@ async function route(req, env, url, ctx) {
       inMemorySystemFeeds = null;
       try {
         if (typeof caches !== 'undefined' && caches.default) {
-          const edgeDeleteJobs = [caches.default.delete(PRICES_EDGE_CACHE_KEY)];
+          const edgeDeleteJobs = [
+            caches.default.delete(PRICES_EDGE_CACHE_KEY),
+            caches.default.delete(SPARKS_EDGE_CACHE_KEY)
+          ];
           const histIds = ['usdt', 'btc', 'eth', 'sol', 'bnb', 'xrp', 'ada', 'doge', 'trx', 'ton', ...ALL_DOMESTIC_IDS];
           for (const hid of histIds) {
             for (const r of Object.keys(RANGES)) {
@@ -5809,6 +6662,7 @@ async function route(req, env, url, ctx) {
         try {
           await Promise.allSettled([
             env.PRICES_KV.delete(KV_SNAPSHOT_KEY),
+            env.PRICES_KV.delete(SPARKS_SNAPSHOT_KEY),
             ...Object.keys(RANGES).map((r) => env.PRICES_KV.delete(`hist_cache:usdt:${r}`))
           ]);
         } catch {}
@@ -5821,7 +6675,7 @@ async function route(req, env, url, ctx) {
       }
       if (env.DB) {
         try {
-          await env.DB.prepare("DELETE FROM kv WHERE k IN ('prices','prices_checked') OR k = ? OR k LIKE 'hist_cache:%'").bind(KV_SNAPSHOT_KEY).run();
+          await env.DB.prepare("DELETE FROM kv WHERE k IN ('prices','prices_checked', ?, ?) OR k LIKE 'hist_cache:%'").bind(KV_SNAPSHOT_KEY, SPARKS_SNAPSHOT_KEY).run();
         } catch {}
       }
       return json({ ok: true });

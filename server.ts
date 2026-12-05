@@ -13,6 +13,16 @@ import {
   ALL_DOMESTIC_IDS,
   D1_HISTORY_ASSET_IDS,
   KV_SNAPSHOT_VERSION,
+  SPARKS_SNAPSHOT_VERSION,
+  SPARK_MAX_POINTS,
+  SPARK_WINDOW_SEC,
+  downsampleSparkPoints,
+  mergeRollingSparkPoints,
+  emptySparksSnapshot,
+  normalizeSparksSnapshotMeta,
+  normalizeHistorySourceTag,
+  selectConsistentIntradaySeries,
+  isArchiveAnchorCompatible,
   parseUtcTimestamp,
   isTehranMarketOpen,
   isPriceItemStale,
@@ -139,10 +149,16 @@ app.use('/api', (req, res, next) => {
 
 // Persistent on-disk cache for genuine fetched prices (never seeded with fake data)
 const CACHE_FILE = path.join(__dirname, 'cached-prices.json');
+const CACHE_SPARKS_FILE = path.join(__dirname, 'cached-sparks.json');
 const INTRADAY_HISTORY_FILE = path.join(__dirname, 'cached-intraday-history.json');
+const PRIORITY_SPARK_CRYPTO_IDS = ['btc', 'eth', 'sol', 'bnb', 'xrp', 'doge', 'ada', 'trx', 'avax', 'link', 'sui', 'ton', 'shib', 'dot', 'near', 'pepe', 'ltc', 'uni', 'atom', 'xlm', 'bch', 'arb', 'op', 'apt', 'inj', 'kas', 'tia', 'fet', 'xmr', 'usdc'];
 let cachedPrices: any = { version: KV_SNAPSHOT_VERSION, snapshotId: null, snapshotSeq: 0, updatedAt: 0, checkedAt: 0, items: {}, feeds: {} };
+let cachedSparks: any = emptySparksSnapshot();
 let lastFetchTime = 0;
 let isFetching = false;
+let sparksCacheEpoch = 0;
+let isWarmingSparks = false;
+const sparkBackfillCooldownUntil = new Map<string, number>();
 
 // Load previously persisted real cache from disk if available (filtering out any legacy seed_cache entries)
 try {
@@ -165,6 +181,19 @@ try {
   }
 } catch (e) {
   console.warn('Failed to read cached-prices.json:', e);
+}
+
+try {
+  if (fs.existsSync(CACHE_SPARKS_FILE)) {
+    const rawSparks = fs.readFileSync(CACHE_SPARKS_FILE, 'utf8');
+    const parsedSparks = JSON.parse(rawSparks);
+    const normalized = normalizeSparksSnapshotMeta(parsedSparks);
+    if (normalized.sparks && Object.keys(normalized.sparks).length > 0) {
+      cachedSparks = normalized;
+    }
+  }
+} catch (e) {
+  console.warn('Failed to read cached-sparks.json:', e);
 }
 
 // TGJU & Iranian market symbol mappings
@@ -464,7 +493,8 @@ function resolveDomesticChange(
   return Number.isFinite(ch) ? +ch.toFixed(2) : null;
 }
 
-const domesticIntradayTicks = new Map<string, [number, number][]>();
+type DomesticTickPoint = [number, number] | [number, number, string];
+const domesticIntradayTicks = new Map<string, DomesticTickPoint[]>();
 let lastIntradayDiskFlush = 0;
 
 // Load persisted real intraday history points (corresponding to D1 price_history_v2 in Cloudflare)
@@ -476,8 +506,13 @@ try {
       for (const [id, pts] of Object.entries(raw)) {
         if (Array.isArray(pts)) {
           const valid = pts
-            .filter((p: any) => Array.isArray(p) && p.length === 2 && Number(p[0]) >= cutoff && Number(p[1]) > 0)
-            .map((p: any) => [Math.floor(Number(p[0])), preservePricePrecision(p[1])] as [number, number]);
+            .filter((p: any) => Array.isArray(p) && p.length >= 2 && Number(p[0]) >= cutoff && Number(p[1]) > 0)
+            .map((p: any): DomesticTickPoint => {
+              const s = normalizeHistorySourceTag(p[2]);
+              return s
+                ? [Math.floor(Number(p[0])), preservePricePrecision(p[1]), s]
+                : [Math.floor(Number(p[0])), preservePricePrecision(p[1])];
+            });
           if (valid.length) domesticIntradayTicks.set(id, valid);
         }
       }
@@ -485,10 +520,11 @@ try {
   }
 } catch {}
 
-function recordDomesticTick(id: string, ts: number, price: number) {
-  if (!(price > 0) || !Number.isFinite(ts) || ts <= 1500000000) return;
+function recordDomesticTick(id: string, ts: number, price: number, src = '') {
+  if (!id || !(price > 0) || !Number.isFinite(ts) || ts <= 1500000000) return;
   const exactPrice = preservePricePrecision(price);
   if (!(exactPrice > 0)) return;
+  const cleanSrc = normalizeHistorySourceTag(src);
   let arr = domesticIntradayTicks.get(id);
   if (!arr) {
     arr = [];
@@ -497,11 +533,19 @@ function recordDomesticTick(id: string, ts: number, price: number) {
   const cutoff = ts - 7 * 86400;
   while (arr.length && arr[0][0] < cutoff) arr.shift();
   const last = arr[arr.length - 1];
-  if (!last || (ts - last[0] >= 180) || last[1] !== exactPrice) {
-    if (last && last[0] === ts) {
+  if (!last || (ts - last[0] >= 180) || last[1] !== exactPrice || (cleanSrc && (last[2] || '') !== cleanSrc)) {
+    if (last && last[0] === ts && (last[2] || '') === cleanSrc) {
       last[1] = exactPrice;
     } else if (!last || ts > last[0]) {
-      arr.push([ts, exactPrice]);
+      arr.push(cleanSrc ? [ts, exactPrice, cleanSrc] : [ts, exactPrice]);
+    } else {
+      const dupIdx = arr.findIndex((p) => p[0] === ts && (p[2] || '') === cleanSrc);
+      if (dupIdx >= 0) {
+        arr[dupIdx][1] = exactPrice;
+      } else {
+        arr.push(cleanSrc ? [ts, exactPrice, cleanSrc] : [ts, exactPrice]);
+        arr.sort((a, b) => a[0] - b[0]);
+      }
     }
     if (arr.length > 600) arr.shift();
   }
@@ -511,7 +555,7 @@ function flushIntradayHistoryToDisk(nowSec: number) {
   if (nowSec - lastIntradayDiskFlush < 60) return;
   lastIntradayDiskFlush = nowSec;
   try {
-    const out: Record<string, [number, number][]> = {};
+    const out: Record<string, DomesticTickPoint[]> = {};
     for (const [id, arr] of domesticIntradayTicks.entries()) {
       if (arr.length) out[id] = arr;
     }
@@ -606,7 +650,7 @@ async function updateAllPrices(force = false) {
         upstreamStale: false,
         ...extra
       };
-      if (unit === 'IRT') recordDomesticTick(id, effectiveT, price);
+      if (unit === 'IRT') recordDomesticTick(id, effectiveT, price, src);
       freshCount++;
       return true;
     };
@@ -992,6 +1036,12 @@ async function updateAllPrices(force = false) {
 
     if (freshCount > 0) {
       try {
+        await updateServerSparks(cachedPrices.items, now, 48);
+      } catch (e) {
+        console.warn('Failed to update server sparklines:', e);
+      }
+      scheduleRemainingServerSparksWarmup();
+      try {
         fs.writeFileSync(CACHE_FILE, JSON.stringify(cachedPrices, null, 2), 'utf8');
       } catch (e) {
         console.warn('Failed to persist cache to disk:', e);
@@ -1005,6 +1055,268 @@ async function updateAllPrices(force = false) {
     isFetching = false;
   }
   return cachedPrices;
+}
+
+async function updateServerSparks(items: Record<string, any>, nowSec: number, maxBackfill = 48) {
+  const epochAtStart = sparksCacheEpoch;
+  const prevSparks = (cachedSparks && cachedSparks.sparks && typeof cachedSparks.sparks === 'object') ? cachedSparks.sparks : {};
+  if (!items || (!Object.keys(items).length && !Object.keys(prevSparks).length)) return { snapshot: cachedSparks, remainingCandidates: 0, attempted: 0 };
+
+  const nextSparks: Record<string, any> = {};
+  for (const [id, entry] of Object.entries(prevSparks)) {
+    if (items[id] || ALL_DOMESTIC_IDS.includes(id)) {
+      nextSparks[id] = {
+        r: (entry as any)?.r || '1D',
+        p: Array.isArray((entry as any)?.p) ? (entry as any).p.slice() : [],
+        ...((entry as any)?.s ? { s: (entry as any).s } : {}),
+        ...((entry as any)?.u ? { u: (entry as any).u } : {})
+      };
+    }
+  }
+
+  for (const id of ALL_DOMESTIC_IDS) {
+    if (id === 'usdt') continue;
+    const item = items[id];
+    const curSrc = normalizeHistorySourceTag(item?.src);
+    const ticksAll = domesticIntradayTicks.get(id) || [];
+    const ticks24h = ticksAll.filter((p) => p[0] >= nowSec - SPARK_WINDOW_SEC && p[0] <= nowSec + 60);
+    const ticks7d = ticks24h.length >= 2 ? [] : ticksAll.filter((p) => p[0] >= nowSec - 7 * 86400 && p[0] <= nowSec + 60);
+    const rangeUsed = ticks24h.length >= 2 ? '1D' : (ticks7d.length >= 2 ? '1W' : (nextSparks[id]?.r || '1D'));
+    const rawPts = ticks24h.length >= 2 ? ticks24h : ticks7d;
+    const windowSec = rangeUsed === '1W' ? 7 * 86400 : SPARK_WINDOW_SEC;
+    const curPrice = item && Number(item.price) > 0 ? preservePricePrecision(item.price) : 0;
+    const rawTs = item ? Math.floor(Number(item.sourceTimestamp || item.t || nowSec)) : nowSec;
+    const curTs = (rawTs > 1500000000 && rawTs <= nowSec + 60) ? rawTs : nowSec;
+    const livePt = curPrice > 0 ? [curTs, curPrice, curSrc] : null;
+
+    if (rawPts.length >= 2) {
+      const consistent = selectConsistentIntradaySeries(rawPts, {
+        preferredSource: curSrc,
+        minTs: nowSec - windowSec,
+        maxTs: nowSec + 60,
+        livePoint: livePt
+      });
+      const merged = downsampleSparkPoints(consistent.points, SPARK_MAX_POINTS);
+      if (merged.length >= 2) {
+        nextSparks[id] = {
+          r: rangeUsed,
+          p: merged,
+          s: 'd1_intraday',
+          ...(consistent.canonicalSource ? { u: consistent.canonicalSource } : {})
+        };
+      }
+    } else if (Array.isArray(nextSparks[id]?.p) && nextSparks[id].p.length >= 2) {
+      const prevUpSrc = normalizeHistorySourceTag(nextSparks[id]?.u);
+      const taggedPrev = nextSparks[id].p.map((pt: any) => (prevUpSrc ? [pt[0], pt[1], prevUpSrc] : pt));
+      const consistent = selectConsistentIntradaySeries(taggedPrev, {
+        preferredSource: prevUpSrc || curSrc,
+        minTs: nowSec - windowSec,
+        maxTs: nowSec + 60,
+        livePoint: livePt
+      });
+      const merged = downsampleSparkPoints(consistent.points, SPARK_MAX_POINTS);
+      if (merged.length >= 2) {
+        nextSparks[id] = {
+          r: nextSparks[id]?.r || '1D',
+          p: merged,
+          s: nextSparks[id]?.s || 'rolling',
+          ...(consistent.canonicalSource ? { u: consistent.canonicalSource } : {})
+        };
+      }
+    }
+  }
+
+  if (items.usdt && Number(items.usdt.price) > 0) {
+    const usdtPrice = preservePricePrecision(items.usdt.price);
+    const usdtLiveSrc = normalizeHistorySourceTag(items.usdt.src);
+    const rawUsdtTs = Math.floor(Number(items.usdt.sourceTimestamp || items.usdt.t || nowSec));
+    const usdtTs = (rawUsdtTs > 1500000000 && rawUsdtTs <= nowSec + 60) ? rawUsdtTs : nowSec;
+    const ticksUsdt = (domesticIntradayTicks.get('usdt') || []).filter((p) => p[0] >= nowSec - SPARK_WINDOW_SEC && p[0] <= nowSec + 60);
+    const d1Consistent = selectConsistentIntradaySeries(ticksUsdt, {
+      preferredSource: usdtLiveSrc,
+      minTs: nowSec - SPARK_WINDOW_SEC,
+      maxTs: nowSec + 60,
+      livePoint: [usdtTs, usdtPrice, usdtLiveSrc]
+    });
+    const prevUsdtConsistent = selectConsistentIntradaySeries(
+      (nextSparks.usdt?.p || []).map((pt: any) => (nextSparks.usdt?.u ? [pt[0], pt[1], nextSparks.usdt.u] : pt)),
+      {
+        preferredSource: normalizeHistorySourceTag(nextSparks.usdt?.u) || usdtLiveSrc,
+        minTs: nowSec - SPARK_WINDOW_SEC,
+        maxTs: nowSec + 60,
+        livePoint: [usdtTs, usdtPrice, usdtLiveSrc]
+      }
+    );
+    const useD1 = d1Consistent.points.length >= (nextSparks.usdt?.p?.length || 0);
+    let usdtPts = downsampleSparkPoints(useD1 ? d1Consistent.points : prevUsdtConsistent.points, SPARK_MAX_POINTS);
+    let usdtSrc = nextSparks.usdt?.s || (d1Consistent.points.length ? 'd1_intraday' : 'rolling');
+    let usdtUpSrc = useD1
+      ? (d1Consistent.canonicalSource || usdtLiveSrc)
+      : (normalizeHistorySourceTag(nextSparks.usdt?.u) || usdtLiveSrc);
+    if (usdtPts.length < 6) {
+      try {
+        const wPts = await wallexHistory('USDTTMN', '1D', usdtPrice);
+        if (Array.isArray(wPts) && wPts.length >= 2) {
+          const liveWallexPrice = (!usdtLiveSrc || usdtLiveSrc === 'wallex' || usdtLiveSrc === 'wallex_depth_mid') ? usdtPrice : 0;
+          usdtPts = liveWallexPrice > 0
+            ? mergeRollingSparkPoints(wPts, usdtTs, liveWallexPrice, { windowSec: SPARK_WINDOW_SEC, maxPoints: SPARK_MAX_POINTS })
+            : downsampleSparkPoints(wPts, SPARK_MAX_POINTS);
+          usdtSrc = 'wallex';
+          usdtUpSrc = 'wallex';
+        }
+      } catch {}
+    }
+    if (usdtPts.length >= 2) {
+      nextSparks.usdt = {
+        r: '1D',
+        p: usdtPts,
+        s: usdtSrc,
+        ...(usdtUpSrc ? { u: usdtUpSrc } : {})
+      };
+    }
+  }
+
+  const backfillCandidates: string[] = [];
+  for (const [id, item] of Object.entries(items)) {
+    if (id === 'usdt' || !item || !item.crypto || item.unit !== 'USDT' || !(Number(item.price) > 0)) continue;
+    const curPrice = preservePricePrecision(item.price);
+    const rawTs = Math.floor(Number(item.sourceTimestamp || item.t || nowSec));
+    const curTs = (rawTs > 1500000000 && rawTs <= nowSec + 60) ? rawTs : nowSec;
+    const prevArr = Array.isArray(nextSparks[id]?.p) ? nextSparks[id].p : [];
+    const merged = mergeRollingSparkPoints(prevArr, curTs, curPrice, { windowSec: SPARK_WINDOW_SEC, maxPoints: SPARK_MAX_POINTS });
+    if (merged.length >= 1) {
+      nextSparks[id] = {
+        r: '1D',
+        p: merged,
+        s: nextSparks[id]?.s || 'rolling'
+      };
+    }
+    const retryAfter = sparkBackfillCooldownUntil.get(id) || 0;
+    if (merged.length < 6 && nowSec >= retryAfter) {
+      backfillCandidates.push(id);
+    }
+  }
+
+  let attempted = 0;
+  if (backfillCandidates.length > 0 && maxBackfill > 0) {
+    const priorityRank = new Map<string, number>();
+    const assignRank = (id: string) => {
+      if (id && !priorityRank.has(id)) priorityRank.set(id, priorityRank.size);
+    };
+    PRIORITY_SPARK_CRYPTO_IDS.slice(0, 8).forEach(assignRank);
+    const cryptoRows = Object.entries(items)
+      .filter(([id, it]) => id !== 'usdt' && it && it.crypto && it.unit === 'USDT' && Number(it.price) > 0);
+    const topGainers = cryptoRows
+      .filter(([, it]) => Number(it.change) > 0)
+      .sort((a, b) => (Number(b[1].change) || 0) - (Number(a[1].change) || 0))
+      .slice(0, 8);
+    const topLosers = cryptoRows
+      .filter(([, it]) => Number(it.change) < 0)
+      .sort((a, b) => (Number(a[1].change) || 0) - (Number(b[1].change) || 0))
+      .slice(0, 8);
+    for (let k = 0; k < 8; k++) {
+      if (topGainers[k]) assignRank(topGainers[k][0]);
+      if (topLosers[k]) assignRank(topLosers[k][0]);
+    }
+    PRIORITY_SPARK_CRYPTO_IDS.slice(8).forEach(assignRank);
+    backfillCandidates.sort((a, b) => {
+      const ra = priorityRank.has(a) ? priorityRank.get(a)! : 9999;
+      const rb = priorityRank.has(b) ? priorityRank.get(b)! : 9999;
+      if (ra !== rb) return ra - rb;
+      return (Number(items[b]?.vol) || 0) - (Number(items[a]?.vol) || 0);
+    });
+    const batch = backfillCandidates.slice(0, maxBackfill);
+    attempted = batch.length;
+    const concurrency = 6;
+    for (let i = 0; i < batch.length; i += concurrency) {
+      if (sparksCacheEpoch !== epochAtStart) break;
+      const chunk = batch.slice(i, i + concurrency);
+      await Promise.allSettled(chunk.map(async (id) => {
+        const item = items[id];
+        const srcName = (item?.src && EXCHANGE_SOURCES[item.src]) ? item.src : 'kucoin';
+        const src = EXCHANGE_SOURCES[srcName];
+        if (!src || typeof src.klines !== 'function') {
+          sparkBackfillCooldownUntil.set(id, nowSec + 600);
+          return;
+        }
+        const base = String(item?.sym || id).toUpperCase();
+        const pair = (item?.pair)
+          ? item.pair
+          : (srcName === 'gate' ? `${base}_USDT` : srcName === 'binance' ? `${base}USDT` : `${base}-USDT`);
+        const rawTs = Math.floor(Number(item?.sourceTimestamp || item?.t || nowSec));
+        const curTs = (rawTs > 1500000000 && rawTs <= nowSec + 60) ? rawTs : nowSec;
+        let filled = false;
+        try {
+          const rawPts = await src.klines(pair, '1h', 25);
+          const validated = validateHistoryPoints(rawPts, '1D', nowSec, false, Number(item.price) || 0, true, curTs);
+          if (validated.length >= 2) {
+            const merged = mergeRollingSparkPoints(validated, curTs, item.price, { windowSec: SPARK_WINDOW_SEC, maxPoints: SPARK_MAX_POINTS });
+            if (merged.length >= 2) {
+              nextSparks[id] = { r: '1D', p: merged, s: srcName };
+              filled = true;
+            }
+          }
+        } catch {}
+        if (!filled) {
+          sparkBackfillCooldownUntil.set(id, nowSec + 600);
+        } else {
+          sparkBackfillCooldownUntil.delete(id);
+        }
+      }));
+    }
+  }
+
+  if (sparksCacheEpoch !== epochAtStart) {
+    return { snapshot: cachedSparks, remainingCandidates: 0, attempted: 0 };
+  }
+
+  for (const [id, entry] of Object.entries(nextSparks)) {
+    if (!entry || !Array.isArray(entry.p) || entry.p.length < 2) {
+      delete nextSparks[id];
+    }
+  }
+
+  if (!Object.keys(nextSparks).length) {
+    return { snapshot: cachedSparks, remainingCandidates: Math.max(0, backfillCandidates.length - attempted), attempted };
+  }
+
+  const nextSeq = (Number(cachedSparks?.snapshotSeq) || 0) + 1;
+  cachedSparks = normalizeSparksSnapshotMeta({
+    version: SPARKS_SNAPSHOT_VERSION,
+    snapshotId: `spark_${nowSec}_${nextSeq}`,
+    snapshotSeq: nextSeq,
+    updatedAt: nowSec,
+    checkedAt: nowSec,
+    sparks: nextSparks
+  });
+  try {
+    fs.writeFileSync(CACHE_SPARKS_FILE, JSON.stringify(cachedSparks), 'utf8');
+  } catch (e) {
+    console.warn('Failed to persist cached-sparks.json:', e);
+  }
+  return { snapshot: cachedSparks, remainingCandidates: Math.max(0, backfillCandidates.length - attempted), attempted };
+}
+
+function scheduleRemainingServerSparksWarmup() {
+  if (isWarmingSparks) return;
+  isWarmingSparks = true;
+  (async () => {
+    try {
+      const startEpoch = sparksCacheEpoch;
+      for (let pass = 0; pass < 12; pass++) {
+        await new Promise((r) => setTimeout(r, 300));
+        if (sparksCacheEpoch !== startEpoch) break;
+        const items = cachedPrices?.items;
+        if (!items || !Object.keys(items).length) break;
+        const res = await updateServerSparks(items, Math.floor(Date.now() / 1000), 60);
+        if (!res || res.attempted === 0 || res.remainingCandidates === 0) break;
+      }
+    } catch (e) {
+      console.warn('Background sparks warmup error:', e);
+    } finally {
+      isWarmingSparks = false;
+    }
+  })();
 }
 
 const PREVIEW_PRICE_FRESHNESS_S = Math.min(90, Math.max(15, Number(process.env.INLINE_REFRESH_S || 60)));
@@ -1115,8 +1427,70 @@ app.get('/api/prices', (req, res) => {
     ...(unavailable ? { reason: 'no_snapshot_yet' } : {}),
     source: 'server-snapshot',
     marketOpen,
+    sparksSnapshotId: cachedSparks?.snapshotId || null,
+    sparksUpdatedAt: Number(cachedSparks?.updatedAt || cachedSparks?.checkedAt || 0),
     items,
     feeds: cachedPrices.feeds || {}
+  });
+});
+
+// مسیر کاملاً فقط‌خواندنی برای دریافت یک‌جای تمام نمودارهای کوچک پیش‌ساخته‌شده روی سرور (بدون درخواست به صرافی‌ها)
+app.get('/api/sparks', (req, res) => {
+  if (!checkRateLimit('sparks_get:' + getClientIp(req), 120, 60)) {
+    return res.status(429).json({ error: 'تعداد درخواست‌ها بیش از حد مجاز است.' });
+  }
+  const bypassLocalCache = req.query.refresh === '1';
+  const ifNoneMatch = String(req.headers['if-none-match'] || '').replace(/^W\//i, '').trim();
+  const t = Math.floor(Date.now() / 1000);
+  const normalized = normalizeSparksSnapshotMeta(cachedSparks);
+  const count = Object.keys(normalized.sparks || {}).length;
+  const checkedAt = count > 0 ? normalized.checkedAt : 0;
+  const updatedAt = count > 0 ? normalized.updatedAt : 0;
+  const ageSec = (count > 0 && checkedAt > 0) ? Math.max(0, t - checkedAt) : null;
+  const snapshotStatus = count === 0
+    ? 'empty'
+    : (ageSec === null || ageSec > PREVIEW_SNAPSHOT_STALE_S ? 'stale' : 'fresh');
+  const stale = snapshotStatus !== 'fresh';
+  const unavailable = count === 0;
+  const etag = normalized.snapshotId ? `"${normalized.snapshotId}"` : '"sparks-empty"';
+
+  res.setHeader('ETag', etag);
+  res.setHeader('X-Darayi-Sparks-Id', String(normalized.snapshotId || 'none'));
+  res.setHeader('X-Darayi-Sparks-Seq', String(normalized.snapshotSeq || 0));
+  res.setHeader('X-Darayi-Sparks-At', String(checkedAt));
+  res.setHeader('X-Darayi-Sparks-Status', snapshotStatus);
+
+  if (bypassLocalCache || stale || unavailable) {
+    res.setHeader('Cache-Control', 'no-store, no-cache, private, must-revalidate');
+    res.setHeader('CDN-Cache-Control', 'no-store');
+  } else {
+    const remainingTtl = Math.max(1, Math.min(60, PREVIEW_SNAPSHOT_STALE_S - (ageSec || 0)));
+    res.setHeader('Cache-Control', `public, max-age=${remainingTtl}, s-maxage=${remainingTtl}, stale-while-revalidate=30`);
+    res.setHeader('CDN-Cache-Control', `public, max-age=${remainingTtl}, stale-while-revalidate=30`);
+    res.setHeader('Cloudflare-CDN-Cache-Control', `public, max-age=${remainingTtl}, stale-while-revalidate=30`);
+    res.setHeader('Vary', 'Accept-Encoding');
+  }
+
+  if (ifNoneMatch && normalized.snapshotId && ifNoneMatch === etag) {
+    return res.status(304).end();
+  }
+
+  res.json({
+    ok: true,
+    version: SPARKS_SNAPSHOT_VERSION,
+    snapshotId: normalized.snapshotId,
+    snapshotSeq: normalized.snapshotSeq,
+    updatedAt,
+    checkedAt,
+    ageSec,
+    stale,
+    staleAfterSec: PREVIEW_SNAPSHOT_STALE_S,
+    snapshotStatus,
+    unavailable,
+    ...(unavailable ? { reason: 'no_sparks_snapshot_yet' } : {}),
+    source: 'server-sparks-snapshot',
+    count,
+    sparks: normalized.sparks
   });
 });
 
@@ -1277,12 +1651,13 @@ function parseArchiveRecTs(rec: any): number {
   return 0;
 }
 
-// Real history extraction with ZERO synthetic/interpolated points and strict selected-range boundaries
+// Real history extraction with ZERO synthetic/interpolated points, strict range boundaries, and single-source continuity
 async function archiveHistory(id: string, range: string, liveItem: any = null): Promise<{ points: [number, number][]; source: string }> {
   const now = Math.floor(Date.now() / 1000);
   const span = RANGES_MAP[range] || 86400;
   const minTs = now - span;
   const maxSlice = range === '3D' ? 10 : range === '1W' ? 18 : range === '1M' ? 45 : 400;
+  const liveSrc = normalizeHistorySourceTag(liveItem?.src);
   const curPrice = (liveItem && Number(liveItem.price) > 0 && !isPriceItemStale(liveItem, id, now))
     ? preservePricePrecision(liveItem.price)
     : 0;
@@ -1290,38 +1665,44 @@ async function archiveHistory(id: string, range: string, liveItem: any = null): 
     ? Math.floor(Number(liveItem.sourceTimestamp))
     : (Number(liveItem?.t) > 1500000000 ? Math.floor(Number(liveItem.t)) : (Number(liveItem?.receivedAt) > 1500000000 ? Math.floor(Number(liveItem.receivedAt)) : 0));
 
-  // 1. For 1H and 1D: real recorded intraday ticks + genuine 24h boundary from daily archive when ticks don't span 24h yet
+  // 1. For 1H and 1D: single-source recorded intraday ticks + source-compatible 24h boundary anchor
   if (range === '1H' || range === '1D') {
     const windowStart = now - span;
-    const ticks = (domesticIntradayTicks.get(id) || []).filter((p) => p[0] >= windowStart && p[0] <= now + 60);
-    const combined: [number, number][] = [...ticks];
-    if (curPrice > 0 && curTs >= windowStart && curTs <= now + 60) {
-      combined.push([curTs, curPrice]);
-    }
-    combined.sort((a, b) => a[0] - b[0]);
-    const deduped: [number, number][] = [];
-    for (const pt of combined) {
-      if (deduped.length && deduped[deduped.length - 1][0] === pt[0]) {
-        deduped[deduped.length - 1][1] = pt[1];
-      } else {
-        deduped.push(pt);
-      }
-    }
+    const memPts = (domesticIntradayTicks.get(id) || []).filter((p) => p[0] >= windowStart && p[0] <= now + 60);
+    const livePoint = (curPrice > 0 && curTs >= windowStart && curTs <= now + 60)
+      ? [curTs, curPrice, liveSrc]
+      : null;
+
+    const consistent = selectConsistentIntradaySeries(memPts, {
+      preferredSource: liveSrc,
+      minTs: windowStart,
+      maxTs: now + 60,
+      livePoint
+    });
+    const deduped = consistent.points as [number, number][];
+    const canonicalSrc = consistent.canonicalSource || '';
 
     if (range === '1D' && (!deduped.length || deduped[0][0] > windowStart + 3600)) {
       const sym = id === 'usdt' ? 'USDT_IRR' : (IRAN_MARKET_MAP[id] || [])[0];
       const naId = (NERKHARA_MAP as any)[id];
-      const anchorPoints: [number, number][] = [];
-      let foundAnchorAtWindowStart = false;
+      const targetAnchorSrc = canonicalSrc || liveSrc;
+
+      const needColdFallback = deduped.length < 2;
+      const shouldFetchIm = Boolean(sym) && (targetAnchorSrc === 'iran_market' || targetAnchorSrc === '' || needColdFallback);
+      const shouldFetchNa = Boolean(naId) && (targetAnchorSrc === 'nerkhara' || targetAnchorSrc === '' || needColdFallback);
 
       const [imAnchorSettled, naAnchorSettled] = await Promise.allSettled([
-        sym ? fetchIranMarketDailyRaw(sym) : Promise.resolve(null),
-        naId ? fetchNerkharaDailyRaw(naId) : Promise.resolve(null)
+        shouldFetchIm ? fetchIranMarketDailyRaw(sym) : Promise.resolve(null),
+        shouldFetchNa ? fetchNerkharaDailyRaw(naId) : Promise.resolve(null)
       ]);
       const jIm = imAnchorSettled.status === 'fulfilled' ? imAnchorSettled.value : null;
       const nj = naAnchorSettled.status === 'fulfilled' ? naAnchorSettled.value : null;
 
-      if (jIm) {
+      const upperBoundTs = deduped.length ? (deduped[0][0] - 300) : ((curTs > windowStart ? curTs : now) + 1);
+
+      const extractImAnchors = (): [number, number][] => {
+        if (!jIm) return [];
+        const ptsOut: [number, number][] = [];
         const records = Array.isArray(jIm?.data) ? jIm.data : jIm?.data?.records;
         const isToman = jIm?.meta?.unit === 'toman' || jIm?.meta?.currency === 'IRT';
         const div = isToman ? 1 : 10;
@@ -1336,27 +1717,29 @@ async function archiveHistory(id: string, range: string, liveItem: any = null): 
             if (startTs <= windowStart && (closeVal > 0 || openVal > 0)) {
               prevCloseForWindow = closeVal || openVal;
             }
-            if (openVal > 0 && startTs >= windowStart && startTs < (deduped[0]?.[0] || (curTs > windowStart ? curTs : now))) {
-              anchorPoints.push([startTs, openVal]);
+            if (openVal > 0 && startTs >= windowStart && startTs < upperBoundTs) {
+              ptsOut.push([startTs, openVal]);
             }
             if (closeVal > 0) {
               const pubMs = typeof jIm?.meta?.published_at === 'string' ? Date.parse(jIm.meta.published_at) : NaN;
               const recEndTs = (rec === recent[recent.length - 1] && Number.isFinite(pubMs))
                 ? Math.floor(pubMs / 1000)
                 : (startTs + 45000);
-              if (recEndTs >= windowStart && recEndTs <= now && (!deduped.length || recEndTs < deduped[0][0] - 300)) {
-                anchorPoints.push([recEndTs, closeVal]);
+              if (recEndTs >= windowStart && recEndTs <= now && recEndTs < upperBoundTs) {
+                ptsOut.push([recEndTs, closeVal]);
               }
             }
           }
-          if (prevCloseForWindow && prevCloseForWindow > 0) {
-            anchorPoints.unshift([windowStart, prevCloseForWindow]);
-            foundAnchorAtWindowStart = true;
+          if (prevCloseForWindow && prevCloseForWindow > 0 && windowStart < upperBoundTs) {
+            ptsOut.unshift([windowStart, prevCloseForWindow]);
           }
         }
-      }
+        return ptsOut;
+      };
 
-      if (!foundAnchorAtWindowStart && nj) {
+      const extractNaAnchors = (): [number, number][] => {
+        if (!nj) return [];
+        const ptsOut: [number, number][] = [];
         const pts = nj?.points;
         if (Array.isArray(pts) && pts.length) {
           const recentNa = pts.slice(-4);
@@ -1368,32 +1751,65 @@ async function archiveHistory(id: string, range: string, liveItem: any = null): 
             if (!/^\d{4}-\d{2}-\d{2}$/.test(dStr) || !(v > 0)) continue;
             const ts = Math.floor(Date.parse(`${dStr}T12:00:00Z`) / 1000);
             if (ts <= windowStart + 43200) bestVal = v;
-            if (ts >= windowStart && ts < (deduped[0]?.[0] || (curTs > windowStart ? curTs : now))) {
-              anchorPoints.push([ts, v]);
+            if (ts >= windowStart && ts <= now && ts < upperBoundTs) {
+              ptsOut.push([ts, v]);
             }
           }
-          if (bestVal > 0) {
-            anchorPoints.unshift([windowStart, bestVal]);
-            foundAnchorAtWindowStart = true;
+          if (bestVal > 0 && windowStart < upperBoundTs) {
+            ptsOut.unshift([windowStart, bestVal]);
           }
         }
-      }
+        return ptsOut;
+      };
 
-      if (anchorPoints.length) {
-        const merged = [...anchorPoints, ...deduped];
-        if (curPrice > 0 && curTs >= windowStart && curTs <= now + 60 && curTs > (merged.at(-1)?.[0] || 0)) {
-          merged.push([curTs, curPrice]);
-        }
-        merged.sort((a, b) => a[0] - b[0]);
-        const finalOut: [number, number][] = [];
-        for (const pt of merged) {
-          if (finalOut.length && finalOut[finalOut.length - 1][0] === pt[0]) {
-            finalOut[finalOut.length - 1][1] = pt[1];
-          } else {
-            finalOut.push(pt);
+      const anchorCandidates = targetAnchorSrc === 'iran_market'
+        ? [{ src: 'iran_market', pts: extractImAnchors() }, { src: 'nerkhara', pts: extractNaAnchors() }]
+        : [{ src: 'nerkhara', pts: extractNaAnchors() }, { src: 'iran_market', pts: extractImAnchors() }];
+
+      if (deduped.length >= 2) {
+        const compatibleAnchor = anchorCandidates.find(
+          (cand) => cand.pts.length > 0 && isArchiveAnchorCompatible(cand.src, canonicalSrc, cand.pts[cand.pts.length - 1][1], deduped[0][1])
+        );
+        if (compatibleAnchor) {
+          const merged: [number, number][] = [...compatibleAnchor.pts, ...deduped];
+          merged.sort((a, b) => a[0] - b[0]);
+          const finalOut: [number, number][] = [];
+          for (const pt of merged) {
+            if (finalOut.length && finalOut[finalOut.length - 1][0] === pt[0]) {
+              finalOut[finalOut.length - 1][1] = pt[1];
+            } else {
+              finalOut.push(pt);
+            }
           }
+          if (finalOut.length >= 2) return { points: finalOut, source: 'd1_intraday' };
         }
-        if (finalOut.length >= 2) return { points: finalOut, source: 'd1_intraday' };
+      } else {
+        const singleArchive = anchorCandidates.find((cand) => cand.pts.length > 0);
+        if (singleArchive) {
+          const merged: [number, number][] = [...singleArchive.pts];
+          for (const pt of deduped) {
+            if (pt[0] > (merged[merged.length - 1]?.[0] || 0)) {
+              const lastP = merged[merged.length - 1]?.[1] || 0;
+              const sameSrcOrContinuous = (canonicalSrc === singleArchive.src) || (!canonicalSrc && lastP > 0 && Math.abs(pt[1] - lastP) / lastP <= 0.015);
+              if (sameSrcOrContinuous) merged.push(pt);
+            }
+          }
+          if (curPrice > 0 && curTs >= windowStart && curTs <= now + 60 && curTs > (merged.at(-1)?.[0] || 0)) {
+            const lastP = merged.at(-1)?.[1] || 0;
+            const liveCompatible = (liveSrc === singleArchive.src) || (!liveSrc && lastP > 0 && Math.abs(curPrice - lastP) / lastP <= 0.015);
+            if (liveCompatible) merged.push([curTs, curPrice]);
+          }
+          merged.sort((a, b) => a[0] - b[0]);
+          const finalOut: [number, number][] = [];
+          for (const pt of merged) {
+            if (finalOut.length && finalOut[finalOut.length - 1][0] === pt[0]) {
+              finalOut[finalOut.length - 1][1] = pt[1];
+            } else {
+              finalOut.push(pt);
+            }
+          }
+          if (finalOut.length >= 2) return { points: finalOut, source: 'd1_intraday' };
+        }
       }
     }
 
@@ -1404,7 +1820,24 @@ async function archiveHistory(id: string, range: string, liveItem: any = null): 
     ? (domesticIntradayTicks.get(id) || []).filter((p) => p[0] >= minTs && p[0] <= now + 60)
     : [];
 
-  // 2. Multi-day ranges (3D, 1W, 1M, 1Y): fetch iran-market and NerkhAra in parallel (prefer iran-market)
+  const appendCompatibleMultiLiveTail = (out: [number, number][], archSource: string) => {
+    for (const pt of recentIntraday) {
+      const ptSrc = normalizeHistorySourceTag(pt[2]);
+      const lastTs = out.at(-1)?.[0] || 0;
+      const lastP = out.at(-1)?.[1] || 0;
+      if (pt[0] <= lastTs) continue;
+      if (ptSrc === archSource || (!ptSrc && lastP > 0 && Math.abs(pt[1] - lastP) / lastP <= 0.015)) {
+        out.push([pt[0], pt[1]]);
+      }
+    }
+    if (!(curPrice > 0) || curTs < minTs || curTs > now + 3600 || curTs <= (out.at(-1)?.[0] || 0)) return;
+    const lastP = out.at(-1)?.[1] || 0;
+    if (!liveSrc || liveSrc === archSource || (lastP > 0 && Math.abs(curPrice - lastP) / lastP <= 0.015)) {
+      out.push([curTs, curPrice]);
+    }
+  };
+
+  // 2. Multi-day ranges (3D, 1W, 1M, 1Y): fetch iran-market and NerkhAra in parallel with priority matching live source
   const sym = id === 'usdt' ? 'USDT_IRR' : (IRAN_MARKET_MAP[id] || [])[0];
   const naId = (NERKHARA_MAP as any)[id];
   const [imMultiSettled, naMultiSettled] = await Promise.allSettled([
@@ -1412,7 +1845,8 @@ async function archiveHistory(id: string, range: string, liveItem: any = null): 
     naId ? fetchNerkharaDailyRaw(naId) : Promise.resolve(null)
   ]);
 
-  if (sym && imMultiSettled.status === 'fulfilled' && imMultiSettled.value) {
+  const tryImMulti = (): { points: [number, number][]; source: string } | null => {
+    if (!sym || imMultiSettled.status !== 'fulfilled' || !imMultiSettled.value) return null;
     try {
       const j = imMultiSettled.value;
       const records = Array.isArray(j?.data) ? j.data : j?.data?.records;
@@ -1431,16 +1865,15 @@ async function archiveHistory(id: string, range: string, liveItem: any = null): 
         }
         parsedOut.sort((a, b) => a[0] - b[0]);
         const out = parsedOut.slice(-maxSlice);
-        for (const pt of recentIntraday) out.push(pt);
-        if (curPrice > 0 && curTs >= minTs && curTs <= now + 3600 && curTs > (out.at(-1)?.[0] || 0)) {
-          out.push([curTs, curPrice]);
-        }
+        appendCompatibleMultiLiveTail(out, 'iran_market');
         if (out.length >= 2) return { points: out, source: 'iran_market' };
       }
     } catch {}
-  }
+    return null;
+  };
 
-  if (naId && naMultiSettled.status === 'fulfilled' && naMultiSettled.value) {
+  const tryNaMulti = (): { points: [number, number][]; source: string } | null => {
+    if (!naId || naMultiSettled.status !== 'fulfilled' || !naMultiSettled.value) return null;
     try {
       const j = naMultiSettled.value;
       const pts = j?.points;
@@ -1458,48 +1891,63 @@ async function archiveHistory(id: string, range: string, liveItem: any = null): 
         }
         parsedOut.sort((a, b) => a[0] - b[0]);
         const out = parsedOut.slice(-maxSlice);
-        for (const pt of recentIntraday) out.push(pt);
-        if (curPrice > 0 && curTs >= minTs && curTs <= now + 3600 && curTs > (out.at(-1)?.[0] || 0)) {
-          out.push([curTs, curPrice]);
-        }
+        appendCompatibleMultiLiveTail(out, 'nerkhara');
         if (out.length >= 2) return { points: out, source: 'nerkhara' };
       }
     } catch {}
+    return null;
+  };
+
+  const multiOrder = liveSrc === 'nerkhara' ? [tryNaMulti, tryImMulti] : [tryImMulti, tryNaMulti];
+  for (const fn of multiOrder) {
+    const hit = fn();
+    if (hit) return hit;
   }
 
   // Tertiary multi-day source: Nerkhsanj rates.json
   const key = (NERKH[id] || [])[0] || (DOMESTIC_EXTRA[id] || [])[0];
-  if (!key) return { points: [], source: 'archive' };
-  try {
-    const text = await getRatesArchiveText();
-    if (!text) return { points: [], source: 'archive' };
-    const marker = `"key":"${key}"`;
-    const idx = text.indexOf(marker);
-    if (idx === -1) return { points: [], source: 'archive' };
-    const daysIdx = text.indexOf('"days":', idx);
-    const endDaysIdx = text.indexOf(']]', daysIdx);
-    if (daysIdx === -1 || endDaysIdx === -1) return { points: [], source: 'archive' };
-    const days = JSON.parse(text.slice(daysIdx + 7, endDaysIdx + 2));
-    const parsedOut: [number, number][] = [];
-    for (const [d, v] of days) {
-      const m = /^(\d{4})\/(\d{2})\/(\d{2})$/.exec(d);
-      if (!m || !(v > 0)) continue;
-      const [gy, gm, gd] = jalaliToGregorian(+m[1], +m[2], +m[3]);
-      const ts = Math.floor(Date.UTC(gy, gm - 1, gd, 12) / 1000) - 12600;
-      if (ts >= minTs && ts <= now + 3600) {
-        parsedOut.push([ts, Number(v)]);
+  if (key) {
+    try {
+      const text = await getRatesArchiveText();
+      if (text) {
+        const marker = `"key":"${key}"`;
+        const idx = text.indexOf(marker);
+        if (idx !== -1) {
+          const daysIdx = text.indexOf('"days":', idx);
+          const endDaysIdx = text.indexOf(']]', daysIdx);
+          if (daysIdx !== -1 && endDaysIdx !== -1) {
+            const days = JSON.parse(text.slice(daysIdx + 7, endDaysIdx + 2));
+            const parsedOut: [number, number][] = [];
+            for (const [d, v] of days) {
+              const m = /^(\d{4})\/(\d{2})\/(\d{2})$/.exec(d);
+              if (!m || !(v > 0)) continue;
+              const [gy, gm, gd] = jalaliToGregorian(+m[1], +m[2], +m[3]);
+              const ts = Math.floor(Date.UTC(gy, gm - 1, gd, 12) / 1000) - 12600;
+              if (ts >= minTs && ts <= now + 3600) {
+                parsedOut.push([ts, Number(v)]);
+              }
+            }
+            parsedOut.sort((a, b) => a[0] - b[0]);
+            const out = parsedOut.slice(-maxSlice);
+            appendCompatibleMultiLiveTail(out, 'nerkhsanj');
+            if (out.length >= 2) return { points: out, source: 'nerkhsanj' };
+          }
+        }
       }
-    }
-    parsedOut.sort((a, b) => a[0] - b[0]);
-    const out = parsedOut.slice(-maxSlice);
-    for (const pt of recentIntraday) out.push(pt);
-    if (curPrice > 0 && curTs >= minTs && curTs <= now + 3600 && curTs > (out.at(-1)?.[0] || 0)) {
-      out.push([curTs, curPrice]);
-    }
-    return { points: out, source: 'nerkhsanj' };
-  } catch {
-    return { points: [], source: 'archive' };
+    } catch {}
   }
+
+  if (range === '3D' || range === '1W') {
+    const livePtFallback = (curPrice > 0 && curTs >= minTs && curTs <= now + 3600) ? [curTs, curPrice, liveSrc] : null;
+    const consistentFallback = selectConsistentIntradaySeries(recentIntraday, {
+      preferredSource: liveSrc,
+      minTs,
+      maxTs: now + 3600,
+      livePoint: livePtFallback
+    }).points as [number, number][];
+    if (consistentFallback.length >= 2) return { points: consistentFallback, source: 'd1_intraday' };
+  }
+  return { points: [], source: 'archive' };
 }
 
 async function wallexHistory(symbol: string, range: string, refPrice = 0): Promise<[number, number][]> {
@@ -1581,10 +2029,6 @@ app.get('/api/history', async (req, res) => {
     '1Y': ['1d', 365]
   };
 
-  if (!Object.keys(cachedPrices.items || {}).length) {
-    try { await updateAllPrices(true); } catch {}
-  }
-
   const item = cachedPrices.items?.[id];
   const isDomesticAsset = id !== 'usdt' && (Boolean(NERKH[id]) || Boolean(DOMESTIC_EXTRA[id]) || Boolean(IRAN_MARKET_MAP[id]) || Boolean((DOMESTIC_META as any)[id]) || item?.kind === 'domestic');
   if (Object.keys(cachedPrices.items || {}).length > 0 && !item && id !== 'usdt' && !isDomesticAsset && !ASSETS[id]) {
@@ -1608,7 +2052,9 @@ app.get('/api/history', async (req, res) => {
         srcUsed = archRes.source || ((range === '1H' || range === '1D') ? 'd1_intraday' : 'archive');
       }
       if (pts.length >= 2) {
-        if (refP > 0 && liveRefTs > 1500000000 && liveRefTs <= now + 60) {
+        const itSrc = normalizeHistorySourceTag(item?.src);
+        const isWallexCompatibleLive = (srcUsed !== 'wallex' && srcUsed !== 'wallex_cache') || !itSrc || itSrc === 'wallex' || itSrc === 'wallex_depth_mid';
+        if (isWallexCompatibleLive && refP > 0 && liveRefTs > 1500000000 && liveRefTs <= now + 60) {
           const lastPt = pts[pts.length - 1];
           const roundedRef = Math.round(refP);
           if (lastPt && Math.abs(roundedRef - lastPt[1]) / (lastPt[1] || roundedRef) <= 0.15) {
@@ -2884,7 +3330,10 @@ app.post('/api/admin/clear-cache', async (req, res) => {
   if (!reqAdmin || !reqAdmin.isAdmin) {
     return res.status(403).json({ error: 'دسترسی فقط برای مدیر سیستم مجاز است.' });
   }
+  sparksCacheEpoch++;
+  sparkBackfillCooldownUntil.clear();
   cachedPrices = { version: KV_SNAPSHOT_VERSION, items: {}, updatedAt: 0, checkedAt: 0, feeds: {} };
+  cachedSparks = emptySparksSnapshot();
   lastFetchTime = 0;
   historyMemCache.clear();
   dailyArchiveMemCache.clear();
@@ -2896,6 +3345,7 @@ app.post('/api/admin/clear-cache', async (req, res) => {
   dynamicCryptoIconsJob = null;
   try {
     if (fs.existsSync(CACHE_FILE)) fs.unlinkSync(CACHE_FILE);
+    if (fs.existsSync(CACHE_SPARKS_FILE)) fs.unlinkSync(CACHE_SPARKS_FILE);
   } catch {}
   systemAuditLogs.unshift({
     id: Date.now(),

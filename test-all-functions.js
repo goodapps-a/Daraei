@@ -39,7 +39,16 @@ import {
   filterPointsStrictlyInRange,
   computeRangeChangePct,
   buildHistoryMetadata,
-  resolveCryptoIconByAssetId
+  resolveCryptoIconByAssetId,
+  SPARKS_SNAPSHOT_KEY,
+  SPARK_MAX_POINTS,
+  SPARK_WINDOW_SEC,
+  downsampleSparkPoints,
+  mergeRollingSparkPoints,
+  normalizeSparksSnapshotMeta,
+  normalizeHistorySourceTag,
+  selectConsistentIntradaySeries,
+  isArchiveAnchorCompatible
 } from './src/modules/market-core.js';
 import worker, {
   PriceCoordinator,
@@ -51,6 +60,9 @@ import worker, {
   rateLimit,
   writePricesKvSnapshot,
   getPrices,
+  getSparks,
+  publicSparks,
+  buildAndPersistServerSparks,
   refreshPrices,
   recordD1DomesticHistory,
   checkAlerts,
@@ -1800,7 +1812,8 @@ test('004_schema_reconcile.sql, ensureDatabaseMigrations, and getDatabaseMigrati
     './migrations/002_admin_roles.sql',
     './migrations/003_legacy_columns.sql',
     './migrations/004_schema_reconcile.sql',
-    './migrations/005_android_app_auth.sql'
+    './migrations/005_android_app_auth.sql',
+    './migrations/006_price_history_source.sql'
   ];
 
   // 1. Verify no migration file contains destructive statements (DROP TABLE, DROP COLUMN, TRUNCATE, DELETE FROM)
@@ -1877,6 +1890,7 @@ test('004_schema_reconcile.sql, ensureDatabaseMigrations, and getDatabaseMigrati
   assert.ok(firstRun.addedColumns.includes('alert_state.version'));
   assert.ok(firstRun.addedColumns.includes('users.password_hash'));
   assert.ok(firstRun.addedColumns.includes('users.google_sub'));
+  assert.ok(firstRun.addedColumns.includes('price_history_v2.src'));
 
   // Second forced run is 100% idempotent: 0 columns added, no duplicate column errors
   const secondRun = await ensureDatabaseMigrations({ DB }, { force: true });
@@ -1891,7 +1905,7 @@ test('004_schema_reconcile.sql, ensureDatabaseMigrations, and getDatabaseMigrati
   assert.equal(status.healthy, true);
   assert.deepEqual(status.missingTables, []);
   assert.deepEqual(status.missingIndexes, []);
-  assert.equal(status.migrations.length, 5);
+  assert.equal(status.migrations.length, 6);
 
   // Verify 100% of pre-existing user, holdings, alert, price history, kv, and rate_limits data was preserved
   const keptUser = legacyDb.prepare("SELECT email, name FROM users WHERE id='u_keep'").get();
@@ -2456,8 +2470,8 @@ test('local bundled crypto logos & flags skip external icon CDN calls when cover
   const html = fs.readFileSync(new URL('./src/index.html', import.meta.url), 'utf8');
   assert.ok(html.includes('LOCAL_CRYPTO_PNG_LIST = "'), 'Expected populated LOCAL_CRYPTO_PNG_LIST in src/index.html');
   assert.ok(html.includes('LOCAL_FLAG_CODES = new Set(["'), 'Expected populated LOCAL_FLAG_CODES in src/index.html');
-  assert.ok(html.includes("const targetRange='1D';"), 'Expected all card sparklines to target 1D');
   assert.ok(html.includes('function renderSparkFromPoints(id, rawPts, usedRange'), 'Expected unified sparkline renderer');
+  assert.ok(html.includes("usedRange = '1D'"), 'Expected card sparklines to default to 1D');
   assert.ok(html.includes("if(range==='1D'){\n    renderSparkFromPoints(a.id,detailState.points,'1D');"), 'Expected modal 1D drawDetail to sync card sparkline');
 });
 
@@ -3269,10 +3283,11 @@ test('Portfolio gray pre-purchase chart split, clean converter naming, centered 
   assert.ok(html.includes('data-chart-phase="post"'));
   assert.ok(html.includes('#94a3b8'));
 
-  // 4. Ahead-of-scroll sparkline preloading restored cleanly
-  assert.ok(html.includes("rootMargin:'900px 0px'"));
-  assert.ok(html.includes('r.top < vh + 950'));
-  assert.ok(html.includes('while(sparkActive<3&&sparkQueue.length)'));
+  // 4. Preloaded central /api/sparks storefront + ahead-of-scroll icon preloading (zero scroll-time /api/history fetches)
+  assert.ok(html.includes("api('/api/sparks'"), 'Expected frontend to load pre-computed server sparklines from /api/sparks');
+  assert.ok(html.includes('r.top < vh + 950'), 'Expected ahead-of-scroll icon preloading range');
+  assert.equal(html.includes('sparkObserver'), false, 'Scroll IntersectionObserver must NOT lazy-fetch sparklines');
+  assert.equal(html.includes('drainSparks'), false, 'Incremental scroll spark queue drainSparks must be removed');
 });
 
 test('IQD fractional history precision, chartGeometry vertical scaling on 177-178 (0.56%), and dynamic isDomestic detection work accurately', async () => {
@@ -5490,6 +5505,515 @@ test('Server-only price architecture (4, 6 & 7): empty snapshot transparency, st
     globalThis.fetch = origFetch;
   }
 });
+
+test('downsampleSparkPoints, mergeRollingSparkPoints, and normalizeSparksSnapshotMeta keep bounded canonical 24h series', () => {
+  const baseTs = 1760000000;
+  const dense = Array.from({ length: 80 }, (_, idx) => [baseTs + idx * 900, 90000 + idx * 10]);
+  const down = downsampleSparkPoints(dense, SPARK_MAX_POINTS);
+  assert.equal(down.length, SPARK_MAX_POINTS);
+  assert.deepEqual(down[0], dense[0]);
+  assert.deepEqual(down[down.length - 1], dense[dense.length - 1]);
+
+  // Prunes points older than 24h window + normalizes millisecond timestamps + deduplicates same-timestamp entries
+  const oldTs = baseTs - SPARK_WINDOW_SEC - 1200;
+  const rolling = mergeRollingSparkPoints(
+    [[oldTs, 88000], [(baseTs - 3600) * 1000, 90500], [baseTs, 91000]],
+    baseTs + 300,
+    91250
+  );
+  assert.equal(rolling.length, 3);
+  assert.equal(rolling[0][0], baseTs - 3600);
+  assert.deepEqual(rolling[rolling.length - 1], [baseTs + 300, 91250]);
+
+  const normalized = normalizeSparksSnapshotMeta({
+    snapshotSeq: 4,
+    updatedAt: baseTs + 300,
+    checkedAt: baseTs + 300,
+    sparks: {
+      btc: { r: '1D', p: rolling, s: 'kucoin' },
+      singlePointInvalid: { r: '1D', p: [[baseTs, 100]], s: 'bad' }
+    }
+  });
+  assert.equal(normalized.snapshotSeq, 4);
+  assert.equal(normalized.snapshotId, `spark_${baseTs + 300}_4`);
+  assert.ok(normalized.sparks.btc);
+  assert.equal(normalized.sparks.singlePointInvalid, undefined);
+});
+
+test('Server-only precomputed sparklines: Cron populates DO/KV/D1, GET /api/sparks is strictly read-only with ETag 304, and scroll triggers 0 external calls', async () => {
+  __resetWorkerStateForTests();
+  const db = new DatabaseSync(':memory:');
+  db.exec(fs.readFileSync(new URL('./schema.sql', import.meta.url), 'utf8'));
+  const { DB } = createSqliteD1Wrapper(db);
+
+  const kvStore = new Map();
+  const doStore = new Map();
+  let doRef = null;
+  const mockKv = {
+    async get(k, opts) {
+      const raw = kvStore.get(k);
+      return raw && opts?.type === 'json' ? JSON.parse(raw) : raw;
+    },
+    async put(k, v) { kvStore.set(k, typeof v === 'string' ? v : JSON.stringify(v)); },
+    async delete(k) { kvStore.delete(k); }
+  };
+  const env = {
+    DB,
+    PRICES_KV: mockKv,
+    INLINE_REFRESH_S: '60',
+    PRICE_STALE_S: '360',
+    PRICE_COORDINATOR: {
+      idFromName(name) { return `do:${name}`; },
+      get() { return doRef; }
+    }
+  };
+  const doCtx = {
+    storage: {
+      async get(k) { return doStore.get(k); },
+      async put(k, v) { doStore.set(k, v); },
+      async delete(k) { doStore.delete(k); }
+    }
+  };
+  doRef = new PriceCoordinator(doCtx, env);
+
+  const now = Math.floor(Date.now() / 1000);
+  // Seed real domestic intraday ticks in D1 (24h for usd + 7D sparse weekend points for gold18)
+  db.prepare('INSERT INTO price_history_v2 (asset_id, t, price) VALUES (?, ?, ?)').run('usd', now - 14400, 91200);
+  db.prepare('INSERT INTO price_history_v2 (asset_id, t, price) VALUES (?, ?, ?)').run('usd', now - 7200, 91600);
+  db.prepare('INSERT INTO price_history_v2 (asset_id, t, price) VALUES (?, ?, ?)').run('gold18', now - 3 * 86400, 6450000);
+  db.prepare('INSERT INTO price_history_v2 (asset_id, t, price) VALUES (?, ?, ?)').run('gold18', now - 2 * 86400, 6510000);
+
+  let externalFetchCalls = 0;
+  let klineBackfillCalls = 0;
+  let wallexHistoryCalls = 0;
+  let failUpstreams = false;
+  let liveUsd = 92100;
+  let liveBtc = 95500;
+  const origFetch = globalThis.fetch;
+
+  globalThis.fetch = async (input) => {
+    externalFetchCalls++;
+    if (failUpstreams) return new Response('{}', { status: 503 });
+    const u = typeof input === 'string' ? input : input?.url || '';
+    if (u === 'https://nerkhara.com/api/v1/latest.json') {
+      const iso = new Date().toISOString();
+      return new Response(JSON.stringify({
+        stale: false,
+        generated_utc: iso,
+        items: [
+          { id: 'usd', price: liveUsd, unit: 'IRT', updated_utc: iso },
+          { id: 'gold-18k', price: 6590000, unit: 'IRT', updated_utc: iso },
+          { id: 'usdt', price: 91900, unit: 'IRT', updated_utc: iso }
+        ]
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (u === 'https://api.kucoin.com/api/v1/market/allTickers') {
+      const ticker = [
+        { symbol: 'BTC-USDT', last: String(liveBtc), changeRate: '0.02', volValue: '9900000' },
+        { symbol: 'ETH-USDT', last: '3250', changeRate: '0.015', volValue: '8800000' }
+      ];
+      for (let i = 0; i < 20; i++) {
+        ticker.push({ symbol: `ALT${i}-USDT`, last: String(10 + i), changeRate: '0.01', volValue: String(100000 - i * 1000) });
+      }
+      return new Response(JSON.stringify({ data: { time: Date.now(), ticker } }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (u.startsWith('https://api.kucoin.com/api/v1/market/candles?')) {
+      klineBackfillCalls++;
+      const parsed = new URL(u);
+      const sym = parsed.searchParams.get('symbol') || 'BTC-USDT';
+      const baseP = sym === 'BTC-USDT' ? liveBtc : (sym === 'ETH-USDT' ? 3250 : 25);
+      const candles = [];
+      for (let h = 12; h >= 1; h--) {
+        candles.push([String(now - h * 3600), String(baseP * 0.99), String(baseP * (0.985 + (12 - h) * 0.001))]);
+      }
+      return new Response(JSON.stringify({ data: candles }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (u.startsWith('https://api.wallex.ir/v1/udf/history?')) {
+      wallexHistoryCalls++;
+      const ptsT = [], ptsC = [];
+      for (let h = 10; h >= 1; h--) {
+        ptsT.push(now - h * 3600);
+        ptsC.push(91500 + (10 - h) * 35);
+      }
+      return new Response(JSON.stringify({ s: 'ok', t: ptsT, c: ptsC }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    return new Response('{}', { status: 404 });
+  };
+
+  try {
+    // 1. Empty store: GET /api/sparks must return transparent empty payload with ZERO external calls
+    const emptyRes = await worker.fetch(new Request('https://darayi.example/api/sparks'), env, { waitUntil() {} });
+    assert.equal(emptyRes.status, 200);
+    const emptyBody = await emptyRes.json();
+    assert.equal(externalFetchCalls, 0);
+    assert.equal(emptyBody.unavailable, true);
+    assert.equal(emptyBody.snapshotStatus, 'empty');
+    assert.equal(emptyBody.count, 0);
+    assert.deepEqual(emptyBody.sparks, {});
+
+    // 2. Direct unscheduled POST /sparks to PriceCoordinator is blocked (403)
+    const unauthPost = await doRef.fetch(new Request('https://price-coordinator.internal/sparks', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ snapshot: { sparks: { btc: { r: '1D', p: [[now - 600, 95000], [now, 95500]] } } } })
+    }));
+    assert.equal(unauthPost.status, 403);
+
+    // 3. Scheduled runCron builds central sparklines (D1 domestic + Wallex USDT + bounded KuCoin backfill <= 16)
+    const cron1 = await runCron(env);
+    assert.ok(cron1.sparksSnapshotId, 'Cron must assign canonical sparksSnapshotId');
+    assert.equal(wallexHistoryCalls, 1, 'Expected initial cold USDT backfill from Wallex once');
+    assert.equal(klineBackfillCalls, 16, 'Expected bounded progressive backfill <= 16 coins per Cron run');
+    const callsAfterCron1 = externalFetchCalls;
+
+    // 4. Second Cron with same prices/filled points skips redundant kline calls on already-filled coins!
+    liveUsd = 92300;
+    liveBtc = 95800;
+    klineBackfillCalls = 0;
+    const cron2 = await runCron(env, { maxSparksBackfill: 10 });
+    assert.ok(klineBackfillCalls <= 10);
+    const callsAfterCron2 = externalFetchCalls;
+
+    // 5. Simulate 30 concurrent users on fresh isolate hitting /api/sparks (and /api/prices) -> 0 external calls!
+    __resetWorkerStateForTests();
+    const pricesRes = await worker.fetch(new Request('https://darayi.example/api/prices?refresh=1'), env, { waitUntil() {} });
+    const pricesBody = await pricesRes.json();
+    assert.equal(pricesBody.sparksSnapshotId, cron2.sparksSnapshotId, 'GET /api/prices must announce latest sparksSnapshotId');
+
+    __resetWorkerStateForTests();
+    const sparkResponses = await Promise.all(
+      Array.from({ length: 30 }, (_, idx) =>
+        worker.fetch(
+          new Request('https://darayi.example/api/sparks?refresh=1', {
+            headers: { 'cf-connecting-ip': `203.0.113.${(idx % 200) + 1}` }
+          }),
+          env,
+          { waitUntil() {} }
+        )
+      )
+    );
+    assert.equal(externalFetchCalls, callsAfterCron2, '30 concurrent /api/sparks requests (even with ?refresh=1) must make 0 external API calls');
+
+    const sparkBodies = await Promise.all(sparkResponses.map((r) => r.json()));
+    const firstEtag = sparkResponses[0].headers.get('etag');
+    assert.ok(firstEtag && firstEtag !== '"sparks-empty"');
+    for (const sb of sparkBodies) {
+      assert.equal(sb.snapshotId, cron2.sparksSnapshotId, 'All users must receive identical canonical sparks snapshotId');
+      assert.equal(sb.unavailable, false);
+      assert.ok(sb.sparks.usd?.p?.length >= 2, 'Expected D1 intraday domestic sparkline for usd');
+      assert.equal(sb.sparks.gold18?.r, '1W', 'Expected 7D D1 fallback sparkline range for quiet gold18');
+      assert.ok(sb.sparks.usdt?.p?.length >= 6, 'Expected Wallex-backed USDT sparkline');
+      assert.ok(sb.sparks.btc?.p?.length >= 6, 'Expected precomputed BTC sparkline');
+      assert.equal(sb.sparks.btc.p.at(-1)[1], 95800, 'Expected rolling live price point included');
+    }
+
+    // 6. ETag conditional GET returns 304 Not Modified cleanly with 0 external calls
+    const notModRes = await worker.fetch(
+      new Request('https://darayi.example/api/sparks', { headers: { 'If-None-Match': firstEtag } }),
+      env,
+      { waitUntil() {} }
+    );
+    assert.equal(notModRes.status, 304);
+    assert.equal(externalFetchCalls, callsAfterCron2);
+
+    // 7. Subsequent upstream failure preserves valid central sparklines intact
+    failUpstreams = true;
+    await runCron(env);
+    __resetWorkerStateForTests();
+    const resAfterFail = await worker.fetch(new Request('https://darayi.example/api/sparks'), env, { waitUntil() {} });
+    const bodyAfterFail = await resAfterFail.json();
+    assert.equal(bodyAfterFail.snapshotId, cron2.sparksSnapshotId);
+    assert.ok(bodyAfterFail.sparks.btc?.p?.length >= 6);
+
+    // 8. Verify static guarantees in worker.js, server.ts, and src/index.html
+    const workerSrc = fs.readFileSync(new URL('./src/worker.js', import.meta.url), 'utf8');
+    const apiSparksIdx = workerSrc.indexOf("if (p === '/api/sparks' && m === 'GET')");
+    const apiIconsIdx = workerSrc.indexOf("if (p === '/api/crypto-icons' && m === 'GET')", apiSparksIdx);
+    const apiSparksBlock = workerSrc.slice(apiSparksIdx, apiIconsIdx);
+    assert.equal(/refreshPrices|buildAndPersistServerSparks|klines|wallexHistory/.test(apiSparksBlock), false, 'GET /api/sparks must never fetch upstreams');
+
+    const serverSrc = fs.readFileSync(new URL('./server.ts', import.meta.url), 'utf8');
+    const srvHistIdx = serverSrc.indexOf("app.get('/api/history'");
+    const srvHistEnd = serverSrc.indexOf("app.get('/api/sparks'", 0) > -1 ? serverSrc.indexOf('// 1. Crypto & Tether history', srvHistIdx) : srvHistIdx + 2000;
+    const srvHistHead = serverSrc.slice(srvHistIdx, srvHistEnd);
+    assert.equal(/updateAllPrices\s*\(/.test(srvHistHead), false, 'GET /api/history in server.ts must never invoke updateAllPrices()');
+    assert.ok(serverSrc.includes("app.get('/api/sparks'"), 'server.ts must expose read-only /api/sparks');
+
+    const htmlSrc = fs.readFileSync(new URL('./src/index.html', import.meta.url), 'utf8');
+    assert.ok(htmlSrc.includes('async function loadSparks('), 'src/index.html must preload /api/sparks upfront');
+    assert.ok(htmlSrc.includes("nextSparksSnapId!==lastSparksSnapshotId"), 'src/index.html must refresh sparks only when server sparksSnapshotId changes');
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('selectConsistentIntradaySeries and isArchiveAnchorCompatible isolate inter-source spreads without suppressing real market swings', () => {
+  const now = 1775200000;
+  // 1. Real NerkhAra market swing (+2.75% intraday rally) PLUS a brief 2-tick Bonbast outage fallback (+3% higher basis -> zigzag)
+  // Expected: Bonbast ticks are filtered out; genuine NerkhAra rally points remain untouched!
+  const mixedRaw = [
+    [now - 7200, 91000, 'nerkhara'],
+    [now - 6300, 91800, 'nerkhara'],
+    [now - 5400, 94500, 'bonbast'],  // outage spike #1 from different provider
+    [now - 4500, 92400, 'nerkhara'],
+    [now - 3600, 95200, 'bonbast'],  // outage spike #2 from different provider
+    [now - 2700, 93500, 'nerkhara'], // genuine +2.75% market move preserved
+    [now - 1800, 93200, 'nerkhara']
+  ];
+  const res1 = selectConsistentIntradaySeries(mixedRaw, {
+    preferredSource: 'nerkhara',
+    minTs: now - 86400,
+    maxTs: now + 60,
+    livePoint: [now - 600, 93600, 'nerkhara']
+  });
+  assert.equal(res1.canonicalSource, 'nerkhara');
+  assert.equal(res1.rejectedCount, 2);
+  assert.deepEqual(res1.points, [
+    [now - 7200, 91000],
+    [now - 6300, 91800],
+    [now - 4500, 92400],
+    [now - 2700, 93500],
+    [now - 1800, 93200],
+    [now - 600, 93600]
+  ]);
+
+  // 2. If primary NerkhAra fails ONLY for live tick (falls back to Bonbast at +3% basis), do NOT append mismatched live tail onto NerkhAra curve
+  const resWithMismatchedLive = selectConsistentIntradaySeries(mixedRaw, {
+    preferredSource: 'bonbast',
+    minTs: now - 86400,
+    maxTs: now + 60,
+    livePoint: [now - 300, 96200, 'bonbast']
+  });
+  assert.equal(resWithMismatchedLive.canonicalSource, 'nerkhara', 'Short 2-3 tick fallback must not hijack canonical NerkhAra series');
+  assert.equal(resWithMismatchedLive.points.at(-1)[1], 93200, 'Mismatched Bonbast live tail must not spike NerkhAra series');
+
+  // 3. Sustained source transition (>= 4 ticks of new preferredSource) cleanly switches to the new single-source series without splicing old source
+  const sustainedSwitch = [
+    [now - 9000, 91000, 'nerkhara'],
+    [now - 8100, 91100, 'nerkhara'],
+    [now - 7200, 91050, 'nerkhara'],
+    [now - 6300, 91120, 'nerkhara'],
+    [now - 5400, 91200, 'nerkhara'],
+    [now - 3600, 94100, 'bonbast'],
+    [now - 2700, 94250, 'bonbast'],
+    [now - 1800, 94050, 'bonbast'],
+    [now - 900, 94300, 'bonbast']
+  ];
+  const switched = selectConsistentIntradaySeries(sustainedSwitch, {
+    preferredSource: 'bonbast',
+    minTs: now - 86400,
+    maxTs: now + 60,
+    livePoint: [now - 300, 94400, 'bonbast']
+  });
+  assert.equal(switched.canonicalSource, 'bonbast');
+  assert.deepEqual(switched.points, [
+    [now - 3600, 94100],
+    [now - 2700, 94250],
+    [now - 1800, 94050],
+    [now - 900, 94300],
+    [now - 300, 94400]
+  ]);
+
+  // 4. Legacy unlabeled D1 rows smoothly bridge when continuous (<= 1.5%) and reject jump if boundary gap > 1.5%
+  const legacySmooth = selectConsistentIntradaySeries([
+    [now - 7200, 91000, ''],
+    [now - 5400, 91300, ''],
+    [now - 3600, 91600, 'nerkhara']
+  ], { preferredSource: 'nerkhara', minTs: now - 86400, maxTs: now + 60 });
+  assert.equal(legacySmooth.points.length, 3);
+
+  const legacyJump = selectConsistentIntradaySeries([
+    [now - 7200, 88000, ''],
+    [now - 5400, 88200, ''],
+    [now - 3600, 92000, 'nerkhara']
+  ], { preferredSource: 'nerkhara', minTs: now - 86400, maxTs: now + 60 });
+  assert.deepEqual(legacyJump.points, [[now - 3600, 92000]]);
+
+  // 5. Archive anchor compatibility checks
+  assert.equal(isArchiveAnchorCompatible('iran_market', 'nerkhara', 89500, 91000), false);
+  assert.equal(isArchiveAnchorCompatible('iran_market', 'bonbast', 91000, 91200), false);
+  assert.equal(isArchiveAnchorCompatible('nerkhara', 'nerkhara', 89000, 91000), true);
+  assert.equal(isArchiveAnchorCompatible('nerkhara', '', 90900, 91000), true);
+  assert.equal(isArchiveAnchorCompatible('iran_market', '', 88000, 91000), false);
+});
+
+test('domestic 1H/1D charts and /api/sparks eliminate cross-source zigzag across NerkhAra outage/recovery, block mismatched 1D anchors, preserve USDT Wallex path, and match server.ts', async () => {
+  __resetWorkerStateForTests();
+  const db = new DatabaseSync(':memory:');
+  db.exec(fs.readFileSync(new URL('./schema.sql', import.meta.url), 'utf8'));
+  const { DB } = createSqliteD1Wrapper(db);
+
+  // Verify 006_price_history_source.sql upgrades an authentic pre-006 table cleanly while preserving existing rows
+  const pre006Db = new DatabaseSync(':memory:');
+  pre006Db.exec(`
+    CREATE TABLE price_history_v2 (asset_id TEXT NOT NULL, t INTEGER NOT NULL, price REAL NOT NULL, PRIMARY KEY (asset_id, t));
+  `);
+  pre006Db.prepare('INSERT INTO price_history_v2(asset_id,t,price) VALUES(?,?,?)').run('usd', 1775100000, 90500);
+  const mig006 = fs.readFileSync(new URL('./migrations/006_price_history_source.sql', import.meta.url), 'utf8');
+  assert.doesNotThrow(() => pre006Db.exec(mig006));
+  const preRow = pre006Db.prepare('SELECT t, price, src FROM price_history_v2 WHERE asset_id=?').get('usd');
+  assert.equal(preRow.price, 90500);
+  assert.equal(preRow.src, '');
+
+  const kvStore = new Map();
+  const doStore = new Map();
+  let doRef = null;
+  const mockKv = {
+    async get(k, opts) {
+      const raw = kvStore.get(k);
+      return raw && opts?.type === 'json' ? JSON.parse(raw) : raw;
+    },
+    async put(k, v) { kvStore.set(k, typeof v === 'string' ? v : JSON.stringify(v)); },
+    async delete(k) { kvStore.delete(k); }
+  };
+  const env = {
+    DB,
+    PRICES_KV: mockKv,
+    INLINE_REFRESH_S: '60',
+    PRICE_STALE_S: '360',
+    PRICE_COORDINATOR: {
+      idFromName(name) { return `do:${name}`; },
+      get() { return doRef; }
+    }
+  };
+  const doCtx = {
+    storage: {
+      async get(k) { return doStore.get(k); },
+      async put(k, v) { doStore.set(k, v); },
+      async delete(k) { doStore.delete(k); }
+    }
+  };
+  doRef = new PriceCoordinator(doCtx, env);
+
+  const now = Math.floor(Date.now() / 1000);
+  const ts1 = now - 3000;
+  const ts2 = now - 2400;
+  const ts3 = now - 1800; // NerkhAra outage -> Bonbast (+3.3% higher!)
+  const ts4 = now - 1200; // NerkhAra recovers
+  const ts5 = now - 600;  // NerkhAra continues
+
+  // Seed historical ticks with source tags directly via recordD1DomesticHistory (and verify src column populated)
+  await recordD1DomesticHistory(env, {
+    usd: { price: 91000, unit: 'IRT', kind: 'domestic', src: 'nerkhara', t: ts1, sourceTimestamp: ts1, receivedAt: ts1 }
+  }, ts1, true);
+  await recordD1DomesticHistory(env, {
+    usd: { price: 91200, unit: 'IRT', kind: 'domestic', src: 'nerkhara', t: ts2, sourceTimestamp: ts2, receivedAt: ts2 }
+  }, ts2, true);
+  await recordD1DomesticHistory(env, {
+    usd: { price: 94300, unit: 'IRT', kind: 'domestic', src: 'bonbast', t: ts3, sourceTimestamp: ts3, receivedAt: ts3 }
+  }, ts3, true);
+  await recordD1DomesticHistory(env, {
+    usd: { price: 91500, unit: 'IRT', kind: 'domestic', src: 'nerkhara', t: ts4, sourceTimestamp: ts4, receivedAt: ts4 }
+  }, ts4, true);
+
+  const d1UsdRows = db.prepare('SELECT t, price, src FROM price_history_v2 WHERE asset_id = ? ORDER BY t ASC').all('usd');
+  assert.deepEqual(d1UsdRows.map((r) => [r.t, r.price, r.src]), [
+    [ts1, 91000, 'nerkhara'],
+    [ts2, 91200, 'nerkhara'],
+    [ts3, 94300, 'bonbast'],
+    [ts4, 91500, 'nerkhara']
+  ]);
+
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (input) => {
+    const u = typeof input === 'string' ? input : input?.url || '';
+    if (u === 'https://nerkhara.com/api/v1/latest.json') {
+      const iso = new Date(ts5 * 1000).toISOString();
+      return new Response(JSON.stringify({
+        stale: false,
+        generated_utc: iso,
+        items: [
+          { id: 'usd', price: 91600, unit: 'IRT', updated_utc: iso },
+          { id: 'usdt', price: 95200, unit: 'IRT', updated_utc: iso }
+        ]
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (u === 'https://nerkhara.com/api/v1/history/usd.json') {
+      const yDay = new Date((now - 86400) * 1000).toISOString().slice(0, 10);
+      return new Response(JSON.stringify({
+        points: [[yDay, 90800]]
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (u.startsWith('https://iran-market.github.io/data/charts/')) {
+      // Mismatched lower iran-market price that MUST NOT get stitched onto NerkhAra usd 1D chart!
+      const yDay = new Date((now - 86400) * 1000).toISOString().slice(0, 10);
+      return new Response(JSON.stringify({
+        meta: { unit: 'toman' },
+        data: [{ date: yDay, open: 87000, close: 87200 }]
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (u === 'https://api.kucoin.com/api/v1/market/allTickers') {
+      return new Response(JSON.stringify({
+        data: { time: Date.now(), ticker: [{ symbol: 'BTC-USDT', last: '95000', changeRate: '0.01', volValue: '999999' }] }
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (u.startsWith('https://api.kucoin.com/api/v1/market/candles?')) {
+      return new Response(JSON.stringify({
+        data: [
+          [String(now - 3600), '94800', '94900'],
+          [String(now - 1800), '94900', '95000']
+        ]
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (u.startsWith('https://api.wallex.ir/v1/udf/history?')) {
+      return new Response(JSON.stringify({
+        s: 'ok',
+        t: [now - 3600, now - 2700, now - 1800, now - 900],
+        c: [91500, 91600, 91650, 91700]
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    return new Response('{}', { status: 404 });
+  };
+
+  try {
+    // Force snapshot state where usdt came from nerkhara fallback (not wallex) so we verify Wallex chart isolation
+    await runCron(env);
+    const snapBefore = await getPrices(env, { force: true });
+    if (snapBefore?.items?.usdt) {
+      snapBefore.items.usdt.src = 'nerkhara';
+      await writePricesKvSnapshot(env, snapBefore, true);
+    }
+
+    // Check 1H USD history: must exclude 94300 Bonbast zigzag point and keep strictly monotonic NerkhAra points
+    __resetWorkerStateForTests();
+    const res1h = await history(env, new URL('https://darayi.example/api/history?id=usd&range=1H'), { waitUntil() {} });
+    const body1h = await res1h.json();
+    assert.equal(res1h.status, 200);
+    assert.equal(body1h.points.some((p) => p[1] === 94300), false, '1H chart must exclude transient Bonbast outage tick (94300)');
+    assert.deepEqual(body1h.points.map((p) => p[1]), [91000, 91200, 91500, 91600]);
+
+    // Check 1D USD history: uses NerkhAra daily anchor (90800), NOT iran_market (87200), and excludes 94300
+    const res1d = await history(env, new URL('https://darayi.example/api/history?id=usd&range=1D'), { waitUntil() {} });
+    const body1d = await res1d.json();
+    assert.equal(res1d.status, 200);
+    assert.equal(body1d.points.some((p) => p[1] === 94300 || p[1] === 87000 || p[1] === 87200), false, '1D chart must never mix bonbast or mismatched iran_market anchor onto NerkhAra series');
+    assert.ok(body1d.points.some((p) => p[1] === 90800), '1D chart should pick matching NerkhAra daily anchor');
+
+    // Check /api/sparks for usd: must also exclude Bonbast 94300 and tag canonical upstream u='nerkhara'
+    const sparksRes = await worker.fetch(new Request('https://darayi.example/api/sparks'), env, { waitUntil() {} });
+    const sparksBody = await sparksRes.json();
+    assert.equal(sparksRes.status, 200);
+    assert.equal(sparksBody.sparks.usd.u, 'nerkhara');
+    assert.equal(sparksBody.sparks.usd.p.some((p) => p[1] === 94300), false, 'USD sparkline must exclude cross-source Bonbast spike');
+    assert.deepEqual(sparksBody.sparks.usd.p.map((p) => p[1]), [91000, 91200, 91500, 91600]);
+
+    // Check USDT Wallex history path remains intact and ignores non-Wallex live tail (95200 from nerkhara)
+    const usdtRes = await history(env, new URL('https://darayi.example/api/history?id=usdt&range=1D'), { waitUntil() {} });
+    const usdtBody = await usdtRes.json();
+    assert.equal(usdtRes.status, 200);
+    assert.equal(usdtBody.source, 'wallex');
+    assert.equal(usdtBody.points.some((p) => p[1] === 95200), false, 'USDT Wallex candles must not stitch mismatched nerkhara spot price');
+
+    // Verify server.ts mirrors source-consistent intraday/archive/sparks logic
+    const serverSrc = fs.readFileSync(new URL('./server.ts', import.meta.url), 'utf8');
+    assert.ok(serverSrc.includes('selectConsistentIntradaySeries'), 'server.ts must use selectConsistentIntradaySeries');
+    assert.ok(serverSrc.includes('isArchiveAnchorCompatible'), 'server.ts must use isArchiveAnchorCompatible');
+    assert.ok(serverSrc.includes('recordDomesticTick(id, effectiveT, price, src)'), 'server.ts must persist source tags on domestic ticks');
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
 
 
 

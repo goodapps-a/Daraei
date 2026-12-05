@@ -445,4 +445,299 @@ export function setBoundedMapEntry(map, key, value, maxEntries = 400) {
   }
 }
 
+export const SPARKS_SNAPSHOT_KEY = 'sparks:snapshot:v1';
+export const SPARKS_SNAPSHOT_VERSION = 1;
+export const SPARK_MAX_POINTS = 28;
+export const SPARK_WINDOW_SEC = 86400;
+
+export function downsampleSparkPoints(rawPoints, maxPoints = SPARK_MAX_POINTS) {
+  if (!Array.isArray(rawPoints) || !rawPoints.length) return [];
+  const cap = Math.max(2, Math.floor(Number(maxPoints) || SPARK_MAX_POINTS));
+  const cleaned = [];
+  for (let i = 0; i < rawPoints.length; i++) {
+    const pt = rawPoints[i];
+    if (!Array.isArray(pt) || pt.length < 2) continue;
+    let ts = Math.floor(Number(pt[0]));
+    if (ts > 1e11) ts = Math.floor(ts / 1000);
+    const val = preservePricePrecision(pt[1]);
+    if (Number.isFinite(ts) && ts > 1500000000 && Number.isFinite(val) && val > 0) {
+      cleaned.push([ts, val]);
+    }
+  }
+  if (!cleaned.length) return [];
+  cleaned.sort((a, b) => a[0] - b[0]);
+  const deduped = [cleaned[0]];
+  for (let i = 1; i < cleaned.length; i++) {
+    if (cleaned[i][0] === deduped[deduped.length - 1][0]) {
+      deduped[deduped.length - 1] = cleaned[i];
+    } else {
+      deduped.push(cleaned[i]);
+    }
+  }
+  if (deduped.length <= cap) return deduped;
+
+  const out = [deduped[0]];
+  const innerCount = cap - 2;
+  const span = deduped.length - 1;
+  let lastIdx = 0;
+  for (let i = 1; i <= innerCount; i++) {
+    const idx = Math.min(span - 1, Math.max(lastIdx + 1, Math.round((i * span) / (cap - 1))));
+    if (idx < span && idx > lastIdx) {
+      out.push(deduped[idx]);
+      lastIdx = idx;
+    }
+  }
+  out.push(deduped[span]);
+  return out;
+}
+
+export function mergeRollingSparkPoints(existingPoints, nowTs, livePrice, opts = {}) {
+  const t = Math.floor(Number(nowTs) || 0);
+  const windowSec = Math.max(3600, Math.floor(Number(opts.windowSec) || SPARK_WINDOW_SEC));
+  const maxPoints = Math.max(2, Math.floor(Number(opts.maxPoints) || SPARK_MAX_POINTS));
+  const minTs = t > 1500000000 ? (t - windowSec - 300) : 0;
+  const maxTs = t > 1500000000 ? (t + 600) : Number.MAX_SAFE_INTEGER;
+  const combined = [];
+  if (Array.isArray(existingPoints)) {
+    for (let i = 0; i < existingPoints.length; i++) {
+      const pt = existingPoints[i];
+      if (!Array.isArray(pt) || pt.length < 2) continue;
+      let ts = Math.floor(Number(pt[0]));
+      if (ts > 1e11) ts = Math.floor(ts / 1000);
+      const val = preservePricePrecision(pt[1]);
+      if (Number.isFinite(ts) && ts > 1500000000 && ts >= minTs && ts <= maxTs && val > 0) {
+        combined.push([ts, val]);
+      }
+    }
+  }
+  const cleanLive = preservePricePrecision(livePrice);
+  if (t > 1500000000 && cleanLive > 0) {
+    combined.push([t, cleanLive]);
+  }
+  return downsampleSparkPoints(combined, maxPoints);
+}
+
+export function emptySparksSnapshot() {
+  return {
+    version: SPARKS_SNAPSHOT_VERSION,
+    snapshotId: null,
+    snapshotSeq: 0,
+    updatedAt: 0,
+    checkedAt: 0,
+    sparks: {}
+  };
+}
+
+export function normalizeSparksSnapshotMeta(snap) {
+  if (!snap || typeof snap !== 'object') return emptySparksSnapshot();
+  const rawSparks = (snap.sparks && typeof snap.sparks === 'object') ? snap.sparks : {};
+  const sparks = {};
+  for (const [id, entry] of Object.entries(rawSparks)) {
+    if (!id || !entry || typeof entry !== 'object') continue;
+    const rawPts = Array.isArray(entry.p) ? entry.p : (Array.isArray(entry.points) ? entry.points : []);
+    const pts = downsampleSparkPoints(rawPts, SPARK_MAX_POINTS);
+    if (pts.length >= 2) {
+      sparks[id] = {
+        r: typeof entry.r === 'string' && entry.r ? entry.r : (typeof entry.range === 'string' && entry.range ? entry.range : '1D'),
+        p: pts,
+        ...(entry.s || entry.source ? { s: String(entry.s || entry.source) } : {}),
+        ...(entry.u ? { u: String(entry.u) } : {})
+      };
+    }
+  }
+  const hasAny = Object.keys(sparks).length > 0;
+  const updatedAt = hasAny ? (Number(snap.updatedAt) || 0) : 0;
+  const checkedAt = hasAny ? (Number(snap.checkedAt || snap.updatedAt) || 0) : 0;
+  const snapshotSeq = hasAny ? Math.max(1, Math.floor(Number(snap.snapshotSeq) || 1)) : 0;
+  const snapshotId = hasAny
+    ? (typeof snap.snapshotId === 'string' && snap.snapshotId.trim()
+      ? snap.snapshotId.trim()
+      : `spark_${checkedAt || updatedAt || 0}_${snapshotSeq}`)
+    : null;
+  return {
+    version: snap.version || SPARKS_SNAPSHOT_VERSION,
+    snapshotId,
+    snapshotSeq,
+    updatedAt,
+    checkedAt,
+    sparks
+  };
+}
+
+export function normalizeHistorySourceTag(src) {
+  const s = String(src || '').trim().toLowerCase();
+  if (!s) return '';
+  if (s === 'iran-market' || s === 'iranmarket' || s === 'f_nerkh') return 'iran_market';
+  if (s === 'f_nerkhara') return 'nerkhara';
+  if (s === 'f_bonbast') return 'bonbast';
+  if (s === 'd1_intraday' || s === 'archive' || s === 'rolling' || s === 'unknown' || s === 'legacy') return '';
+  return s;
+}
+
+// انتخاب سری زمانی پیوسته از یک منبع واحد برای نمودارهای کوتاه‌مدت داخلی بدون ترکیب منابع ناسازگار و بدون قیمت مصنوعی
+export function selectConsistentIntradaySeries(rawPoints, opts = {}) {
+  const minTs = Number.isFinite(Number(opts.minTs)) ? Math.floor(Number(opts.minTs)) : 0;
+  const maxTs = Number.isFinite(Number(opts.maxTs)) ? Math.floor(Number(opts.maxTs)) : Number.MAX_SAFE_INTEGER;
+  const preferredSource = normalizeHistorySourceTag(opts.preferredSource);
+  const legacyBoundaryMaxDiff = Number(opts.legacyBoundaryMaxDiff) > 0 ? Number(opts.legacyBoundaryMaxDiff) : 0.015;
+
+  const normalized = [];
+  if (Array.isArray(rawPoints)) {
+    for (let i = 0; i < rawPoints.length; i++) {
+      const pt = rawPoints[i];
+      if (!Array.isArray(pt) || pt.length < 2) continue;
+      let ts = Math.floor(Number(pt[0]));
+      if (ts > 1e11) ts = Math.floor(ts / 1000);
+      const val = preservePricePrecision(pt[1]);
+      const src = normalizeHistorySourceTag(pt[2]);
+      if (Number.isFinite(ts) && ts > 1500000000 && ts >= minTs && ts <= maxTs && Number.isFinite(val) && val > 0) {
+        normalized.push([ts, val, src]);
+      }
+    }
+  }
+
+  let validLivePt = null;
+  if (Array.isArray(opts.livePoint) && opts.livePoint.length >= 2) {
+    let lTs = Math.floor(Number(opts.livePoint[0]));
+    if (lTs > 1e11) lTs = Math.floor(lTs / 1000);
+    const lVal = preservePricePrecision(opts.livePoint[1]);
+    const lSrc = normalizeHistorySourceTag(opts.livePoint[2]);
+    if (Number.isFinite(lTs) && lTs > 1500000000 && lTs >= minTs && lTs <= maxTs && Number.isFinite(lVal) && lVal > 0) {
+      validLivePt = [lTs, lVal, lSrc];
+    }
+  }
+
+  if (!normalized.length) {
+    return {
+      points: [],
+      canonicalSource: validLivePt ? (validLivePt[2] || preferredSource) : preferredSource,
+      rejectedCount: 0
+    };
+  }
+
+  // مرتب‌سازی بر اساس زمان؛ در نقاط هم‌زمان، نقطه دارای منبع برچسب‌دار بر نقطه بدون منبع ارجح است
+  normalized.sort((a, b) => (a[0] - b[0]) || (a[2] === b[2] ? 0 : (!a[2] ? -1 : 1)));
+
+  // شمارش منابع مشخص در بازه
+  const sourceStats = new Map();
+  const dedupedByTsAndSrc = new Map();
+  for (const [ts, val, src] of normalized) {
+    dedupedByTsAndSrc.set(`${ts}:${src}`, [ts, val, src]);
+  }
+  const uniqueEntries = [...dedupedByTsAndSrc.values()].sort((a, b) => a[0] - b[0]);
+
+  for (const [ts, _val, src] of uniqueEntries) {
+    if (!src) continue;
+    const prev = sourceStats.get(src);
+    if (!prev) {
+      sourceStats.set(src, { count: 1, firstTs: ts, lastTs: ts });
+    } else {
+      prev.count++;
+      if (ts < prev.firstTs) prev.firstTs = ts;
+      if (ts > prev.lastTs) prev.lastTs = ts;
+    }
+  }
+
+  const dedupeSameTimestamp = (arr) => {
+    const out = [];
+    for (const [ts, val] of arr) {
+      if (out.length && out[out.length - 1][0] === ts) {
+        out[out.length - 1][1] = val;
+      } else {
+        out.push([ts, val]);
+      }
+    }
+    return out;
+  };
+
+  // حالت الف: تمام نقاط قدیمی/بدون برچسب منبع هستند (سازگاری کامل با داده‌های قبل از Migration)
+  if (sourceStats.size === 0) {
+    const legacyOut = dedupeSameTimestamp(uniqueEntries);
+    if (validLivePt && legacyOut.length) {
+      const last = legacyOut[legacyOut.length - 1];
+      if (validLivePt[0] > last[0]) {
+        const diffRatio = Math.abs(validLivePt[1] - last[1]) / (last[1] || validLivePt[1]);
+        if (diffRatio <= 0.15) {
+          legacyOut.push([validLivePt[0], validLivePt[1]]);
+        }
+      } else if (validLivePt[0] === last[0]) {
+        const diffRatio = Math.abs(validLivePt[1] - last[1]) / (last[1] || validLivePt[1]);
+        if (diffRatio <= 0.15) {
+          legacyOut[legacyOut.length - 1][1] = validLivePt[1];
+        }
+      }
+    }
+    return {
+      points: legacyOut,
+      canonicalSource: validLivePt ? (validLivePt[2] || preferredSource) : preferredSource,
+      rejectedCount: 0
+    };
+  }
+
+  // حالت ب: انتخاب منبع اصلی پیوسته (Canonical Source)
+  // اگر منبع زنده فعلی (preferredSource) حداقل ۴ نقطه پایدار دارد یا خودش بیشترین نقطه را دارد، انتخاب می‌شود؛
+  // در غیر این صورت (مثلاً یک fallback کوتاه ۱ تا ۳ چرخه‌ای در قطعی موقت منبع اصلی)، منبع غالب قبلی حفظ می‌شود.
+  const rankedSources = [...sourceStats.entries()].sort((a, b) => (b[1].count - a[1].count) || (b[1].lastTs - a[1].lastTs));
+  const [topSrc, topMeta] = rankedSources[0];
+  let canonicalSource = topSrc;
+
+  if (preferredSource && sourceStats.has(preferredSource) && preferredSource !== topSrc) {
+    const prefMeta = sourceStats.get(preferredSource);
+    const isSustainedActive = prefMeta.count >= 4 && (prefMeta.lastTs >= topMeta.lastTs || prefMeta.count >= topMeta.count * 0.4);
+    if (isSustainedActive) {
+      canonicalSource = preferredSource;
+    }
+  }
+
+  // اگر تعداد کل نقاط تنها بین ۲ منبع مجزا با ۱ نقطه برای هرکدام تقسیم شده و preferredSource یکی از آن‌هاست،
+  // از ترکیب ۲ منبع مختلف خودداری می‌کنیم تا شیب مصنوعی ایجاد نشود
+  const canonEntries = uniqueEntries.filter(([, , src]) => src === canonicalSource);
+  const firstCanonTs = canonEntries[0]?.[0] || Number.MAX_SAFE_INTEGER;
+  const firstCanonPrice = canonEntries[0]?.[1] || 0;
+
+  // حفظ نقاط قدیمی بدون برچسب (src === '') فقط قبل از اولین نقطه برچسب‌دار و مشروط به پیوستگی قیمتی در مرز انتقال
+  const legacyBefore = uniqueEntries.filter(([ts, , src]) => !src && ts < firstCanonTs);
+  let keptLegacyBefore = [];
+  if (legacyBefore.length && firstCanonPrice > 0) {
+    const lastLeg = legacyBefore[legacyBefore.length - 1];
+    const boundaryDiff = Math.abs(firstCanonPrice - lastLeg[1]) / firstCanonPrice;
+    if (boundaryDiff <= legacyBoundaryMaxDiff) {
+      keptLegacyBefore = legacyBefore;
+    }
+  }
+
+  const combined = [...keptLegacyBefore, ...canonEntries];
+  if (validLivePt) {
+    const liveSrc = validLivePt[2];
+    const sameLiveSrc = Boolean(liveSrc && liveSrc === canonicalSource);
+    const unlabelledCompatible = !liveSrc && (!canonicalSource || (canonEntries.length && Math.abs(validLivePt[1] - canonEntries[canonEntries.length - 1][1]) / canonEntries[canonEntries.length - 1][1] <= legacyBoundaryMaxDiff));
+    if (sameLiveSrc || unlabelledCompatible) {
+      combined.push(validLivePt);
+    }
+  }
+
+  combined.sort((a, b) => a[0] - b[0]);
+  const out = dedupeSameTimestamp(combined);
+  const rejectedCount = Math.max(0, uniqueEntries.length - keptLegacyBefore.length - canonEntries.length);
+
+  return {
+    points: out,
+    canonicalSource,
+    rejectedCount
+  };
+}
+
+export function isArchiveAnchorCompatible(anchorSource, seriesSource, anchorLastPrice, seriesFirstPrice, maxLegacyBridgeDiff = 0.015) {
+  const aSrc = normalizeHistorySourceTag(anchorSource);
+  const sSrc = normalizeHistorySourceTag(seriesSource);
+  if (!aSrc) return false;
+  if (sSrc) return aSrc === sSrc;
+  const aP = Number(anchorLastPrice);
+  const sP = Number(seriesFirstPrice);
+  if (!(aP > 0) || !(sP > 0)) return false;
+  return Math.abs(aP - sP) / sP <= maxLegacyBridgeDiff;
+}
+
+
+
 

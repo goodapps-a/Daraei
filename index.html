@@ -4451,7 +4451,7 @@ function isDomesticMarketAsset(a, meta = null) {
   }
   return Boolean(a && a.cat !== 'crypto');
 }
-function renderSparkFromPoints(id, rawPts, usedRange = '1D') {
+function renderSparkFromPoints(id, rawPts, usedRange = '1D', deferDom = false, sparkMeta = null) {
   if (!id) return '';
   const curA = asset(id);
   const p = withCurrent(rawPts, curA, usedRange);
@@ -4460,11 +4460,13 @@ function renderSparkFromPoints(id, rawPts, usedRange = '1D') {
     ? ((p.at(-1)[1] - p[0][1]) / p[0][1]) * 100
     : (Number.isFinite(curA?.change) ? curA.change : 0);
   const isUp = sparkPct >= 0;
-  const cachedMeta = histories.get(id + ':' + usedRange)?.meta || null;
+  const cachedMeta = sparkMeta || histories.get(id + ':' + usedRange)?.meta || null;
   const svg = chartSVG(p, isUp ? '#10b981' : '#f43f5e', true, true, usedRange, isDomesticMarketAsset(curA, cachedMeta));
   sparkSvgCache.set(id, svg);
   sparkSvgMeta.set(id, { at: Date.now(), range: usedRange });
-  document.querySelectorAll('[data-spark="' + id + '"]').forEach(el => { el.innerHTML = instantiateSparkSvg(svg); });
+  if (!deferDom) {
+    document.querySelectorAll('[data-spark="' + id + '"]').forEach(el => { el.innerHTML = instantiateSparkSvg(svg); });
+  }
   return svg;
 }
 function spark(a){
@@ -7668,15 +7670,17 @@ function loadPriceCache(){
     return applyPrices(items);
   }catch{return null}
 }
-let lastPriceFetchTime = 0, lastSparkClearTime = Date.now(), hasFreshPricesLoaded = false, serverConnected = null, lastServerReceiveTime = 0, consecutivePriceFails = 0;
+let lastPriceFetchTime = 0, hasFreshPricesLoaded = false, serverConnected = null, lastServerReceiveTime = 0, consecutivePriceFails = 0;
 let lastServerSnapshotId = null, lastServerSnapshotSeq = 0, serverSnapshotStatus = 'empty', serverSnapshotStale = false, serverSnapshotUpdatedAt = 0;
+let sparksJob = null, lastSparksSnapshotId = null, lastSparksLoadedAt = 0, serverSparksMap = null;
 function isConnectionFreshForSmartRefresh() {
   if (navigator.onLine === false || !hasFreshPricesLoaded || serverConnected === false) return false;
   const now = Date.now();
   return lastServerReceiveTime > 0 && (now - lastServerReceiveTime < 10000);
 }
 // کلاینت فقط نمایش‌دهنده است: همیشه صرفاً آخرین اسنپ‌شات مرکزی /api/prices را می‌خواند و هرگز درخواست به‌روزرسانی به صرافی‌ها ارسال نمی‌کند
-async function loadPrices(manual=false){if(priceJob)return priceJob;priceJob=(async()=>{try{const j=await api('/api/prices',{cache:manual?'no-cache':'default',signal:AbortSignal.timeout(30000)});lastPriceFetchTime=Date.now();lastServerReceiveTime=Date.now();consecutivePriceFails=0;serverConnected=true;const prevSnapId=lastServerSnapshotId;const nextSnapId=j.snapshotId||null;lastServerSnapshotId=nextSnapId;lastServerSnapshotSeq=Number(j.snapshotSeq)||0;serverSnapshotStatus=j.snapshotStatus||(j.unavailable?'empty':(j.stale?'stale':'fresh'));serverSnapshotStale=Boolean(j.stale);serverSnapshotUpdatedAt=Number(j.updatedAt||j.checkedAt||0);const r0=applyPrices(j.items||{});let n=r0.n,added=r0.added,sig=r0.sig;const snapshotChanged=Boolean(nextSnapId&&nextSnapId!==prevSnapId);if(n){savePriceCache(j.items);if(!hasFreshPricesLoaded||Date.now()-lastSparkClearTime>120000){sparkSeen.clear();if(!hasFreshPricesLoaded){sparkSvgCache.clear();sparkSvgMeta.clear();}else{const nowMs=Date.now();for(const [sid,meta] of sparkSvgMeta){if(nowMs-(meta?.at||0)>120000){sparkSvgCache.delete(sid);sparkSvgMeta.delete(sid);}}}lastSparkClearTime=Date.now();}hasFreshPricesLoaded=true;if(added)loadCryptoIconsOnce(false);}
+async function loadPrices(manual=false){if(priceJob)return priceJob;priceJob=(async()=>{try{const j=await api('/api/prices',{cache:manual?'no-cache':'default',signal:AbortSignal.timeout(30000)});lastPriceFetchTime=Date.now();lastServerReceiveTime=Date.now();consecutivePriceFails=0;serverConnected=true;const prevSnapId=lastServerSnapshotId;const nextSnapId=j.snapshotId||null;const nextSparksSnapId=j.sparksSnapshotId||null;lastServerSnapshotId=nextSnapId;lastServerSnapshotSeq=Number(j.snapshotSeq)||0;serverSnapshotStatus=j.snapshotStatus||(j.unavailable?'empty':(j.stale?'stale':'fresh'));serverSnapshotStale=Boolean(j.stale);serverSnapshotUpdatedAt=Number(j.updatedAt||j.checkedAt||0);const r0=applyPrices(j.items||{});let n=r0.n,added=r0.added,sig=r0.sig;const snapshotChanged=Boolean(nextSnapId&&nextSnapId!==prevSnapId);if(n){savePriceCache(j.items);if(added&&serverSparksMap){applyServerSparks(serverSparksMap,{onlyMissing:true,skipHydrate:true});}hasFreshPricesLoaded=true;if(added)loadCryptoIconsOnce(false);}
+if((nextSparksSnapId&&nextSparksSnapId!==lastSparksSnapshotId)||(!serverSparksMap&&!sparksJob&&sparkSvgCache.size===0)){loadSparks(manual);}
 state.lastSync=serverSnapshotUpdatedAt?new Date(serverSnapshotUpdatedAt*1000).toISOString():state.lastSync;window.feedStatus=j.feeds||{};evaluateAlerts();if(added){renderAll();}else if(snapshotChanged||sig!==lastPriceSig||manual){softRender();if($('#portfolio')?.classList.contains('active'))renderPortfolio();}lastPriceSig=sig;snapshot();updateTrust();if(!splashPending&&!statusIntroTriggered)triggerServerStatusIntro();hydrateSparks();if(manual){if(j.unavailable||!n)toast('هنوز اسنپ‌شات قیمتی از سرور منتشر نشده است.');else if(j.stale)toast('آخرین قیمت‌های ذخیره‌شده سرور دریافت شدند (دادهٔ قدیمی).');else toast('آخرین قیمت‌های منتشرشده سرور دریافت شدند.');}return n>0}catch(e){consecutivePriceFails++;const recentHttp=Boolean(lastServerReceiveTime>0&&Date.now()-lastServerReceiveTime<45000);if(navigator.onLine===false){serverConnected=false;}else if(serverConnected===true){if(consecutivePriceFails>=3&&!recentHttp){serverConnected=false;}else if(consecutivePriceFails===1&&!manual){setTimeout(()=>{if(!document.hidden)loadPrices(false);},2500);}}else{if(consecutivePriceFails>=2||manual){serverConnected=false;}else{setTimeout(()=>{if(!document.hidden)loadPrices(false);},2000);}}if($('#syncStatus'))$('#syncStatus').textContent='دریافت ناموفق؛ '+(e.message==='no_api'?'سایت باید روی Worker باز شود.':e.message);updateTrust();if(!splashPending&&!statusIntroTriggered&&serverConnected!==null)triggerServerStatusIntro();hydrateSparks();if(manual)toast('قیمت تازه دریافت نشد؛ آخرین داده با زمان خودش نمایش داده می‌شود.');return false}finally{priceJob=null}})();return priceJob;}
 let syncCryptoActive = false;
 async function syncCrypto(){
@@ -7899,7 +7903,6 @@ async function loadChart(a, r, allowFallback = false) {
     drawDetail();
   } finally {
     detailChartInFlight = Math.max(0, detailChartInFlight - 1);
-    if (detailChartInFlight === 0) drainSparks();
   }
 }
 let detailState=null;
@@ -7996,8 +7999,7 @@ async function getHistory(id,range='1D'){
       histories.delete(key);
     }
     return points;
-  }).catch((err)=>{
-    if(err&&err.status===429){sparkBackoffUntil=Date.now()+15000;}
+  }).catch(()=>{
     return [];
   }).finally(()=>historyBusy.delete(key));
   historyBusy.set(key,job);
@@ -8022,65 +8024,42 @@ function withCurrent(points, a, range = '1D') {
   }
   return valid;
 }
-let sparkActive=0,sparkBackoffUntil=0,sparkTimer=0;const sparkQueue=[];const sparkSeen=new Set();
-function enqueueSpark(id){
-  if(!id||sparkSeen.has(id))return;
-  const meta=sparkSvgMeta.get(id);
-  if(sparkSvgCache.has(id)&&meta&&(Date.now()-meta.at<120000))return;
-  sparkSeen.add(id);
-  sparkQueue.push(id);
-}
-function scheduleDrainSparks(delayMs=80){
-  if(sparkTimer||!sparkQueue.length)return;
-  const wait=Math.max(delayMs,sparkBackoffUntil-Date.now());
-  sparkTimer=setTimeout(()=>{sparkTimer=0;drainSparks();},Math.max(0,wait));
-}
-function drainSparks(){
-  if(detailChartInFlight>0)return;
-  const now=Date.now();
-  if(now<sparkBackoffUntil){
-    scheduleDrainSparks(sparkBackoffUntil-now+100);
-    return;
+// نمایش کاملاً ویترینی نمودارهای کوچک: دریافت یک‌جا از اسنپ‌شات پیش‌ساخته‌شده سرور (/api/sparks) بدون ارسال هیچ درخواستی هنگام اسکرول
+function applyServerSparks(sparksMap, opts = {}) {
+  if (!sparksMap || typeof sparksMap !== 'object') return 0;
+  const onlyMissing = Boolean(opts && opts.onlyMissing);
+  let built = 0;
+  for (const [id, entry] of Object.entries(sparksMap)) {
+    if (!id || !entry || !Array.isArray(entry.p) || entry.p.length < 2) continue;
+    if (onlyMissing && sparkSvgCache.has(id)) continue;
+    const usedRange = entry.r || '1D';
+    const isDom = entry.s === 'd1_intraday' || Boolean(asset(id) && asset(id).id !== 'usdt' && asset(id).cat !== 'crypto');
+    const svg = renderSparkFromPoints(id, entry.p, usedRange, true, { source: entry.s || 'server-sparks-snapshot', isDomestic: isDom });
+    if (svg) built++;
   }
-  while(sparkActive<3&&sparkQueue.length){
-    if(detailChartInFlight>0||Date.now()<sparkBackoffUntil)return;
-    const id=sparkQueue.shift();
-    sparkActive++;
-    const a=asset(id);
-    if(!a||!a.id){
-      sparkActive--;
-      sparkSeen.delete(id);
-      continue;
+  if (!opts?.skipHydrate) hydrateSparks();
+  return built;
+}
+async function loadSparks(manual = false) {
+  if (sparksJob) return sparksJob;
+  sparksJob = (async () => {
+    try {
+      const j = await api('/api/sparks', { cache: manual ? 'no-cache' : 'default', signal: AbortSignal.timeout(20000) });
+      lastSparksLoadedAt = Date.now();
+      if (j && j.sparks && typeof j.sparks === 'object') {
+        serverSparksMap = j.sparks;
+        if (j.snapshotId) lastSparksSnapshotId = j.snapshotId;
+        applyServerSparks(serverSparksMap);
+      }
+      return Number(j?.count) || 0;
+    } catch {
+      return 0;
+    } finally {
+      sparksJob = null;
     }
-    const targetRange='1D';
-    getHistory(id,targetRange).then(async points=>{
-      let usedRange=targetRange;
-      let curA=asset(id);
-      let p=withCurrent(points,curA,usedRange);
-      if(p.length<2 && curA && curA.cat!=='crypto' && Array.isArray(state.featured) && state.featured.includes(id) && Date.now()>=sparkBackoffUntil){
-        usedRange='1W';
-        const fallbackPts=await getHistory(id,'1W');
-        curA=asset(id);
-        p=withCurrent(fallbackPts,curA,'1W');
-      }
-      if(p.length>=2){
-        renderSparkFromPoints(id,p,usedRange);
-      }else if(!sparkSvgCache.has(id)){
-        document.querySelectorAll('[data-spark="'+id+'"]').forEach(el=>{el.innerHTML='';});
-      }
-    }).finally(()=>{
-      sparkActive--;
-      sparkSeen.delete(id);
-      if(sparkQueue.length){
-        scheduleDrainSparks(Date.now()<sparkBackoffUntil?(sparkBackoffUntil-Date.now()+100):35);
-      }
-    });
-  }
+  })();
+  return sparksJob;
 }
-const sparkObserver=new IntersectionObserver(entries=>{
-  for(const e of entries)if(e.isIntersecting){sparkObserver.unobserve(e.target);enqueueSpark(e.target.dataset.spark);}
-  drainSparks();
-},{rootMargin:'900px 0px'});
 const preloadedIconUrls = new Set();
 const iconPreloadQueue = [];
 let iconPreloadActive = 0;
@@ -8120,15 +8099,6 @@ function drainIconPreloads() {
 function prefetchUpcomingAssets() {
   const vh = window.innerHeight || 800;
   const activeScope = document.querySelector('.page.active') || document;
-  activeScope.querySelectorAll('[data-spark]').forEach(el => {
-    const id = el.dataset.spark;
-    if (!id || sparkSvgCache.has(id) || sparkSeen.has(id)) return;
-    const r = el.getBoundingClientRect();
-    if (r.width > 0 && r.height > 0 && r.top < vh + 950 && r.bottom > -300) {
-      sparkObserver.unobserve(el);
-      enqueueSpark(id);
-    }
-  });
   activeScope.querySelectorAll('[data-detail]').forEach(card => {
     const r = card.getBoundingClientRect();
     if (r.width > 0 && r.height > 0 && r.top < vh + 950 && r.bottom > -300) {
@@ -8151,10 +8121,8 @@ function prefetchUpcomingAssets() {
       if (!a?.id) continue;
       const u = assetIconUrl(a);
       if (u) enqueuePreloadIcon(u);
-      if (sparkQueue.length < 18) enqueueSpark(a.id);
     }
   }
-  drainSparks();
   drainIconPreloads();
 }
 function prefetchUpcomingSparks() { prefetchUpcomingAssets(); }
@@ -8163,7 +8131,12 @@ function hydrateSparks(){
     const id=el.dataset.spark;
     if(!id)return;
     if(sparkSvgCache.has(id)){if(!el.firstElementChild)el.innerHTML=instantiateSparkSvg(sparkSvgCache.get(id));return;}
-    if(!el.dataset.sparkObserved){el.dataset.sparkObserved='1';sparkObserver.observe(el);}
+    if(serverSparksMap&&serverSparksMap[id]&&Array.isArray(serverSparksMap[id].p)&&serverSparksMap[id].p.length>=2){
+      const entry=serverSparksMap[id];
+      const isDom=entry.s==='d1_intraday'||Boolean(asset(id)&&asset(id).id!=='usdt'&&asset(id).cat!=='crypto');
+      const svg=renderSparkFromPoints(id,entry.p,entry.r||'1D',true,{source:entry.s||'server-sparks-snapshot',isDomestic:isDom});
+      if(svg)el.innerHTML=instantiateSparkSvg(svg);
+    }
   });
   prefetchUpcomingAssets();
 }
@@ -9002,7 +8975,9 @@ async function renderAdmin() {
         if (typeof portfolioHistoryCache !== 'undefined') portfolioHistoryCache.clear();
         sparkSvgCache.clear();
         sparkSvgMeta.clear();
-        sparkSeen.clear();
+        serverSparksMap = null;
+        lastSparksSnapshotId = null;
+        lastSparksLoadedAt = 0;
         lastPriceSig = -1;
         hasFreshPricesLoaded = false;
         window._cryptoIconsLoaded = false;
@@ -9016,7 +8991,7 @@ async function renderAdmin() {
             navigator.serviceWorker.controller.postMessage({ type: 'CLEAR_RUNTIME_CACHE' });
           }
         } catch {}
-        await loadPrices(true);
+        await Promise.all([loadPrices(true), loadSparks(true)]);
         renderAll();
         toast('تمام لایه‌های کش (سرور، لبه، مرورگر و آیکون) با موفقیت پاکسازی و نوسازی شد');
       } catch (err) {
@@ -10858,8 +10833,9 @@ window.onSplashDone = function() {
     setTimeout(() => { if (!statusIntroTriggered) triggerServerStatusIntro(); }, 180);
   }
 };
-// دریافت متمرکز تمام قیمت‌ها (رمزارز، تتر و نرخ داخلی) فقط از اسنپ‌شات مرکزی /api/prices
+// دریافت متمرکز تمام قیمت‌ها و نمودارهای کوچک فقط از اسنپ‌شات مرکزی سرور (/api/prices و /api/sparks)
 loadPrices();
+loadSparks();
 setTimeout(() => { if (!splashPending && !statusIntroTriggered) triggerServerStatusIntro(); }, 900);
 
 
