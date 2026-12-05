@@ -140,7 +140,7 @@ app.use('/api', (req, res, next) => {
 // Persistent on-disk cache for genuine fetched prices (never seeded with fake data)
 const CACHE_FILE = path.join(__dirname, 'cached-prices.json');
 const INTRADAY_HISTORY_FILE = path.join(__dirname, 'cached-intraday-history.json');
-let cachedPrices: any = { version: KV_SNAPSHOT_VERSION, updatedAt: 0, checkedAt: 0, items: {}, feeds: {} };
+let cachedPrices: any = { version: KV_SNAPSHOT_VERSION, snapshotId: null, snapshotSeq: 0, updatedAt: 0, checkedAt: 0, items: {}, feeds: {} };
 let lastFetchTime = 0;
 let isFetching = false;
 
@@ -968,10 +968,21 @@ async function updateAllPrices(force = false) {
 
     await Promise.allSettled([domesticTask(), cryptoTask()]);
 
+    const prevHadItems = Object.keys(cachedPrices.items || {}).length > 0;
+    const prevSeq = Number(cachedPrices.snapshotSeq) || (prevHadItems ? 1 : 0);
+    const nextSeq = freshCount > 0 ? prevSeq + 1 : prevSeq;
+    const nextUpdatedAt = freshCount > 0 ? now : (cachedPrices.updatedAt || 0);
+    const nextCheckedAt = freshCount > 0 ? now : (cachedPrices.checkedAt || 0);
+    const nextSnapshotId = freshCount > 0
+      ? `snap_${nextCheckedAt}_${nextSeq}`
+      : (prevHadItems ? (cachedPrices.snapshotId || `snap_${nextCheckedAt}_${prevSeq}`) : null);
+
     cachedPrices = {
       version: KV_SNAPSHOT_VERSION,
-      updatedAt: freshCount > 0 ? now : cachedPrices.updatedAt || 0,
-      checkedAt: freshCount > 0 ? now : cachedPrices.checkedAt || 0,
+      snapshotId: nextSnapshotId,
+      snapshotSeq: nextSeq,
+      updatedAt: nextUpdatedAt,
+      checkedAt: nextCheckedAt,
       items,
       feeds
     };
@@ -997,6 +1008,7 @@ async function updateAllPrices(force = false) {
 }
 
 const PREVIEW_PRICE_FRESHNESS_S = Math.min(90, Math.max(15, Number(process.env.INLINE_REFRESH_S || 60)));
+const PREVIEW_SNAPSHOT_STALE_S = Math.max(180, Number(process.env.PRICE_STALE_S || 360));
 
 function startPriceRefreshScheduler() {
   setInterval(() => {
@@ -1022,26 +1034,21 @@ app.get('/api/auth/config', (_req, res) => {
   });
 });
 
-app.get('/api/prices', async (req, res) => {
-  const manual = req.query.refresh === '1';
-  if (manual && !checkRateLimit('refresh:' + getClientIp(req), 6, 60)) {
-    return res.status(429).json({ error: 'تعداد درخواست‌های به‌روزرسانی بیش از حد مجاز است. کمی صبر کنید.' });
+// مسیر کاملاً فقط‌خواندنی؛ هیچ درخواست کاربری باعث دریافت قیمت از منابع خارجی نمی‌شود
+app.get('/api/prices', (req, res) => {
+  if (!checkRateLimit('prices_get:' + getClientIp(req), 120, 60)) {
+    return res.status(429).json({ error: 'تعداد درخواست‌ها بیش از حد مجاز است. کمی صبر کنید.' });
   }
-  const ageNow = Math.floor(Date.now() / 1000) - (cachedPrices.checkedAt || lastFetchTime || 0);
-
-  if (manual || ageNow >= PREVIEW_PRICE_FRESHNESS_S || !Object.keys(cachedPrices.items || {}).length) {
-    await updateAllPrices(manual || !Object.keys(cachedPrices.items || {}).length);
-  }
-
+  const bypassLocalCache = req.query.refresh === '1';
   const t = Math.floor(Date.now() / 1000);
-  const checkedAt = cachedPrices.checkedAt || cachedPrices.updatedAt || t;
   const marketOpen = isTehranMarketOpen(t);
   const items: Record<string, any> = {};
+  const rawCheckedAt = Number(cachedPrices.checkedAt || cachedPrices.updatedAt || 0);
   for (const [id, i] of Object.entries(cachedPrices.items || {})) {
     const item: any = i;
     if (!item || !(Number(item.price) > 0)) continue;
     const sourceTimestamp = Number(item.sourceTimestamp) > 0 ? Number(item.sourceTimestamp) : null;
-    const receivedAt = Number(item.receivedAt) > 0 ? Number(item.receivedAt) : (Number(item.t) > 0 ? Number(item.t) : checkedAt);
+    const receivedAt = Number(item.receivedAt) > 0 ? Number(item.receivedAt) : (Number(item.t) > 0 ? Number(item.t) : rawCheckedAt);
     const effectiveUpdatedAt = sourceTimestamp || (Number(item.t) > 0 ? Number(item.t) : receivedAt);
     items[id] = {
       price: item.price,
@@ -1049,7 +1056,7 @@ app.get('/api/prices', async (req, res) => {
       updatedAt: effectiveUpdatedAt,
       sourceTimestamp,
       receivedAt,
-      checkedAt: Number(item.checkedAt) > 0 ? Number(item.checkedAt) : checkedAt,
+      checkedAt: Number(item.checkedAt) > 0 ? Number(item.checkedAt) : rawCheckedAt,
       stale: isPriceItemStale(item, id, t),
       estimated: false,
       currency: item.unit || 'IRT',
@@ -1066,23 +1073,47 @@ app.get('/api/prices', async (req, res) => {
     };
   }
 
-  const snapAge = Math.max(0, t - checkedAt);
-  const remainingTtl = snapAge < PREVIEW_PRICE_FRESHNESS_S
-    ? Math.max(5, Math.min(PREVIEW_PRICE_FRESHNESS_S, PREVIEW_PRICE_FRESHNESS_S - snapAge))
-    : 10;
-  if (manual || !Object.keys(items).length) {
+  const itemCount = Object.keys(items).length;
+  const checkedAt = itemCount > 0 ? rawCheckedAt : 0;
+  const updatedAt = itemCount > 0 ? Number(cachedPrices.updatedAt || 0) : 0;
+  const ageSec = (itemCount > 0 && checkedAt > 0) ? Math.max(0, t - checkedAt) : null;
+  const snapshotStatus = itemCount === 0
+    ? 'empty'
+    : (ageSec === null || ageSec > PREVIEW_SNAPSHOT_STALE_S ? 'stale' : 'fresh');
+  const stale = snapshotStatus !== 'fresh';
+  const unavailable = itemCount === 0;
+  const snapshotSeq = itemCount > 0 ? Math.max(1, Number(cachedPrices.snapshotSeq) || 1) : 0;
+  const snapshotId = itemCount > 0 ? (cachedPrices.snapshotId || `snap_${checkedAt}_${snapshotSeq}`) : null;
+
+  res.setHeader('X-Darayi-Snapshot-Id', String(snapshotId || 'none'));
+  res.setHeader('X-Darayi-Snapshot-Seq', String(snapshotSeq));
+  res.setHeader('X-Darayi-Snapshot-At', String(checkedAt));
+  res.setHeader('X-Darayi-Snapshot-Status', snapshotStatus);
+
+  if (bypassLocalCache || stale || unavailable) {
     res.setHeader('Cache-Control', 'no-store, no-cache, private, must-revalidate');
     res.setHeader('CDN-Cache-Control', 'no-store');
   } else {
-    res.setHeader('Cache-Control', `public, max-age=${remainingTtl}, s-maxage=${remainingTtl}, stale-while-revalidate=15`);
-    res.setHeader('CDN-Cache-Control', `public, max-age=${remainingTtl}, stale-while-revalidate=15`);
-    res.setHeader('Cloudflare-CDN-Cache-Control', `public, max-age=${remainingTtl}, stale-while-revalidate=15`);
+    const remainingTtl = Math.max(1, Math.min(15, PREVIEW_SNAPSHOT_STALE_S - (ageSec || 0)));
+    res.setHeader('Cache-Control', `public, max-age=${remainingTtl}, s-maxage=${remainingTtl}, stale-while-revalidate=5`);
+    res.setHeader('CDN-Cache-Control', `public, max-age=${remainingTtl}, stale-while-revalidate=5`);
+    res.setHeader('Cloudflare-CDN-Cache-Control', `public, max-age=${remainingTtl}, stale-while-revalidate=5`);
     res.setHeader('Vary', 'Accept-Encoding');
   }
   res.json({
+    ok: true,
     version: KV_SNAPSHOT_VERSION,
-    updatedAt: cachedPrices.updatedAt,
+    snapshotId,
+    snapshotSeq,
+    updatedAt,
     checkedAt,
+    ageSec,
+    stale,
+    staleAfterSec: PREVIEW_SNAPSHOT_STALE_S,
+    snapshotStatus,
+    unavailable,
+    ...(unavailable ? { reason: 'no_snapshot_yet' } : {}),
+    source: 'server-snapshot',
     marketOpen,
     items,
     feeds: cachedPrices.feeds || {}

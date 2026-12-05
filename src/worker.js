@@ -172,6 +172,9 @@ const CURATED_CRYPTO_ICONS = {
 export const CRYPTO_ICONS = { ...LEGACY_COINCAP_ICONS, ...CURATED_CRYPTO_ICONS };
 
 const DEFAULT_PRICE_FRESHNESS_S = 60;
+const DEFAULT_SNAPSHOT_STALE_S = 360;
+const PRICE_EDGE_CACHE_MAX_TTL_S = 15;
+const COORDINATOR_READ_TTL_S = 5;
 const PRICES_EDGE_CACHE_KEY = 'https://edge.darayi.local/api/prices';
 let inMemoryPrices = null;
 let inMemoryPricesTime = 0;
@@ -2300,13 +2303,49 @@ function computeSnapshotSignature(items, lastHistory = {}) {
   return parts.join('|');
 }
 
+function emptyCanonicalSnapshot() {
+  return {
+    version: KV_SNAPSHOT_VERSION,
+    snapshotId: null,
+    snapshotSeq: 0,
+    updatedAt: 0,
+    checkedAt: 0,
+    items: {},
+    feeds: {}
+  };
+}
+
+function normalizeSnapshotMeta(snap) {
+  if (!snap || typeof snap !== 'object') return emptyCanonicalSnapshot();
+  const items = (snap.items && typeof snap.items === 'object') ? snap.items : {};
+  const hasItems = Object.keys(items).length > 0;
+  const updatedAt = hasItems ? (Number(snap.updatedAt) || 0) : 0;
+  const checkedAt = hasItems ? (Number(snap.checkedAt || snap.updatedAt) || 0) : 0;
+  const snapshotSeq = hasItems ? Math.max(1, Math.floor(Number(snap.snapshotSeq) || 1)) : 0;
+  const snapshotId = hasItems
+    ? (typeof snap.snapshotId === 'string' && snap.snapshotId.trim()
+      ? snap.snapshotId.trim()
+      : `snap_${checkedAt || updatedAt || 0}_${snapshotSeq}`)
+    : null;
+  return {
+    version: snap.version || KV_SNAPSHOT_VERSION,
+    snapshotId,
+    snapshotSeq,
+    updatedAt,
+    checkedAt,
+    items,
+    feeds: snap.feeds || {},
+    ...(snap.lastHistory ? { lastHistory: serializeLastHistoryMap(snap.lastHistory) } : {})
+  };
+}
+
 async function readPricesKvSnapshot(env) {
   if (!hasPricesKv(env)) return null;
   try {
     const snap = await env.PRICES_KV.get(KV_SNAPSHOT_KEY, { type: 'json', cacheTtl: 60 });
     if (snap && typeof snap === 'object' && snap.items && typeof snap.items === 'object' && Object.keys(snap.items).length > 0) {
       hydrateLastHistoryFromSnapshot(snap);
-      return snap;
+      return normalizeSnapshotMeta(snap);
     }
   } catch (e) {
     console.error('KV snapshot read error:', e?.message);
@@ -2317,6 +2356,7 @@ async function readPricesKvSnapshot(env) {
 export async function writePricesKvSnapshot(env, data, forceWrite = false) {
   if (!hasPricesKv(env) || !data || !data.items || !Object.keys(data.items).length) return false;
   const now = nowS();
+  const normalized = normalizeSnapshotMeta(data);
   const lastHistory = serializeLastHistoryMap(data.lastHistory);
   data.lastHistory = lastHistory;
   const sig = computeSnapshotSignature(data.items, lastHistory);
@@ -2332,8 +2372,10 @@ export async function writePricesKvSnapshot(env, data, forceWrite = false) {
   try {
     const payload = {
       version: KV_SNAPSHOT_VERSION,
-      updatedAt: data.updatedAt || now,
-      checkedAt: data.checkedAt || now,
+      snapshotId: normalized.snapshotId,
+      snapshotSeq: normalized.snapshotSeq,
+      updatedAt: normalized.updatedAt || now,
+      checkedAt: normalized.checkedAt || now,
       items: data.items,
       feeds: data.feeds || {},
       lastHistory
@@ -2350,6 +2392,14 @@ export async function writePricesKvSnapshot(env, data, forceWrite = false) {
 
 export function getPriceFreshnessS(env) {
   return Math.min(90, Math.max(15, Number((env && env.INLINE_REFRESH_S) || DEFAULT_PRICE_FRESHNESS_S)));
+}
+
+export function getSnapshotStaleS(env) {
+  const configured = Number(env && env.PRICE_STALE_S);
+  if (Number.isFinite(configured) && configured >= 60) {
+    return Math.min(86400, Math.floor(configured));
+  }
+  return DEFAULT_SNAPSHOT_STALE_S;
 }
 
 function hasPriceCoordinator(env) {
@@ -2370,39 +2420,55 @@ function syncIsolateSnapshot(snap) {
   if (!snap || typeof snap !== 'object' || !snap.items || !Object.keys(snap.items).length) {
     return inMemoryPrices;
   }
+  const normalized = normalizeSnapshotMeta(snap);
+  const hasCur = Boolean(inMemoryPrices && inMemoryPrices.items && Object.keys(inMemoryPrices.items).length > 0);
   const curChecked = Number(inMemoryPrices?.checkedAt || inMemoryPrices?.updatedAt || 0);
-  const nextChecked = Number(snap.checkedAt || snap.updatedAt || 0);
-  if (inMemoryPrices && inMemoryPrices.items && Object.keys(inMemoryPrices.items).length > 0 && nextChecked < curChecked) {
+  const curSeq = Number(inMemoryPrices?.snapshotSeq || 0);
+  const nextChecked = Number(normalized.checkedAt || normalized.updatedAt || 0);
+  const nextSeq = Number(normalized.snapshotSeq || 0);
+  if (hasCur && (nextChecked < curChecked || (nextChecked === curChecked && nextSeq < curSeq))) {
     return inMemoryPrices;
   }
-  hydrateLastHistoryFromSnapshot(snap);
+  hydrateLastHistoryFromSnapshot(normalized);
   inMemoryPrices = {
-    version: snap.version || KV_SNAPSHOT_VERSION,
-    updatedAt: Number(snap.updatedAt) || 0,
+    version: normalized.version,
+    snapshotId: normalized.snapshotId,
+    snapshotSeq: normalized.snapshotSeq,
+    updatedAt: normalized.updatedAt,
     checkedAt: nextChecked,
-    items: snap.items,
-    feeds: snap.feeds || {},
-    lastHistory: serializeLastHistoryMap(snap.lastHistory)
+    items: normalized.items,
+    feeds: normalized.feeds,
+    lastHistory: serializeLastHistoryMap(normalized.lastHistory)
   };
   inMemoryPricesTime = nextChecked;
   inMemoryPricesLoadedAt = nowS();
-  if (snap.lastHistory) {
-    lastKvSnapshotSig = computeSnapshotSignature(snap.items, snap.lastHistory);
+  if (normalized.lastHistory) {
+    lastKvSnapshotSig = computeSnapshotSignature(normalized.items, normalized.lastHistory);
   }
   return inMemoryPrices;
 }
 
 function buildPublicPricesResponse(pricesObj, env, now = nowS(), extraHeaders = {}, options = {}) {
-  const out = publicPrices(pricesObj || { updatedAt: 0, checkedAt: 0, items: {}, feeds: {} });
+  const out = publicPrices(pricesObj || emptyCanonicalSnapshot(), env, now);
   const itemCount = Object.keys(out.items || {}).length;
-  const limit = getPriceFreshnessS(env);
+  const staleLimit = getSnapshotStaleS(env);
   const snapCheckedAt = Number(out.checkedAt || out.updatedAt || 0);
-  const snapAge = snapCheckedAt > 0 ? Math.max(0, now - snapCheckedAt) : limit;
-  const isFreshEnough = itemCount > 0 && snapCheckedAt > 0 && snapAge < limit;
-  const remainingTtl = isFreshEnough ? Math.max(5, Math.min(limit, limit - snapAge)) : 10;
+  const snapAge = (itemCount > 0 && snapCheckedAt > 0) ? Math.max(0, now - snapCheckedAt) : staleLimit;
+  const isFreshEnough = itemCount > 0 && !out.stale && snapCheckedAt > 0 && snapAge <= staleLimit;
+  const remainingTtl = isFreshEnough
+    ? Math.max(1, Math.min(PRICE_EDGE_CACHE_MAX_TTL_S, Math.max(1, staleLimit - snapAge)))
+    : 0;
   const forceNoStore = Boolean(options && options.noStore);
+  const snapshotHeaders = {
+    'x-darayi-cached-at': String(now),
+    'x-darayi-snapshot-at': String(snapCheckedAt),
+    'x-darayi-snapshot-id': String(out.snapshotId || 'none'),
+    'x-darayi-snapshot-seq': String(out.snapshotSeq || 0),
+    'x-darayi-snapshot-status': String(out.snapshotStatus || 'empty')
+  };
 
-  if (forceNoStore || itemCount === 0) {
+  // اسنپ‌شات خالی، قدیمی یا درخواست صریح no-store هرگز در کش PoP ذخیره نمی‌شود
+  if (forceNoStore || !isFreshEnough) {
     return {
       out,
       cacheable: false,
@@ -2413,17 +2479,16 @@ function buildPublicPricesResponse(pricesObj, env, now = nowS(), extraHeaders = 
         'cdn-cache-control': 'no-store',
         'cloudflare-cdn-cache-control': 'no-store',
         'pragma': 'no-cache',
-        'x-darayi-cached-at': String(now),
-        'x-darayi-snapshot-at': String(snapCheckedAt)
+        ...snapshotHeaders
       })
     };
   }
 
-  const cacheControl = `public, max-age=${remainingTtl}, s-maxage=${remainingTtl}, stale-while-revalidate=15`;
-  const cdnCacheControl = `public, max-age=${remainingTtl}, stale-while-revalidate=15`;
+  const cacheControl = `public, max-age=${remainingTtl}, s-maxage=${remainingTtl}, stale-while-revalidate=5`;
+  const cdnCacheControl = `public, max-age=${remainingTtl}, stale-while-revalidate=5`;
   return {
     out,
-    cacheable: isFreshEnough,
+    cacheable: true,
     snapshotAt: snapCheckedAt,
     response: json(out, 200, {
       ...extraHeaders,
@@ -2431,8 +2496,7 @@ function buildPublicPricesResponse(pricesObj, env, now = nowS(), extraHeaders = 
       'cdn-cache-control': cdnCacheControl,
       'cloudflare-cdn-cache-control': cdnCacheControl,
       'vary': extraHeaders.vary || 'Accept-Encoding',
-      'x-darayi-cached-at': String(now),
-      'x-darayi-snapshot-at': String(snapCheckedAt)
+      ...snapshotHeaders
     })
   };
 }
@@ -2442,13 +2506,13 @@ export const getPrices = async (env, opts = {}) => {
   const freshnessS = getPriceFreshnessS(env);
   const force = Boolean(opts && opts.force);
   const hasCur = Boolean(inMemoryPrices && inMemoryPrices.items && Object.keys(inMemoryPrices.items).length > 0);
-  const curChecked = Number(inMemoryPrices?.checkedAt || inMemoryPrices?.updatedAt || 0);
+  const hasCoordinator = !opts.skipCoordinator && hasPriceCoordinator(env);
 
-  if (!force && hasCur && curChecked > 0 && (t - curChecked < freshnessS)) {
-    return inMemoryPrices;
-  }
-
-  if (!opts.skipCoordinator && hasPriceCoordinator(env) && (force || (t - inMemoryCoordinatorReadAt >= 5))) {
+  // ۱. منبع حقیقت مرکزی با ثبات قوی: PriceCoordinator Durable Object
+  if (hasCoordinator) {
+    if (!force && hasCur && inMemoryCoordinatorReadAt > 0 && (t - inMemoryCoordinatorReadAt < COORDINATOR_READ_TTL_S)) {
+      return inMemoryPrices;
+    }
     inMemoryCoordinatorReadAt = t;
     try {
       const stub = getPriceCoordinatorStub(env);
@@ -2457,16 +2521,16 @@ export const getPrices = async (env, opts = {}) => {
         const body = await coordRes.json();
         if (body && body.snapshot && body.snapshot.items && Object.keys(body.snapshot.items).length > 0) {
           syncIsolateSnapshot(body.snapshot);
-          const syncedChecked = Number(inMemoryPrices?.checkedAt || inMemoryPrices?.updatedAt || 0);
-          if (!force && syncedChecked > 0 && (t - syncedChecked < freshnessS)) {
-            return inMemoryPrices;
-          }
+          return inMemoryPrices;
         }
       }
     } catch {}
+  } else if (!force && hasCur && inMemoryPricesLoadedAt > 0 && (t - inMemoryPricesLoadedAt < Math.min(freshnessS, 15))) {
+    return inMemoryPrices;
   }
 
-  const kvRefreshNeeded = !inMemoryKvLoaded || force || (t - inMemoryKvLoadedAt >= freshnessS);
+  // ۲. مخزن مشترک پشتیبان: Cloudflare KV یا جدول kv در D1 (بدون هیچ درخواست خارجی)
+  const kvRefreshNeeded = !inMemoryKvLoaded || force || !hasCur || (t - inMemoryKvLoadedAt >= Math.min(freshnessS, 30));
   if (!opts.skipKvRead && kvRefreshNeeded) {
     inMemoryKvLoaded = true;
     inMemoryKvLoadedAt = t;
@@ -2490,20 +2554,23 @@ export const getPrices = async (env, opts = {}) => {
     }
   }
 
-  return inMemoryPrices || { version: KV_SNAPSHOT_VERSION, updatedAt: 0, checkedAt: 0, items: {}, feeds: {} };
+  return inMemoryPrices || emptyCanonicalSnapshot();
 };
 
-export function publicPrices(p) {
-  const t = nowS(), items = {};
-  const checkedAt = p.checkedAt || p.updatedAt || t;
+export function publicPrices(p, env = null, nowOverride = null) {
+  const t = Number.isFinite(nowOverride) ? Math.floor(nowOverride) : nowS();
+  const normalized = normalizeSnapshotMeta(p);
+  const items = {};
+  const checkedAt = normalized.checkedAt;
+  const updatedAt = normalized.updatedAt;
   const marketOpen = isTehranMarketOpen(t);
-  for (const [id, i] of Object.entries(p.items || {})) {
+  for (const [id, i] of Object.entries(normalized.items || {})) {
     if (!i || !(Number(i.price) > 0)) continue;
     if (i.crypto && id !== 'usdt' && i.unit !== 'USDT') continue;
     const sourceTimestamp = Number(i.sourceTimestamp) > 0 ? Number(i.sourceTimestamp) : null;
     const receivedAt = Number(i.receivedAt) > 0 ? Number(i.receivedAt) : (Number(i.t) > 0 ? Number(i.t) : checkedAt);
     const effectiveUpdatedAt = sourceTimestamp || (Number(i.t) > 0 ? Number(i.t) : receivedAt);
-    const stale = isPriceItemStale(i, id, t);
+    const itemStale = isPriceItemStale(i, id, t);
     items[id] = {
       price: i.price,
       change: i.change,
@@ -2511,7 +2578,7 @@ export function publicPrices(p) {
       sourceTimestamp,
       receivedAt,
       checkedAt: Number(i.checkedAt) > 0 ? Number(i.checkedAt) : checkedAt,
-      stale,
+      stale: itemStale,
       estimated: false,
       currency: i.unit || 'IRT',
       source: i.src || i.source || null,
@@ -2524,13 +2591,31 @@ export function publicPrices(p) {
         : {})
     };
   }
+  const itemCount = Object.keys(items).length;
+  const staleAfterSec = getSnapshotStaleS(env);
+  const ageSec = (itemCount > 0 && checkedAt > 0) ? Math.max(0, t - checkedAt) : null;
+  const snapshotStatus = itemCount === 0
+    ? 'empty'
+    : (ageSec === null || ageSec > staleAfterSec ? 'stale' : 'fresh');
+  const stale = snapshotStatus !== 'fresh';
+  const unavailable = itemCount === 0;
   return {
+    ok: true,
     version: KV_SNAPSHOT_VERSION,
-    updatedAt: p.updatedAt || 0,
-    checkedAt,
+    snapshotId: itemCount > 0 ? normalized.snapshotId : null,
+    snapshotSeq: itemCount > 0 ? normalized.snapshotSeq : 0,
+    updatedAt: itemCount > 0 ? updatedAt : 0,
+    checkedAt: itemCount > 0 ? checkedAt : 0,
+    ageSec,
+    stale,
+    staleAfterSec,
+    snapshotStatus,
+    unavailable,
+    ...(unavailable ? { reason: 'no_snapshot_yet' } : {}),
+    source: 'server-snapshot',
     marketOpen,
     items,
-    feeds: p.feeds || {}
+    feeds: normalized.feeds || {}
   };
 }
 
@@ -3403,18 +3488,31 @@ async function refreshPricesLocal(env, force = false, skipSideEffects = false, c
       inMemoryRefreshFailureAt = t;
     }
 
+    const prevHadItems = Object.keys(prev.items || {}).length > 0;
+    const prevSeq = Number(prev.snapshotSeq) || (prevHadItems ? 1 : 0);
+    const nextSeq = hasFreshUpdates ? (prevSeq + 1) : prevSeq;
+    const nextUpdatedAt = hasFreshUpdates ? t : (prev.updatedAt || 0);
+    const nextCheckedAt = hasFreshUpdates ? t : (prev.checkedAt || 0);
+    const nextSnapshotId = hasFreshUpdates
+      ? `snap_${nextCheckedAt}_${nextSeq}`
+      : (prevHadItems ? (prev.snapshotId || `snap_${nextCheckedAt}_${prevSeq}`) : null);
+
     const data = {
       version: KV_SNAPSHOT_VERSION,
+      snapshotId: nextSnapshotId,
+      snapshotSeq: nextSeq,
       items,
       feeds,
-      updatedAt: hasFreshUpdates ? t : (prev.updatedAt || 0),
-      // تنها زمانی که دادهٔ معتبر تازه دریافت شد checkedAt به‌روز می‌شود تا دادهٔ ناموفق ۶۰ ثانیه کش نشود
-      checkedAt: hasFreshUpdates ? t : (prev.checkedAt || 0),
+      updatedAt: nextUpdatedAt,
+      // تنها زمانی که دادهٔ معتبر تازه دریافت شد checkedAt و snapshotId به‌روز می‌شوند تا آخرین اسنپ‌شات معتبر حفظ شود
+      checkedAt: nextCheckedAt,
       lastHistory: serializeLastHistoryMap(prev.lastHistory)
     };
-    inMemoryPrices = data;
-    inMemoryPricesTime = data.checkedAt || t;
-    inMemoryPricesLoadedAt = t;
+    if (hasFreshUpdates || prevHadItems) {
+      inMemoryPrices = data;
+      inMemoryPricesTime = data.checkedAt || 0;
+      inMemoryPricesLoadedAt = t;
+    }
 
     if (!skipSideEffects && hasFreshUpdates) {
       // ذخیره کنترل‌شده تاریخچه کوتاه‌مدت دارایی‌های داخلی در D1 و سپس Snapshot در KV با آخرین وضعیت تاریخچه
@@ -3535,16 +3633,29 @@ export class PriceCoordinator {
     if (url.pathname === '/snapshot' && req.method === 'GET') {
       return json({
         ok: true,
-        snapshot: this.snapshot || { version: KV_SNAPSHOT_VERSION, updatedAt: 0, checkedAt: 0, items: {}, feeds: {} }
+        snapshot: this.snapshot ? normalizeSnapshotMeta(this.snapshot) : emptyCanonicalSnapshot()
       });
     }
 
     if (url.pathname === '/refresh' && req.method === 'POST') {
       let body = {};
       try { body = await req.json(); } catch {}
+      const fromCron = Boolean(body && body.fromCron === true);
+      const source = typeof body?.source === 'string' ? body.source : (fromCron ? 'cron' : '');
+      const authorizedServerJob = fromCron || source === 'cron' || source === 'admin';
+      if (!authorizedServerJob) {
+        return json({
+          ok: false,
+          blocked: true,
+          error: 'server_scheduled_only',
+          updated: [],
+          snapshot: this.snapshot ? normalizeSnapshotMeta(this.snapshot) : emptyCanonicalSnapshot(),
+          items: this.snapshot?.items || {}
+        }, 403);
+      }
+
       const force = Boolean(body && body.force);
       const skipSideEffects = Boolean(body && body.skipSideEffects);
-      const fromCron = Boolean(body && body.fromCron);
       const freshnessS = getPriceFreshnessS(this.env);
       const itemsObj = this.snapshot?.items || {};
       const empty = !Object.keys(itemsObj).length;
@@ -3557,7 +3668,7 @@ export class PriceCoordinator {
           ok: true,
           cached: true,
           updated: [],
-          snapshot: this.snapshot,
+          snapshot: normalizeSnapshotMeta(this.snapshot),
           items: itemsObj
         });
       }
@@ -3568,7 +3679,7 @@ export class PriceCoordinator {
           cached: true,
           cooldown: true,
           updated: [],
-          snapshot: this.snapshot,
+          snapshot: normalizeSnapshotMeta(this.snapshot),
           items: itemsObj
         });
       }
@@ -3579,7 +3690,7 @@ export class PriceCoordinator {
           cached: true,
           failureCooldown: true,
           updated: [],
-          snapshot: this.snapshot,
+          snapshot: normalizeSnapshotMeta(this.snapshot),
           items: itemsObj
         });
       }
@@ -3600,7 +3711,7 @@ export class PriceCoordinator {
           ok: true,
           busy: true,
           updated: [],
-          snapshot: this.snapshot,
+          snapshot: this.snapshot ? normalizeSnapshotMeta(this.snapshot) : emptyCanonicalSnapshot(),
           items: this.snapshot?.items || {}
         });
       }
@@ -3611,27 +3722,31 @@ export class PriceCoordinator {
         const result = await refreshPricesLocal(this.env, force, skipSideEffects, this.ctx, this.snapshot);
         if (result && result.snapshot && Array.isArray(result.updated) && result.updated.length > 0) {
           this.lastFailureAt = 0;
-          await this._persistSnapshot(result.snapshot);
+          await this._persistSnapshot(normalizeSnapshotMeta(result.snapshot));
         } else if (!result?.updated?.length) {
           this.lastFailureAt = nowS();
         }
+        const canonicalSnap = this.snapshot
+          ? normalizeSnapshotMeta(this.snapshot)
+          : (result?.snapshot ? normalizeSnapshotMeta(result.snapshot) : emptyCanonicalSnapshot());
         const out = {
           ok: true,
           updated: result?.updated || [],
-          snapshot: this.snapshot || result?.snapshot || { version: KV_SNAPSHOT_VERSION, updatedAt: 0, checkedAt: 0, items: {}, feeds: {} },
-          items: this.snapshot?.items || result?.items || {}
+          snapshot: canonicalSnap,
+          items: canonicalSnap.items || {}
         };
         jobState.result = out;
         jobState.done = true;
         return json(out);
       } catch (err) {
         this.lastFailureAt = nowS();
+        const errSnap = this.snapshot ? normalizeSnapshotMeta(this.snapshot) : emptyCanonicalSnapshot();
         const errOut = {
           ok: false,
           error: err?.message,
           updated: [],
-          snapshot: this.snapshot || { version: KV_SNAPSHOT_VERSION, updatedAt: 0, checkedAt: 0, items: {}, feeds: {} },
-          items: this.snapshot?.items || {}
+          snapshot: errSnap,
+          items: errSnap.items || {}
         };
         jobState.result = errOut;
         jobState.done = true;
@@ -3649,6 +3764,21 @@ export class PriceCoordinator {
 }
 
 export async function refreshPrices(env, force = false, skipSideEffects = false, ctx = null, opts = {}) {
+  const fromCron = Boolean(opts && opts.fromCron === true);
+  const source = typeof opts?.source === 'string' ? opts.source : (fromCron ? 'cron' : '');
+  const authorizedServerJob = fromCron || source === 'cron' || source === 'admin';
+  if (!authorizedServerJob) {
+    const current = inMemoryPrices ? normalizeSnapshotMeta(inMemoryPrices) : emptyCanonicalSnapshot();
+    return {
+      ok: false,
+      blocked: true,
+      error: 'server_scheduled_only',
+      items: current.items || {},
+      updated: [],
+      snapshot: current
+    };
+  }
+
   if (hasPriceCoordinator(env)) {
     try {
       const stub = getPriceCoordinatorStub(env);
@@ -3658,7 +3788,8 @@ export async function refreshPrices(env, force = false, skipSideEffects = false,
         body: JSON.stringify({
           force: Boolean(force),
           skipSideEffects: Boolean(skipSideEffects),
-          fromCron: Boolean(opts && opts.fromCron)
+          fromCron,
+          source: source || 'cron'
         })
       });
       if (res && res.ok) {
@@ -3669,7 +3800,7 @@ export async function refreshPrices(env, force = false, skipSideEffects = false,
         return {
           items: data?.items || data?.snapshot?.items || inMemoryPrices?.items || {},
           updated: Array.isArray(data?.updated) ? data.updated : [],
-          snapshot: data?.snapshot || inMemoryPrices || null,
+          snapshot: data?.snapshot || inMemoryPrices || emptyCanonicalSnapshot(),
           coordinated: true,
           cached: Boolean(data?.cached),
           coalesced: Boolean(data?.coalesced)
@@ -4177,10 +4308,8 @@ export async function history(env, url, ctx = null) {
   historyInFlight.set(cacheKey, histState);
   let resPayload = null;
   try {
-    let prices = await getPrices(env);
-    if (!Object.keys(prices.items || {}).length) {
-      try { await refreshPrices(env); prices = await getPrices(env); } catch {}
-    }
+    // مسیر نمودارها هرگز نباید به‌صورت غیرمستقیم فرایند دریافت قیمت لحظه‌ای از صرافی‌ها را آغاز کند
+    const prices = await getPrices(env);
     const it = prices.items?.[id];
     const isDomesticAsset = id !== 'usdt' && (Boolean(NERKH[id]) || Boolean(DOMESTIC_EXTRA[id]) || Boolean(IRAN_MARKET_MAP[id]) || Boolean(DOMESTIC_META[id]) || it?.kind === 'domestic');
     if (Object.keys(prices.items || {}).length > 0 && !it && id !== 'usdt' && !isDomesticAsset && !ASSETS[id]) {
@@ -4458,24 +4587,26 @@ export async function checkAlerts(env, items) {
   return sent;
 }
 
-export async function runCron(env) {
+export async function runCron(env, opts = {}) {
   const t = nowS();
   if (env && env.DB && !schemaMigrationsEnsured) {
     try {
       await ensureDatabaseMigrations(env);
     } catch {}
   }
-  // اجرای refreshPrices از طریق هماهنگ‌کننده مرکزی با skipSideEffects=true تا تاریخچه، KV و هشدارها دقیقاً طبق برنامه ۵ دقیقه‌ای اجرا شوند
-  const refreshed = await refreshPrices(env, true, true, null, { fromCron: true });
+  const source = opts && opts.source === 'admin' ? 'admin' : 'cron';
+  // تنها فرایند مستقل سمت سرور که مجاز به دریافت قیمت از منابع خارجی و انتشار اسنپ‌شات مرکزی است
+  const refreshed = await refreshPrices(env, true, true, null, { fromCron: true, source });
+  const updatedCount = Array.isArray(refreshed?.updated) ? refreshed.updated.length : 0;
   const items = refreshed?.items || {};
   const snap = refreshed?.snapshot || inMemoryPrices;
-  if (snap) syncIsolateSnapshot(snap);
-  // ۱. ثبت نقاط واقعی قیمت دارایی‌های داخلی و تتر در جدول price_history_v2 دیتابیس D1 (قبل از نوشتن KV تا lastHistory به‌روز باشد)
-  if (env && env.DB && items && Object.keys(items).length) {
+  if (snap && Object.keys(snap.items || {}).length) syncIsolateSnapshot(snap);
+  // ۱. ثبت نقاط واقعی قیمت دارایی‌های داخلی و تتر در جدول price_history_v2 دیتابیس D1 (فقط در صورت دریافت داده تازه)
+  if (updatedCount > 0 && env && env.DB && items && Object.keys(items).length) {
     await recordD1DomesticHistory(env, items, t, true);
   }
-  // ۲. ذخیره Snapshot در Cloudflare KV در صورت فعال بودن اتصال PRICES_KV (حداکثر ۲۸۸ نوشتن در روز؛ ایمن در پلن رایگان)
-  if (inMemoryPrices && Object.keys(inMemoryPrices.items || {}).length) {
+  // ۲. ذخیره Snapshot مرکزی معتبر در Cloudflare KV یا D1 (در صورت خطا، آخرین اسنپ‌شات معتبر قبلی دست‌نخورده می‌ماند)
+  if (updatedCount > 0 && inMemoryPrices && Object.keys(inMemoryPrices.items || {}).length) {
     if (hasPricesKv(env)) {
       await writePricesKvSnapshot(env, inMemoryPrices, true);
     } else if (env && env.DB) {
@@ -4483,17 +4614,28 @@ export async function runCron(env) {
       await kvPut(env, KV_SNAPSHOT_KEY, inMemoryPrices, t);
     }
   }
-  // ۳. به‌روزرسانی کش محلی هر PoP با caches.default (فقط روی Custom Domain مؤثر؛ هماهنگی سراسری از طریق DO + KV انجام می‌شود)
+  // ۳. همگام‌سازی کش محلی PoP با همان اسنپ‌شات مرکزی جدید
   try {
-    if (typeof caches !== 'undefined' && caches.default && inMemoryPrices && Object.keys(inMemoryPrices.items || {}).length) {
-      const built = buildPublicPricesResponse(inMemoryPrices, env, nowS());
-      if (built.cacheable) {
-        await caches.default.put(PRICES_EDGE_CACHE_KEY, built.response);
+    if (typeof caches !== 'undefined' && caches.default) {
+      if (inMemoryPrices && Object.keys(inMemoryPrices.items || {}).length) {
+        const built = buildPublicPricesResponse(inMemoryPrices, env, nowS());
+        if (built.cacheable) {
+          await caches.default.put(PRICES_EDGE_CACHE_KEY, built.response);
+        } else {
+          await caches.default.delete(PRICES_EDGE_CACHE_KEY);
+        }
+      } else {
+        await caches.default.delete(PRICES_EDGE_CACHE_KEY);
       }
     }
   } catch {}
-  const sent = await checkAlerts(env, items);
-  return { sent };
+  const sent = updatedCount > 0 ? await checkAlerts(env, items) : 0;
+  return {
+    sent,
+    updated: refreshed?.updated || [],
+    snapshotId: inMemoryPrices?.snapshotId || null,
+    snapshotSeq: inMemoryPrices?.snapshotSeq || 0
+  };
 }
 
 export async function ensureDatabaseMigrations(env, opts = {}) {
@@ -5275,16 +5417,12 @@ async function route(req, env, url, ctx) {
     }, 200, corsHeaders);
   }
 
-  // دریافت متمرکز قیمت‌ها: هماهنگی سراسری از طریق PriceCoordinator DO + KV؛ کش caches.default فقط یک کش محلی در سطح هر PoP روی دامنه اختصاصی است (نه Tiered Cache و روی workers.dev بی‌اثر)
+  // تحویل کاملاً فقط‌خواندنی آخرین Snapshot مرکزی سرور: هیچ درخواست کاربری (حتی با ?refresh=1 یا داده قدیمی/خالی) هرگز باعث فراخوانی API صرافی‌ها نمی‌شود
   if (p === '/api/prices' && m === 'GET') {
-    const manual = url.searchParams.get('refresh') === '1';
-    if (manual) {
-      await rateLimit(env, 'prices_refresh:' + clientIp(req), 6, 60);
-    } else {
-      await rateLimit(env, 'prices_get:' + clientIp(req), 120, 60);
-    }
+    await rateLimit(env, 'prices_get:' + clientIp(req), 120, 60);
+    const bypassLocalCache = url.searchParams.get('refresh') === '1';
     const now = nowS();
-    const limit = getPriceFreshnessS(env);
+    const staleLimit = getSnapshotStaleS(env);
     const hasCrossOriginHeader = Boolean(corsOrig && corsOrig !== url.origin);
     let edgeCache = null;
     try {
@@ -5293,18 +5431,21 @@ async function route(req, env, url, ctx) {
       }
     } catch {}
 
-    if (!manual && edgeCache) {
+    if (!bypassLocalCache && edgeCache) {
       try {
         const cachedRes = await edgeCache.match(PRICES_EDGE_CACHE_KEY);
         if (cachedRes) {
-          const snapTs = Number(cachedRes.headers.get('x-darayi-snapshot-at') || cachedRes.headers.get('x-darayi-cached-at') || 0);
-          if (snapTs > 0 && (now - snapTs < limit)) {
-            // تنظیم TTL باقی‌مانده واقعی تا مرورگر یا پروکسی هرگز بیش از پنجره ۶۰ ثانیه‌ای قیمت را نگه ندارد
-            const remainingTtl = Math.max(1, Math.min(limit, limit - Math.max(0, now - snapTs)));
+          const cachedAt = Number(cachedRes.headers.get('x-darayi-cached-at') || 0);
+          const snapTs = Number(cachedRes.headers.get('x-darayi-snapshot-at') || 0);
+          const snapStatus = cachedRes.headers.get('x-darayi-snapshot-status') || '';
+          const cacheAge = cachedAt > 0 ? Math.max(0, now - cachedAt) : PRICE_EDGE_CACHE_MAX_TTL_S;
+          const snapAge = snapTs > 0 ? Math.max(0, now - snapTs) : staleLimit + 1;
+          if (snapStatus === 'fresh' && cacheAge < PRICE_EDGE_CACHE_MAX_TTL_S && snapAge <= staleLimit) {
+            const remainingTtl = Math.max(1, Math.min(PRICE_EDGE_CACHE_MAX_TTL_S - cacheAge, Math.max(1, staleLimit - snapAge)));
             const h = new Headers(cachedRes.headers);
-            h.set('cache-control', `public, max-age=${remainingTtl}, s-maxage=${remainingTtl}, stale-while-revalidate=15`);
-            h.set('cdn-cache-control', `public, max-age=${remainingTtl}, stale-while-revalidate=15`);
-            h.set('cloudflare-cdn-cache-control', `public, max-age=${remainingTtl}, stale-while-revalidate=15`);
+            h.set('cache-control', `public, max-age=${remainingTtl}, s-maxage=${remainingTtl}, stale-while-revalidate=5`);
+            h.set('cdn-cache-control', `public, max-age=${remainingTtl}, stale-while-revalidate=5`);
+            h.set('cloudflare-cdn-cache-control', `public, max-age=${remainingTtl}, stale-while-revalidate=5`);
             if (hasCrossOriginHeader) {
               h.set('access-control-allow-origin', corsOrig);
               h.set('vary', 'Origin, Accept-Encoding');
@@ -5317,42 +5458,18 @@ async function route(req, env, url, ctx) {
       }
     }
 
-    let prices = { updatedAt: 0, checkedAt: 0, items: {}, feeds: {} };
-    if (!manual) {
-      try { prices = await getPrices(env); } catch (e) { console.error('getPrices error:', e?.message); }
-    }
-
-    const age = prices.checkedAt > 0 ? Math.max(0, now - prices.checkedAt) : limit;
-    const empty = !Object.keys(prices.items || {}).length;
-    const hasCrypto = Object.values(prices.items || {}).some(i => i.crypto && i.unit === 'USDT');
-
-    if (manual || empty || !hasCrypto || age >= limit) {
-      let refreshOutcome = null;
-      const job = (async () => {
-        try {
-          refreshOutcome = await refreshPrices(env, manual || !hasCrypto, false, ctx);
-        } catch (e) {
-          console.error('refresh failed', e?.message);
-          inMemoryLastError = String(e?.message).slice(0, 160);
-          inMemoryLastErrorTime = nowS();
-        }
-      })();
-      if (ctx && typeof ctx.waitUntil === 'function') {
-        try { ctx.waitUntil(job); } catch {}
-      }
-      await Promise.race([job, new Promise(r => setTimeout(r, 9000))]);
-      if (refreshOutcome?.snapshot?.items && Object.keys(refreshOutcome.snapshot.items).length) {
-        prices = syncIsolateSnapshot(refreshOutcome.snapshot) || refreshOutcome.snapshot;
-      } else {
-        try { prices = await getPrices(env, { skipCoordinator: true, skipKvRead: true }); } catch {}
-      }
+    let prices = emptyCanonicalSnapshot();
+    try {
+      prices = await getPrices(env, { force: bypassLocalCache });
+    } catch (e) {
+      console.error('getPrices error:', e?.message);
     }
 
     const responseNow = nowS();
-    const canonicalBuilt = buildPublicPricesResponse(prices, env, responseNow, {}, { noStore: manual });
+    const canonicalBuilt = buildPublicPricesResponse(prices, env, responseNow, {}, { noStore: bypassLocalCache });
     if (canonicalBuilt.cacheable && edgeCache && Object.keys(canonicalBuilt.out.items || {}).length > 0) {
-      // ذخیره نسخه متعارف در caches.default (کش محلی PoP بدون کوکی و بدون Vary: Origin)
-      const cacheSnapshot = manual
+      // ذخیره کوتاه‌مدت همان نسخه مرکزی متعارف در کش محلی PoP (فقط برای اسنپ‌شات تازه و معتبر)
+      const cacheSnapshot = bypassLocalCache
         ? buildPublicPricesResponse(prices, env, responseNow).response
         : canonicalBuilt.response.clone();
       if (ctx && typeof ctx.waitUntil === 'function') {
@@ -5639,12 +5756,17 @@ async function route(req, env, url, ctx) {
     }
 
     if (p === '/api/admin/refresh-prices' && m === 'POST') {
+      let result = null;
       try {
-        await refreshPrices(env, true);
+        result = await runCron(env, { source: 'admin' });
       } catch (err) {
         console.error('admin refresh prices err:', err?.message);
       }
-      return json({ ok: true });
+      return json({
+        ok: true,
+        snapshotId: result?.snapshotId || inMemoryPrices?.snapshotId || null,
+        snapshotSeq: result?.snapshotSeq || inMemoryPrices?.snapshotSeq || 0
+      });
     }
 
     if (p === '/api/admin/clear-cache' && m === 'POST') {

@@ -1538,9 +1538,9 @@ test('src/index.html has 6 inline scripts covered by hash-based CSP, narrow conn
 
   const connectSrcMatch = /connect-src\s+([^;]+)/.exec(csp);
   assert.ok(connectSrcMatch);
-  assert.equal(connectSrcMatch[1].trim(), "'self' wss://ws.nobitex.ir wss://ws.bitpin.ir");
-  assert.match(PROD_CSP, /connect-src\s+'self' wss:\/\/ws\.nobitex\.ir wss:\/\/ws\.bitpin\.ir;/);
-  assert.equal(/stream\.binance\.com|data-stream\.binance\.vision/.test(html), false, 'src/index.html must not reference Binance WebSocket endpoints');
+  assert.equal(connectSrcMatch[1].trim(), "'self'");
+  assert.match(PROD_CSP, /connect-src\s+'self';/);
+  assert.equal(/stream\.binance\.com|data-stream\.binance\.vision|ws\.nobitex\.ir|ws\.bitpin\.ir/.test(html), false, 'src/index.html must not connect directly to external exchange WebSockets');
 
   // Exactly one escapeHtml definition (using ??'')
   const escapeMatches = html.match(/function\s+escapeHtml\s*\(/g) || [];
@@ -1767,7 +1767,7 @@ test('parseBonbastPayload & refreshPrices enforce NerkhAra -> Bonbast -> IranMar
   };
 
   try {
-    const res = await refreshPrices({}, true, true);
+    const res = await refreshPrices({}, true, true, null, { fromCron: true });
     assert.equal(res.items.usd.src, 'nerkhara');
     assert.equal(res.items.usd.price, 85100);
     assert.equal(res.items.eur.src, 'nerkhara');
@@ -2103,9 +2103,9 @@ test('shared Promises eliminated in worker.js while concurrent refreshPrices sti
 
   try {
     const [r1, r2, r3] = await Promise.all([
-      refreshPrices({}, true, true),
-      refreshPrices({}, true, true),
-      refreshPrices({}, true, true)
+      refreshPrices({}, true, true, null, { fromCron: true }),
+      refreshPrices({}, true, true, null, { fromCron: true }),
+      refreshPrices({}, true, true, null, { fromCron: true })
     ]);
     assert.equal(domesticFetchCount, 1, 'Expected concurrent refreshPrices calls to coalesce onto one network fetch via coordination state');
     assert.equal(r1.items.usd.price, 86400);
@@ -2519,19 +2519,26 @@ test('PriceCoordinator Durable Object coalesces concurrent refreshes onto one up
   };
 
   try {
+    // Unscheduled refresh without fromCron/source:'cron' must be blocked with 0 upstream calls
+    const blocked = await refreshPrices(env, false, true);
+    assert.equal(blocked.blocked, true);
+    assert.equal(domesticFetches, 0);
+    assert.equal(kucoinFetches, 0);
+
     const [a, b, c] = await Promise.all([
-      refreshPrices(env, false, true),
-      refreshPrices(env, false, true),
-      refreshPrices(env, false, true)
+      refreshPrices(env, false, true, null, { fromCron: true }),
+      refreshPrices(env, false, true, null, { fromCron: true }),
+      refreshPrices(env, false, true, null, { fromCron: true })
     ]);
     assert.equal(domesticFetches, 1, 'Expected DO to trigger only one domestic fetch across concurrent refreshes');
     assert.equal(kucoinFetches, 1, 'Expected DO to trigger only one crypto fetch across concurrent refreshes');
     assert.equal(a.items.usd.price, 89500);
     assert.equal(b.items.btc.price, 90000);
     assert.equal(c.items.btc.price, 90000);
+    assert.ok(a.snapshot?.snapshotId && a.snapshot.snapshotId === b.snapshot?.snapshotId);
 
     // Subsequent non-forced refresh within 60s must reuse DO snapshot without external fetches
-    const cachedFollowup = await refreshPrices(env, false, true);
+    const cachedFollowup = await refreshPrices(env, false, true, null, { fromCron: true });
     assert.equal(cachedFollowup.cached, true);
     assert.equal(domesticFetches, 1);
     assert.equal(kucoinFetches, 1);
@@ -2541,7 +2548,7 @@ test('PriceCoordinator Durable Object coalesces concurrent refreshes onto one up
   }
 });
 
-test('/api/prices uses per-PoP Workers Cache (caches.default, ~60s) with remaining-TTL headers isolated from auth/admin/user endpoints', async () => {
+test('/api/prices uses per-PoP Workers Cache (caches.default, short TTL) for central snapshot isolated from auth/admin/user endpoints with 0 upstream calls', async () => {
   __resetWorkerStateForTests();
   const mockEdgeStore = new Map();
   const origCaches = globalThis.caches;
@@ -2593,9 +2600,16 @@ test('/api/prices uses per-PoP Workers Cache (caches.default, ~60s) with remaini
 
   try {
     assert.equal(getPriceFreshnessS(env), 60);
+    // Seed central snapshot via independent scheduled server job (runCron)
+    await runCron(env);
+    assert.equal(kucoinCalls, 1, 'Expected scheduled runCron to populate central snapshot once');
+
+    // Clear edge cache to verify GET /api/prices populates caches.default from central snapshot with 0 external calls
+    mockEdgeStore.clear();
     const res1 = await worker.fetch(new Request('https://darayi.example/api/prices'), env, ctx);
     await Promise.all(pendingWaitUntils.splice(0));
     assert.equal(res1.status, 200);
+    assert.equal(kucoinCalls, 1, 'GET /api/prices must make 0 external API calls');
     const cc1 = res1.headers.get('cache-control') || '';
     const cdnCc1 = res1.headers.get('cdn-cache-control') || '';
     const cfCdnCc1 = res1.headers.get('cloudflare-cdn-cache-control') || '';
@@ -2605,13 +2619,15 @@ test('/api/prices uses per-PoP Workers Cache (caches.default, ~60s) with remaini
     assert.equal(res1.headers.get('set-cookie'), null);
     assert.ok(mockEdgeStore.has('https://edge.darayi.local/api/prices'), 'Expected /api/prices written to per-PoP Workers Cache');
 
-    // Second request in same PoP hits caches.default with 0 upstream calls and bounded remaining TTL <= 60s
+    // Second request in same PoP hits caches.default with 0 upstream calls and bounded short TTL <= 15s
     const res2 = await worker.fetch(new Request('https://darayi.example/api/prices'), env, ctx);
     assert.equal(res2.status, 200);
     const maxAgeMatch = (res2.headers.get('cache-control') || '').match(/max-age=(\d+)/);
-    assert.ok(maxAgeMatch && Number(maxAgeMatch[1]) >= 1 && Number(maxAgeMatch[1]) <= 60);
+    assert.ok(maxAgeMatch && Number(maxAgeMatch[1]) >= 1 && Number(maxAgeMatch[1]) <= 15);
     const body2 = await res2.json();
     assert.equal(body2.items.btc.price, 91000);
+    assert.equal(body2.snapshotStatus, 'fresh');
+    assert.equal(body2.stale, false);
     assert.equal(kucoinCalls, 1);
 
     // Auth / user / admin endpoints must NEVER enter global cache and must return strict private no-store headers
@@ -2675,7 +2691,7 @@ test('Worker isolate memory cache expires after 60s, ignores older KV snapshots,
   };
 
   try {
-    const res1 = await refreshPrices({ PRICES_KV: mockKv, INLINE_REFRESH_S: '60' }, true, true);
+    const res1 = await refreshPrices({ PRICES_KV: mockKv, INLINE_REFRESH_S: '60' }, true, true, null, { fromCron: true });
     assert.equal(res1.items.usd.price, 87000);
 
     // Even forcing getPrices against an older KV snapshot must NOT overwrite the fresher in-memory price (87000)
@@ -2690,7 +2706,7 @@ test('Worker isolate memory cache expires after 60s, ignores older KV snapshots,
     // If all upstreams fail now, existing price (87000) is preserved AND checkedAt does NOT falsely jump ahead
     failAll = true;
     const prevChecked = afterForceKvRead.checkedAt;
-    const failedOutcome = await refreshPrices({ PRICES_KV: mockKv, INLINE_REFRESH_S: '60' }, true, true);
+    const failedOutcome = await refreshPrices({ PRICES_KV: mockKv, INLINE_REFRESH_S: '60' }, true, true, null, { fromCron: true });
     assert.equal(failedOutcome.updated.length, 0);
     assert.equal(failedOutcome.items.usd.price, 87000);
     assert.equal(failedOutcome.snapshot.checkedAt, prevChecked, 'Total upstream failure must preserve previous checkedAt');
@@ -3201,7 +3217,7 @@ test('Admin API feed priority changes persist across isolates, control upstream 
   };
 
   try {
-    const refRes = await refreshPrices(env, true, true);
+    const refRes = await refreshPrices(env, true, true, null, { fromCron: true });
     assert.equal(refRes.items.btc.price, 93000);
     assert.equal(refRes.items.btc.src, 'okx');
     assert.ok(calledUrls.some(u => u.includes('okx.com')), 'Expected OKX to be fetched first');
@@ -3697,8 +3713,9 @@ test('chart & UI audit regressions: overnight gap bridges, domestic 1D cache-ske
   assert.ok(html.includes('function fmtPctSign(val)'), 'fmtPctSign helper must exist');
   assert.ok(html.includes('id="featViewToggle"'), 'Home 3-dot modal must contain Grid/List view toggle');
   assert.ok(html.includes('data-home-view="grid"') && html.includes('data-home-view="list"'));
-  assert.ok(html.includes('function startUsdtWebSocket()'), 'Live USDT WebSocket client must exist');
-  assert.ok(html.includes('wss://ws.nobitex.ir/connection/websocket') && html.includes('wss://ws.bitpin.ir/'));
+  assert.equal(html.includes('function startUsdtWebSocket()'), false, 'Client must NOT open direct exchange WebSockets');
+  assert.equal(/wss:\/\/ws\.nobitex\.ir|wss:\/\/ws\.bitpin\.ir/.test(html), false, 'Client HTML must contain zero external exchange WebSocket URLs');
+  assert.equal(/\/api\/prices['"]\s*\+\s*\(manual\?['"]\?refresh=1/.test(html), false, 'Client loadPrices must not append ?refresh=1');
   assert.ok(html.includes('body::after{content:\'\';position:fixed;left:0;right:0;bottom:0;height:env(safe-area-inset-bottom,0px);background:var(--bg)'));
   assert.ok(html.includes('<div style="margin-top:12px"><button class="btn btn-lime" data-open-buy="1">＋ ثبت خرید</button></div>'));
   assert.ok(html.includes('<tbody id="adminFeedsTableBody"></tbody>'));
@@ -5158,6 +5175,322 @@ test('Scenario 5: Server disconnect during guest migration and edits preserves l
   assert.deepEqual(srvRecovered.watch, ['btc', 'usd', 'eth']);
   assert.deepEqual(srvRecovered.featured, ['btc', 'usd', 'eth']);
 });
+
+// =========================================================================
+// Server-only canonical price snapshot architecture tests (all 7 invariants)
+// =========================================================================
+
+function createMockCoordinatorAndKvEnv(initialSnap = null) {
+  const doStorage = new Map();
+  const kvStore = new Map();
+  if (initialSnap) {
+    doStorage.set(KV_SNAPSHOT_KEY, structuredClone(initialSnap));
+    kvStore.set(KV_SNAPSHOT_KEY, JSON.stringify(initialSnap));
+  }
+  const state = {
+    storage: {
+      async get(k) { return doStorage.has(k) ? structuredClone(doStorage.get(k)) : undefined; },
+      async put(k, v) { doStorage.set(k, structuredClone(v)); },
+      async delete(k) { doStorage.delete(k); }
+    },
+    waitUntil() {}
+  };
+  let coordInstance = null;
+  const env = {
+    INLINE_REFRESH_S: '60',
+    PRICE_STALE_S: '360',
+    PRICE_COORDINATOR: {
+      idFromName(name) { return name; },
+      get() {
+        if (!coordInstance) coordInstance = new PriceCoordinator(state, env);
+        return { fetch: (input, init) => coordInstance.fetch(new Request(input, init)) };
+      }
+    },
+    PRICES_KV: {
+      async get(k, opts) {
+        const raw = kvStore.get(k);
+        if (!raw) return null;
+        return opts?.type === 'json' ? JSON.parse(raw) : raw;
+      },
+      async put(k, v) { kvStore.set(k, String(v)); },
+      async delete(k) { kvStore.delete(k); }
+    }
+  };
+  return { env, doStorage, kvStore, resetCoordinatorInstance: () => { coordInstance = null; } };
+}
+
+test('Server-only price architecture (1 & 2): GET /api/prices makes ZERO external calls on fresh, stale, or ?refresh=1 requests', async () => {
+  __resetWorkerStateForTests();
+  const now = Math.floor(Date.now() / 1000);
+  const freshSnap = {
+    version: 1,
+    snapshotId: `snap_${now - 20}_4`,
+    snapshotSeq: 4,
+    updatedAt: now - 20,
+    checkedAt: now - 20,
+    items: {
+      usd: { price: 91200, unit: 'IRT', sym: 'USD', name: 'دلار', kind: 'domestic', t: now - 20, checkedAt: now - 20 },
+      usdt: { price: 91500, unit: 'IRT', sym: 'USDT', name: 'تتر', kind: 'domestic', t: now - 20, checkedAt: now - 20 },
+      btc: { price: 95000, unit: 'USDT', sym: 'BTC', name: 'بیت‌کوین', crypto: 1, pair: 'BTCUSDT', vol: 1000000, t: now - 20, checkedAt: now - 20 }
+    },
+    feeds: { domestic: { ok: true, checkedAt: now - 20 }, crypto: { ok: true, checkedAt: now - 20, source: 'kucoin' } }
+  };
+
+  let externalFetchCalls = 0;
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async () => {
+    externalFetchCalls++;
+    throw new Error('User request must NEVER trigger external API fetch');
+  };
+
+  try {
+    // 1. Fresh snapshot -> 0 external calls, stale=false, snapshotStatus='fresh'
+    const { env: freshEnv } = createMockCoordinatorAndKvEnv(freshSnap);
+    const resFresh = await worker.fetch(new Request('https://darayi.example/api/prices'), freshEnv, { waitUntil() {} });
+    assert.equal(resFresh.status, 200);
+    const freshBody = await resFresh.json();
+    assert.equal(externalFetchCalls, 0, 'Fresh GET /api/prices must make 0 external calls');
+    assert.equal(freshBody.stale, false);
+    assert.equal(freshBody.snapshotStatus, 'fresh');
+    assert.equal(freshBody.unavailable, false);
+    assert.equal(freshBody.snapshotId, freshSnap.snapshotId);
+    assert.equal(freshBody.snapshotSeq, 4);
+    assert.equal(freshBody.updatedAt, freshSnap.updatedAt);
+    assert.equal(freshBody.items.usd.price, 91200);
+    assert.equal(freshBody.items.btc.price, 95000);
+    assert.equal(resFresh.headers.get('x-darayi-snapshot-status'), 'fresh');
+
+    // 2. Stale / expired snapshot (30 minutes old) + ?refresh=1 -> STILL 0 external calls, returns last snapshot with stale=true
+    __resetWorkerStateForTests();
+    const staleAt = now - 1800;
+    const staleSnap = {
+      ...structuredClone(freshSnap),
+      snapshotId: `snap_${staleAt}_4`,
+      updatedAt: staleAt,
+      checkedAt: staleAt,
+      items: {
+        usd: { price: 89000, unit: 'IRT', sym: 'USD', name: 'دلار', kind: 'domestic', t: staleAt, checkedAt: staleAt },
+        btc: { price: 93000, unit: 'USDT', sym: 'BTC', name: 'بیت‌کوین', crypto: 1, pair: 'BTCUSDT', vol: 1000000, t: staleAt, checkedAt: staleAt }
+      }
+    };
+    const { env: staleEnv } = createMockCoordinatorAndKvEnv(staleSnap);
+    const resStale = await worker.fetch(new Request('https://darayi.example/api/prices?refresh=1'), staleEnv, { waitUntil() {} });
+    assert.equal(resStale.status, 200);
+    const staleBody = await resStale.json();
+    assert.equal(externalFetchCalls, 0, 'Stale GET /api/prices?refresh=1 must STILL make 0 external calls');
+    assert.equal(staleBody.stale, true);
+    assert.equal(staleBody.snapshotStatus, 'stale');
+    assert.equal(staleBody.unavailable, false);
+    assert.equal(staleBody.updatedAt, staleAt);
+    assert.equal(staleBody.checkedAt, staleAt);
+    assert.ok(staleBody.ageSec >= 1795, `Expected ageSec >= 1795, got ${staleBody.ageSec}`);
+    assert.equal(staleBody.items.usd.price, 89000);
+    assert.equal(resStale.headers.get('x-darayi-snapshot-status'), 'stale');
+    assert.match(resStale.headers.get('cache-control') || '', /no-store/);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('Server-only price architecture (3 & 5): 30 concurrent users across isolates trigger ZERO external calls and receive the exact same central snapshotId', async () => {
+  __resetWorkerStateForTests();
+  const now = Math.floor(Date.now() / 1000);
+  const { env } = createMockCoordinatorAndKvEnv(null);
+
+  let externalFetchCalls = 0;
+  let currentUsd = 92500;
+  let currentBtc = 96400;
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (input) => {
+    externalFetchCalls++;
+    const u = typeof input === 'string' ? input : input?.url || '';
+    if (u === 'https://nerkhara.com/api/v1/latest.json') {
+      const iso = new Date().toISOString();
+      return new Response(JSON.stringify({
+        stale: false,
+        generated_utc: iso,
+        items: [{ id: 'usd', price: currentUsd, unit: 'IRT', updated_utc: iso }]
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (u === 'https://api.kucoin.com/api/v1/market/allTickers') {
+      const ticker = [];
+      for (let i = 0; i < 16; i++) {
+        const sym = i === 0 ? 'BTC-USDT' : `C${i}-USDT`;
+        ticker.push({ symbol: sym, last: String(currentBtc + i), changeRate: '0.015', volValue: '900000' });
+      }
+      return new Response(JSON.stringify({ data: { time: Date.now(), ticker } }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    return new Response('{}', { status: 404 });
+  };
+
+  try {
+    // Scheduled Cron publishes snapshot #1
+    const cron1 = await runCron(env);
+    assert.ok(cron1.snapshotId, 'Cron must assign canonical snapshotId');
+    assert.equal(cron1.snapshotSeq, 1);
+    const callsAfterCron1 = externalFetchCalls;
+    assert.ok(callsAfterCron1 > 0, 'Cron must perform upstream fetches');
+
+    // Simulate 30 concurrent users from different IPs hitting GET /api/prices (including after fresh isolate reset)
+    __resetWorkerStateForTests();
+    const responses = await Promise.all(
+      Array.from({ length: 30 }, (_, idx) =>
+        worker.fetch(
+          new Request('https://darayi.example/api/prices', {
+            headers: { 'cf-connecting-ip': `198.51.100.${(idx % 200) + 1}` }
+          }),
+          env,
+          { waitUntil() {} }
+        )
+      )
+    );
+    assert.equal(externalFetchCalls, callsAfterCron1, '30 concurrent user requests must trigger ZERO external API calls');
+
+    const bodies = await Promise.all(responses.map((r) => r.json()));
+    const firstId = bodies[0].snapshotId;
+    assert.equal(firstId, cron1.snapshotId);
+    for (const b of bodies) {
+      assert.equal(b.snapshotId, firstId, 'All concurrent users must receive the exact same canonical snapshotId');
+      assert.equal(b.snapshotSeq, 1);
+      assert.equal(b.items.usd.price, 92500);
+      assert.equal(b.items.btc.price, 96400);
+    }
+
+    // Publish snapshot #2 via Cron -> fresh isolate / user immediately converges to snapshot #2 with 0 extra user calls
+    currentUsd = 93100;
+    currentBtc = 97200;
+    const cron2 = await runCron(env);
+    assert.equal(cron2.snapshotSeq, 2);
+    assert.notEqual(cron2.snapshotId, cron1.snapshotId);
+    const callsAfterCron2 = externalFetchCalls;
+
+    __resetWorkerStateForTests();
+    const resAfterUpdate = await worker.fetch(new Request('https://darayi.example/api/prices'), env, { waitUntil() {} });
+    const bodyAfterUpdate = await resAfterUpdate.json();
+    assert.equal(externalFetchCalls, callsAfterCron2, 'User request after Cron #2 must make 0 external calls');
+    assert.equal(bodyAfterUpdate.snapshotId, cron2.snapshotId);
+    assert.equal(bodyAfterUpdate.snapshotSeq, 2);
+    assert.equal(bodyAfterUpdate.items.usd.price, 93100);
+    assert.equal(bodyAfterUpdate.items.btc.price, 97200);
+    assert.ok(bodyAfterUpdate.updatedAt >= now);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('Server-only price architecture (4, 6 & 7): empty snapshot transparency, strict scheduled-only gate, failure preservation, and /api/history isolation', async () => {
+  __resetWorkerStateForTests();
+  const { env } = createMockCoordinatorAndKvEnv(null);
+
+  let externalFetchCalls = 0;
+  let failUpstreams = false;
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (input) => {
+    externalFetchCalls++;
+    if (failUpstreams) return new Response('{}', { status: 503 });
+    const u = typeof input === 'string' ? input : input?.url || '';
+    if (u === 'https://nerkhara.com/api/v1/latest.json') {
+      const iso = new Date().toISOString();
+      return new Response(JSON.stringify({
+        stale: false,
+        generated_utc: iso,
+        items: [{ id: 'usd', price: 90100, unit: 'IRT', updated_utc: iso }]
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (u === 'https://api.kucoin.com/api/v1/market/allTickers') {
+      const ticker = [];
+      for (let i = 0; i < 16; i++) {
+        const sym = i === 0 ? 'BTC-USDT' : `M${i}-USDT`;
+        ticker.push({ symbol: sym, last: String(94000 + i), changeRate: '0.01', volValue: '750000' });
+      }
+      return new Response(JSON.stringify({ data: { time: Date.now(), ticker } }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    return new Response('{}', { status: 404 });
+  };
+
+  try {
+    // 1. Empty store: GET /api/prices returns transparent empty response with ZERO external calls
+    const emptyRes = await worker.fetch(new Request('https://darayi.example/api/prices'), env, { waitUntil() {} });
+    assert.equal(emptyRes.status, 200);
+    const emptyBody = await emptyRes.json();
+    assert.equal(externalFetchCalls, 0, 'Empty GET /api/prices must make 0 external calls');
+    assert.equal(emptyBody.ok, true);
+    assert.equal(emptyBody.unavailable, true);
+    assert.equal(emptyBody.reason, 'no_snapshot_yet');
+    assert.equal(emptyBody.snapshotStatus, 'empty');
+    assert.equal(emptyBody.stale, true);
+    assert.equal(emptyBody.snapshotId, null);
+    assert.equal(emptyBody.snapshotSeq, 0);
+    assert.equal(emptyBody.updatedAt, 0);
+    assert.equal(emptyBody.checkedAt, 0);
+    assert.equal(emptyBody.ageSec, null);
+    assert.deepEqual(emptyBody.items, {});
+    assert.equal(emptyRes.headers.get('x-darayi-snapshot-status'), 'empty');
+
+    // 2. Direct unscheduled POST /refresh to PriceCoordinator DO is rejected (403) with 0 external calls
+    const stub = env.PRICE_COORDINATOR.get(env.PRICE_COORDINATOR.idFromName('global-price-coordinator-v1'));
+    const unauthRefresh = await stub.fetch('https://price-coordinator.internal/refresh', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ force: true })
+    });
+    assert.equal(unauthRefresh.status, 403);
+    assert.equal(externalFetchCalls, 0, 'Unscheduled DO /refresh must make 0 external calls');
+
+    // 3. worker.scheduled() runs runCron and publishes valid snapshot #1
+    const scheduledPromises = [];
+    worker.scheduled({ cron: '*/5 * * * *' }, env, { waitUntil(p) { scheduledPromises.push(p); } });
+    await Promise.all(scheduledPromises);
+    assert.ok(externalFetchCalls > 0, 'Scheduled Cron must fetch prices from upstreams');
+
+    const resAfterCron = await worker.fetch(new Request('https://darayi.example/api/prices'), env, { waitUntil() {} });
+    const bodyAfterCron = await resAfterCron.json();
+    assert.equal(bodyAfterCron.snapshotStatus, 'fresh');
+    assert.equal(bodyAfterCron.stale, false);
+    assert.equal(bodyAfterCron.items.usd.price, 90100);
+    assert.equal(bodyAfterCron.items.btc.price, 94000);
+    const validSnapId = bodyAfterCron.snapshotId;
+    const validUpdatedAt = bodyAfterCron.updatedAt;
+    const validCheckedAt = bodyAfterCron.checkedAt;
+
+    // 4. Subsequent Cron fails completely -> last valid snapshot MUST be preserved intact!
+    failUpstreams = true;
+    const failedCron = await runCron(env);
+    assert.equal(failedCron.updated.length, 0);
+
+    __resetWorkerStateForTests();
+    const callsBeforeRead = externalFetchCalls;
+    const resAfterFailure = await worker.fetch(new Request('https://darayi.example/api/prices'), env, { waitUntil() {} });
+    const bodyAfterFailure = await resAfterFailure.json();
+    assert.equal(externalFetchCalls, callsBeforeRead, 'Read after failed Cron must make 0 external calls');
+    assert.equal(bodyAfterFailure.snapshotId, validSnapId, 'Failed Cron must preserve snapshotId');
+    assert.equal(bodyAfterFailure.updatedAt, validUpdatedAt, 'Failed Cron must preserve updatedAt');
+    assert.equal(bodyAfterFailure.checkedAt, validCheckedAt, 'Failed Cron must preserve checkedAt');
+    assert.equal(bodyAfterFailure.items.usd.price, 90100, 'Failed Cron must preserve domestic prices');
+    assert.equal(bodyAfterFailure.items.btc.price, 94000, 'Failed Cron must preserve crypto prices');
+
+    // 5. Verify history() does NOT invoke refreshPrices() when live snapshot is empty
+    const workerSrc = fs.readFileSync(new URL('./src/worker.js', import.meta.url), 'utf8');
+    const histIdx = workerSrc.indexOf('export async function history(');
+    const histBody = workerSrc.slice(histIdx, histIdx + 2500);
+    assert.equal(/refreshPrices\s*\(/.test(histBody), false, 'history() must never call refreshPrices()');
+
+    // 6. Verify GET /api/prices route in src/worker.js and server.ts never calls refreshPrices/updateAllPrices
+    const apiPricesIdx = workerSrc.indexOf("if (p === '/api/prices' && m === 'GET')");
+    const apiPricesEnd = workerSrc.indexOf("if (p === '/api/crypto-icons' && m === 'GET')", apiPricesIdx);
+    const apiPricesBlock = workerSrc.slice(apiPricesIdx, apiPricesEnd);
+    assert.equal(/refreshPrices\s*\(/.test(apiPricesBlock), false, 'GET /api/prices in worker.js must never call refreshPrices()');
+
+    const serverSrc = fs.readFileSync(new URL('./server.ts', import.meta.url), 'utf8');
+    const srvPricesIdx = serverSrc.indexOf("app.get('/api/prices'");
+    const srvPricesEnd = serverSrc.indexOf('let cachedRatesArchiveText', srvPricesIdx);
+    const srvPricesBlock = serverSrc.slice(srvPricesIdx, srvPricesEnd);
+    assert.equal(/updateAllPrices\s*\(/.test(srvPricesBlock), false, 'GET /api/prices in server.ts must never call updateAllPrices()');
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
 
 
 
