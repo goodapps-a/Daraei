@@ -4267,9 +4267,9 @@ function formatEnPrice(n, maxDec) {
     return Math.round(n).toLocaleString('en-US', { maximumFractionDigits: 0, minimumFractionDigits: 0 });
   }
   if (typeof maxDec === 'number') {
-    const d = Math.max(0, Math.min(8, maxDec));
+    const d = Math.max(0, Math.min(12, maxDec));
     return n.toLocaleString('en-US', {
-      minimumFractionDigits: (abs % 1 === 0 ? 0 : Math.min(2, d)),
+      minimumFractionDigits: (abs % 1 === 0 ? 0 : (abs < 0.0001 ? 0 : Math.min(2, d))),
       maximumFractionDigits: d
     });
   }
@@ -4287,8 +4287,8 @@ function formatEnPrice(n, maxDec) {
     const d = Math.min(4, Math.max(2, countDecimals(n)));
     return n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: d });
   } else {
-    const naturalDec = Math.min(6, Math.max(2, countDecimals(n)));
-    return n.toLocaleString('en-US', { minimumFractionDigits: Math.min(2, naturalDec), maximumFractionDigits: naturalDec });
+    const naturalDec = Math.min(12, Math.max(2, countDecimals(n)));
+    return n.toLocaleString('en-US', { minimumFractionDigits: abs < 0.0001 ? 0 : Math.min(2, naturalDec), maximumFractionDigits: naturalDec });
   }
 }
 
@@ -4505,7 +4505,8 @@ function spark(a){
     svgTpl = renderSparkFromPoints(a.id, entry.p, entry.r || '1D', true, {
       source: entry.s || 'server-sparks-snapshot',
       chartSource: entry.u || null,
-      isDomestic: isDom
+      isDomestic: isDom,
+      isPrecomputedSpark: true
     });
   }
   if (svgTpl) {
@@ -7717,10 +7718,10 @@ function isConnectionFreshForSmartRefresh() {
   return lastServerReceiveTime > 0 && (now - lastServerReceiveTime < 10000);
 }
 // کلاینت فقط نمایش‌دهنده است: همیشه صرفاً آخرین اسنپ‌شات مرکزی /api/prices را می‌خواند و هرگز درخواست به‌روزرسانی به صرافی‌ها ارسال نمی‌کند
-async function loadPrices(manual=false){if(priceJob)return priceJob;priceJob=(async()=>{try{const j=await api('/api/prices',{cache:manual?'no-cache':'default',signal:AbortSignal.timeout(30000)});lastPriceFetchTime=Date.now();lastServerReceiveTime=Date.now();consecutivePriceFails=0;serverConnected=true;const prevSnapId=lastServerSnapshotId;const nextSnapId=j.snapshotId||null;const nextSparksSnapId=j.sparksSnapshotId||null;lastServerSnapshotId=nextSnapId;lastServerSnapshotSeq=Number(j.snapshotSeq)||0;serverSnapshotStatus=j.snapshotStatus||(j.unavailable?'empty':(j.stale?'stale':'fresh'));serverSnapshotStale=Boolean(j.stale);serverSnapshotUpdatedAt=Number(j.updatedAt||j.checkedAt||0);const r0=applyPrices(j.items||{});let n=r0.n,added=r0.added,sig=r0.sig;const snapshotChanged=Boolean(nextSnapId&&nextSnapId!==prevSnapId);const hasServerSparks=Boolean(serverSparksMap&&Object.keys(serverSparksMap).length>0);if(n){savePriceCache(j.items);if(hasServerSparks&&(added>0||snapshotChanged||manual||!hasFreshPricesLoaded)){applyServerSparks(serverSparksMap,{onlyMissing:false,skipHydrate:true});}hasFreshPricesLoaded=true;if(added)loadCryptoIconsOnce(false);}
-const missingServerSparks=!hasServerSparks||serverSparksUnavailable;
-if((nextSparksSnapId&&nextSparksSnapId!==lastSparksSnapshotId)||(missingServerSparks&&!sparksJob)){loadSparks(manual||missingServerSparks);}
-state.lastSync=serverSnapshotUpdatedAt?new Date(serverSnapshotUpdatedAt*1000).toISOString():state.lastSync;window.feedStatus=j.feeds||{};evaluateAlerts();if(added){renderAll();}else if(snapshotChanged||sig!==lastPriceSig||manual){softRender();if($('#portfolio')?.classList.contains('active'))renderPortfolio();}lastPriceSig=sig;snapshot();updateTrust();if(!splashPending&&!statusIntroTriggered)triggerServerStatusIntro();hydrateSparks(added>0||snapshotChanged||manual);if(manual){if(j.unavailable||!n)toast('هنوز اسنپ‌شات قیمتی از سرور منتشر نشده است.');else if(j.stale)toast('آخرین قیمت‌های ذخیره‌شده سرور دریافت شدند (دادهٔ قدیمی).');else toast('آخرین قیمت‌های منتشرشده سرور دریافت شدند.');}return n>0}catch(e){consecutivePriceFails++;const recentHttp=Boolean(lastServerReceiveTime>0&&Date.now()-lastServerReceiveTime<45000);if(navigator.onLine===false){serverConnected=false;}else if(serverConnected===true){if(consecutivePriceFails>=3&&!recentHttp){serverConnected=false;}else if(consecutivePriceFails===1&&!manual){setTimeout(()=>{if(!document.hidden)loadPrices(false);},2500);}}else{if(consecutivePriceFails>=2||manual){serverConnected=false;}else{setTimeout(()=>{if(!document.hidden)loadPrices(false);},2000);}}if($('#syncStatus'))$('#syncStatus').textContent='دریافت ناموفق؛ '+(e.message==='no_api'?'سایت باید روی Worker باز شود.':e.message);updateTrust();if(!splashPending&&!statusIntroTriggered&&serverConnected!==null)triggerServerStatusIntro();hydrateSparks();if(manual)toast('قیمت تازه دریافت نشد؛ آخرین داده با زمان خودش نمایش داده می‌شود.');return false}finally{priceJob=null}})();return priceJob;}
+async function loadPrices(manual=false){if(priceJob)return priceJob;priceJob=(async()=>{try{const j=await api('/api/prices',{cache:'no-cache',signal:AbortSignal.timeout(30000)});lastPriceFetchTime=Date.now();lastServerReceiveTime=Date.now();consecutivePriceFails=0;serverConnected=true;const prevSnapId=lastServerSnapshotId;const nextSnapId=j.snapshotId||null;const nextSparksSnapId=j.sparksSnapshotId||null;lastServerSnapshotId=nextSnapId;lastServerSnapshotSeq=Number(j.snapshotSeq)||0;serverSnapshotStatus=j.snapshotStatus||(j.unavailable?'empty':(j.stale?'stale':'fresh'));serverSnapshotStale=Boolean(j.stale);serverSnapshotUpdatedAt=Number(j.updatedAt||j.checkedAt||0);const r0=applyPrices(j.items||{});let n=r0.n,added=r0.added,sig=r0.sig;const snapshotChanged=Boolean(nextSnapId&&nextSnapId!==prevSnapId);const hasServerSparks=Boolean(serverSparksMap&&Object.keys(serverSparksMap).length>0);const prevFreshLoaded=hasFreshPricesLoaded;const needsSparkSync=added>0||snapshotChanged||sig!==lastPriceSig||manual||!prevFreshLoaded;if(n){savePriceCache(j.items);if(hasServerSparks&&needsSparkSync){applyServerSparks(serverSparksMap,{onlyMissing:false,skipHydrate:true});}hasFreshPricesLoaded=true;if(added)loadCryptoIconsOnce(false);}
+const missingServerSparks=!hasServerSparks||serverSparksUnavailable||hasMissingVisibleSparks();
+if((nextSparksSnapId&&nextSparksSnapId!==lastSparksSnapshotId)||(missingServerSparks&&!sparksJob)){loadSparks(true);}
+state.lastSync=serverSnapshotUpdatedAt?new Date(serverSnapshotUpdatedAt*1000).toISOString():state.lastSync;window.feedStatus=j.feeds||{};evaluateAlerts();if(added){renderAll();}else if(snapshotChanged||sig!==lastPriceSig||manual){softRender();if($('#portfolio')?.classList.contains('active'))renderPortfolio();}lastPriceSig=sig;snapshot();updateTrust();if(!splashPending&&!statusIntroTriggered)triggerServerStatusIntro();hydrateSparks(needsSparkSync);if(manual){if(j.unavailable||!n)toast('هنوز اسنپ‌شات قیمتی از سرور منتشر نشده است.');else if(j.stale)toast('آخرین قیمت‌های ذخیره‌شده سرور دریافت شدند (دادهٔ قدیمی).');else toast('آخرین قیمت‌های منتشرشده سرور دریافت شدند.');}return n>0}catch(e){consecutivePriceFails++;const recentHttp=Boolean(lastServerReceiveTime>0&&Date.now()-lastServerReceiveTime<45000);if(navigator.onLine===false){serverConnected=false;}else if(serverConnected===true){if(consecutivePriceFails>=3&&!recentHttp){serverConnected=false;}else if(consecutivePriceFails===1&&!manual){setTimeout(()=>{if(!document.hidden)loadPrices(false);},2500);}}else{if(consecutivePriceFails>=2||manual){serverConnected=false;}else{setTimeout(()=>{if(!document.hidden)loadPrices(false);},2000);}}if($('#syncStatus'))$('#syncStatus').textContent='دریافت ناموفق؛ '+(e.message==='no_api'?'سایت باید روی Worker باز شود.':e.message);updateTrust();if(!splashPending&&!statusIntroTriggered&&serverConnected!==null)triggerServerStatusIntro();hydrateSparks();if(manual)toast('قیمت تازه دریافت نشد؛ آخرین داده با زمان خودش نمایش داده می‌شود.');return false}finally{priceJob=null}})();return priceJob;}
 let syncCryptoActive = false;
 async function syncCrypto(){
   const buttons=[$('#syncNow'),$('#refreshBtn')].filter(Boolean);
@@ -7788,14 +7789,14 @@ function paintLivePrices(){
 // تمام قیمت‌ها از جمله تتر (USDT/IRT) صرفاً از اسنپ‌شات مرکزی سرور (/api/prices) دریافت می‌شوند؛ مرورگر هرگز مستقیماً به صرافی‌ها متصل نمی‌شود.
 let chartReq=0;const RANGE_LABEL={'1H':'۱ ساعت اخیر','1D':'۲۴ ساعت اخیر','3D':'۳ روز اخیر','1W':'۱ هفته اخیر','1M':'۱ ماه اخیر','1Y':'۱ سال اخیر'};
 const CLIENT_RANGES={'1H':3600,'1D':86400,'3D':259200,'1W':604800,'1M':2592000,'1Y':31536000};
-function validateDomesticArchivePoints(deduped, range, now, span, refPrice) {
-  const cacheSkewGrace = (range === '1H' || range === '1D') ? 120 : 0;
+function validateDomesticArchivePoints(deduped, range, now, span, refPrice, extraSkewSec = 0) {
+  const cacheSkewGrace = (range === '1H' || range === '1D') ? (120 + (Number(extraSkewSec) > 0 ? Number(extraSkewSec) : 0)) : 0;
   const minTs = now - span - cacheSkewGrace;
   const maxTs = now + (range === '1H' || range === '1D' ? 60 : 3600);
   const pts = deduped.filter(p => p[0] >= minTs && p[0] <= maxTs);
   return pts.length >= 2 ? pts : [];
 }
-function validateClientHistory(rawPoints, range, a) {
+function validateClientHistory(rawPoints, range, a, opts = null) {
   const span = CLIENT_RANGES[range];
   if (!span || !Array.isArray(rawPoints) || rawPoints.length < 2) return [];
   const now = Math.floor(Date.now() / 1000);
@@ -7824,8 +7825,9 @@ function validateClientHistory(rawPoints, range, a) {
   }
   if (deduped.length < 2) return [];
 
-  const minRatio = isDomestic ? 0.25 : 0.05;
-  const maxRatio = isDomestic ? 4.0 : 20.0;
+  const isDomIntraday = isDomestic && (range === '1H' || range === '1D');
+  const minRatio = isDomIntraday ? 0.70 : (isDomestic ? 0.25 : 0.05);
+  const maxRatio = isDomIntraday ? 1.43 : (isDomestic ? 4.0 : 20.0);
   const ratioFiltered = [deduped[0]];
   for (let i = 1; i < deduped.length; i++) {
     const prev = ratioFiltered[ratioFiltered.length - 1][1];
@@ -7856,7 +7858,7 @@ function validateClientHistory(rawPoints, range, a) {
 
   const refPrice = (a && a.price > 0) ? a.price : 0;
   if (isDomestic) {
-    return validateDomesticArchivePoints(filtered, range, now, span, refPrice);
+    return validateDomesticArchivePoints(filtered, range, now, span, refPrice, opts?.precomputedSpark ? 1680 : 0);
   }
 
   const isIntraday = range === '1H' || range === '1D';
@@ -7994,9 +7996,6 @@ function drawDetail(){
   const end=cap?.lastElementChild;
   if(end)end.textContent=formatAxisTime(pts.at(-1)[0],range,isDomestic);
   renderDetailSourceMeta(a,range,pts,detailState.meta||null);
-  if(range==='1D'){
-    renderSparkFromPoints(a.id,detailState.points,'1D',false,detailState.meta||null);
-  }
 }
 const histories=new Map(),historyBusy=new Map();
 async function getHistory(id,range='1D'){
@@ -8047,12 +8046,13 @@ async function getHistory(id,range='1D'){
 }
 function withCurrent(points, a, range = '1D', meta = null) {
   if (!Array.isArray(points) || points.length < 2) return [];
-  const valid = validateClientHistory(points, range, a);
+  const valid = validateClientHistory(points, range, a, { precomputedSpark: Boolean(meta?.isPrecomputedSpark) });
   if (valid.length < 2) return [];
   const span = CLIENT_RANGES[range] || 86400;
   const nowSec = Math.floor(Date.now() / 1000);
   const refTs = a ? Math.floor(Number(a.sourceTimestamp || a.updatedAt || 0)) : 0;
-  if (!a || !(a.price > 0) || !(refTs > 1500000000) || refTs < nowSec - span || refTs > nowSec + 300) return valid;
+  const rawLiveTag = String(a?.source || a?.src || '').trim().toLowerCase();
+  if (!a || !(a.price > 0) || rawLiveTag === 'cache' || rawLiveTag === 'نمونه' || !(refTs > 1500000000) || refTs < nowSec - span || refTs > nowSec + 300) return valid;
   const last = valid.at(-1);
   if (!(last && last[1] > 0)) return valid;
   const chartSrc = resolveChartCanonicalSource(meta);
@@ -8065,7 +8065,8 @@ function withCurrent(points, a, range = '1D', meta = null) {
     } else {
       const ratio = a.price / last[1];
       const isDom = isDomesticMarketAsset(a, meta);
-      if (isDom ? (ratio < 0.25 || ratio > 4.0) : (ratio < 0.05 || ratio > 20.0)) return valid;
+      const isDomIntraday = isDom && (range === '1H' || range === '1D');
+      if (isDomIntraday ? (ratio < 0.70 || ratio > 1.43) : (isDom ? (ratio < 0.25 || ratio > 4.0) : (ratio < 0.05 || ratio > 20.0))) return valid;
     }
   } else {
     // داده‌های قدیمی بدون برچسب منبع یا منبع نامشخص: تنها تغییر پیوسته تا ۱.۵٪ مجاز است و پرش بین منابع رد می‌شود
@@ -8080,6 +8081,20 @@ function withCurrent(points, a, range = '1D', meta = null) {
   }
   return valid;
 }
+function hasMissingVisibleSparks() {
+  if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') return false;
+  let missing = false;
+  document.querySelectorAll('[data-spark]').forEach(el => {
+    if (missing) return;
+    const id = el.dataset?.spark;
+    if (!id) return;
+    const curA = typeof asset === 'function' ? asset(id) : null;
+    if (curA && Number(curA.price) > 0 && !(serverSparksMap && Array.isArray(serverSparksMap[id]?.p) && serverSparksMap[id].p.length >= 2)) {
+      missing = true;
+    }
+  });
+  return missing;
+}
 // نمایش کاملاً ویترینی نمودارهای کوچک: دریافت یک‌جا از اسنپ‌شات پیش‌ساخته‌شده سرور (/api/sparks) بدون ارسال هیچ درخواستی هنگام اسکرول
 function applyServerSparks(sparksMap, opts = {}) {
   if (!sparksMap || typeof sparksMap !== 'object') return 0;
@@ -8093,7 +8108,8 @@ function applyServerSparks(sparksMap, opts = {}) {
     const svg = renderSparkFromPoints(id, entry.p, usedRange, true, {
       source: entry.s || 'server-sparks-snapshot',
       chartSource: entry.u || null,
-      isDomestic: isDom
+      isDomestic: isDom,
+      isPrecomputedSpark: true
     });
     if (svg) built++;
   }
@@ -8108,19 +8124,29 @@ async function loadSparks(manual = false) {
   }
   sparksJob = (async () => {
     try {
-      const j = await api('/api/sparks', { cache: manual ? 'no-cache' : 'default', signal: AbortSignal.timeout(20000) });
+      const j = await api('/api/sparks', { cache: 'no-cache', signal: AbortSignal.timeout(20000) });
       lastSparksLoadedAt = Date.now();
       serverSparksLoadedOnce = true;
       serverSparksStatus = j?.snapshotStatus || (j?.unavailable ? 'empty' : (j?.stale ? 'stale' : 'fresh'));
       serverSparksStale = Boolean(j?.stale);
       const incoming = (j && j.sparks && typeof j.sparks === 'object') ? j.sparks : null;
       const incomingCount = incoming ? Object.keys(incoming).length : 0;
+      const isIncomplete = Boolean(j?.incomplete);
       serverSparksUnavailable = Boolean(j?.unavailable || incomingCount === 0);
       if (incoming && incomingCount > 0) {
-        serverSparksMap = incoming;
+        serverSparksMap = (isIncomplete && serverSparksMap && typeof serverSparksMap === 'object')
+          ? { ...serverSparksMap, ...incoming }
+          : incoming;
         if (j.snapshotId) lastSparksSnapshotId = j.snapshotId;
         applyServerSparks(serverSparksMap);
-        sparksRetryCount = 0;
+        const needsMore = isIncomplete || hasMissingVisibleSparks();
+        if (needsMore && sparksRetryCount < 6 && typeof document !== 'undefined' && !document.hidden) {
+          const delayMs = Math.min(12000, 1500 * Math.pow(1.6, sparksRetryCount));
+          sparksRetryCount++;
+          sparksRetryTimer = setTimeout(() => { sparksRetryTimer = 0; loadSparks(true); }, delayMs);
+        } else if (!needsMore) {
+          sparksRetryCount = 0;
+        }
       } else {
         serverSparksMap = serverSparksMap || {};
         hydrateSparks();
@@ -8225,7 +8251,7 @@ function hydrateSparks(forceUpdate = false){
       const entry=serverSparksMap[id];
       const curA=asset(id);
       const isDom=entry.s==='d1_intraday'||Boolean(curA&&curA.id!=='usdt'&&curA.cat!=='crypto');
-      svgTpl=renderSparkFromPoints(id,entry.p,entry.r||'1D',true,{source:entry.s||'server-sparks-snapshot',chartSource:entry.u||null,isDomestic:isDom});
+      svgTpl=renderSparkFromPoints(id,entry.p,entry.r||'1D',true,{source:entry.s||'server-sparks-snapshot',chartSource:entry.u||null,isDomestic:isDom,isPrecomputedSpark:true});
     }
     if(svgTpl){
       if(forceUpdate||!el.querySelector('svg')||el.dataset.sparkState!=='ready'){

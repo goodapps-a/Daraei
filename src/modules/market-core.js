@@ -754,11 +754,12 @@ export function isArchiveAnchorCompatible(anchorSource, seriesSource, anchorLast
   const aSrc = normalizeHistorySourceTag(anchorSource);
   const sSrc = normalizeHistorySourceTag(seriesSource);
   if (!aSrc) return false;
-  if (sSrc) return aSrc === sSrc;
   const aP = Number(anchorLastPrice);
   const sP = Number(seriesFirstPrice);
   if (!(aP > 0) || !(sP > 0)) return false;
-  return Math.abs(aP - sP) / sP <= maxLegacyBridgeDiff;
+  const relDiff = Math.abs(aP - sP) / sP;
+  if (sSrc) return aSrc === sSrc && relDiff <= 0.20;
+  return relDiff <= maxLegacyBridgeDiff;
 }
 
 

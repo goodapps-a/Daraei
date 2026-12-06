@@ -2519,7 +2519,7 @@ export const getSparks = async (env, opts = {}) => {
   return inMemorySparks || emptySparksSnapshot();
 };
 
-export function publicSparks(snap, env = null, nowOverride = null) {
+export function publicSparks(snap, env = null, nowOverride = null, opts = {}) {
   const t = Number.isFinite(nowOverride) ? Math.floor(nowOverride) : nowS();
   const normalized = normalizeSparksSnapshotMeta(snap);
   const count = Object.keys(normalized.sparks || {}).length;
@@ -2532,6 +2532,12 @@ export function publicSparks(snap, env = null, nowOverride = null) {
     : (ageSec === null || ageSec > staleAfterSec ? 'stale' : 'fresh');
   const stale = snapshotStatus !== 'fresh';
   const unavailable = count === 0;
+  const expectedCount = Number(opts?.expectedCount) || 0;
+  const missingDomestic = Boolean(opts?.missingDomestic);
+  const incomplete = count > 0 && (
+    missingDomestic ||
+    (expectedCount > 0 && count < expectedCount - Math.max(5, Math.floor(expectedCount * 0.05)))
+  );
   return {
     ok: true,
     version: SPARKS_SNAPSHOT_VERSION,
@@ -2544,6 +2550,8 @@ export function publicSparks(snap, env = null, nowOverride = null) {
     staleAfterSec,
     snapshotStatus,
     unavailable,
+    incomplete,
+    ...(expectedCount > 0 ? { expectedCount } : {}),
     ...(unavailable ? { reason: 'no_sparks_snapshot_yet' } : {}),
     source: 'server-sparks-snapshot',
     count,
@@ -2552,15 +2560,16 @@ export function publicSparks(snap, env = null, nowOverride = null) {
 }
 
 function buildPublicSparksResponse(sparksObj, env, now = nowS(), extraHeaders = {}, options = {}) {
-  const out = publicSparks(sparksObj || emptySparksSnapshot(), env, now);
+  const out = publicSparks(sparksObj || emptySparksSnapshot(), env, now, options);
   const count = Number(out.count) || 0;
   const staleLimit = getSnapshotStaleS(env);
   const snapCheckedAt = Number(out.checkedAt || out.updatedAt || 0);
   const snapAge = (count > 0 && snapCheckedAt > 0) ? Math.max(0, now - snapCheckedAt) : staleLimit;
   const isFreshEnough = count > 0 && !out.stale && snapCheckedAt > 0 && snapAge <= staleLimit;
-  const remainingTtl = isFreshEnough
+  const baseTtl = isFreshEnough
     ? Math.max(1, Math.min(SPARKS_EDGE_CACHE_MAX_TTL_S, Math.max(1, staleLimit - snapAge)))
     : 0;
+  const remainingTtl = out.incomplete ? Math.min(5, baseTtl || 5) : baseTtl;
   const forceNoStore = Boolean(options && options.noStore);
   const etag = out.snapshotId ? `"${out.snapshotId}"` : '"sparks-empty"';
   const snapshotHeaders = {
@@ -2572,7 +2581,7 @@ function buildPublicSparksResponse(sparksObj, env, now = nowS(), extraHeaders = 
     'x-darayi-sparks-status': String(out.snapshotStatus || 'empty')
   };
 
-  if (forceNoStore || !isFreshEnough) {
+  if (forceNoStore || !isFreshEnough || out.incomplete) {
     return {
       out,
       cacheable: false,
@@ -4364,7 +4373,7 @@ async function archiveHistory(id, range, liveItem = null, env = null) {
             if (!startTs) continue;
             const openVal = Number(rec.open) > 0 ? preservePricePrecision(Number(rec.open) / div) : 0;
             const closeVal = Number(rec.close) > 0 ? preservePricePrecision(Number(rec.close) / div) : 0;
-            if (startTs <= windowStart && (closeVal > 0 || openVal > 0)) {
+            if (startTs >= windowStart - 2 * 86400 && startTs <= windowStart && (closeVal > 0 || openVal > 0)) {
               prevCloseForWindow = closeVal || openVal;
             }
             if (openVal > 0 && startTs >= windowStart && startTs < upperBoundTs) {
@@ -4400,13 +4409,17 @@ async function archiveHistory(id, range, liveItem = null, env = null) {
             const v = preservePricePrecision(row[1]);
             if (!/^\d{4}-\d{2}-\d{2}$/.test(dStr) || !(v > 0)) continue;
             const ts = Math.floor(Date.parse(`${dStr}T12:00:00Z`) / 1000);
-            if (ts <= windowStart + 43200) bestVal = v;
+            if (ts >= windowStart - 2 * 86400 && ts <= windowStart + 43200) bestVal = v;
             if (ts >= windowStart && ts <= now && ts < upperBoundTs) {
               ptsOut.push([ts, v]);
             }
           }
           if (bestVal > 0 && windowStart < upperBoundTs) {
-            ptsOut.unshift([windowStart, bestVal]);
+            if (ptsOut.length && ptsOut[0][1] === bestVal) {
+              ptsOut[0] = [windowStart, bestVal];
+            } else if (!ptsOut.length || ptsOut[0][0] > windowStart + 3600) {
+              ptsOut.unshift([windowStart, bestVal]);
+            }
           }
         }
         return ptsOut;
@@ -4676,7 +4689,7 @@ async function wallexHistory(symbol, range, refPrice = 0) {
           });
         }
       }
-      return validateHistoryPoints(clean.length >= 2 ? clean : deduped, range, now, true, refPrice, true);
+      return validateHistoryPoints(clean.length >= 2 ? clean : deduped, range, now, true, refPrice, false);
     }
   } catch {}
   return [];
@@ -4777,7 +4790,7 @@ export async function history(env, url, ctx = null) {
             const saved = await loadUsdtHistoryCache(env, usdtCacheKey);
             const maxAge = 21600;
             if (saved && Array.isArray(saved.points) && saved.points.length >= 2 && (t - (saved.t || 0) <= maxAge)) {
-              pts = validateHistoryPoints(saved.points, range, t, true, refP, true, liveRefTs);
+              pts = validateHistoryPoints(saved.points, range, t, true, refP, false, liveRefTs);
               srcUsed = 'wallex_cache';
             }
           } catch {}
@@ -5123,6 +5136,9 @@ export async function buildAndPersistServerSparks(env, pricesSnap, now = nowS(),
           s: 'd1_intraday',
           ...(consistent.canonicalSource ? { u: consistent.canonicalSource } : {})
         };
+        if (rangeUsed === '1D' && merged[0][0] > now - SPARK_WINDOW_SEC + 7200 && curPrice > 0 && !opts.skipSparksBackfill) {
+          sparseDomArchiveBackfill.push(id);
+        }
       } else if (curPrice > 0 && !opts.skipSparksBackfill) {
         sparseDomArchiveBackfill.push(id);
       }
@@ -5143,6 +5159,9 @@ export async function buildAndPersistServerSparks(env, pricesSnap, now = nowS(),
           s: nextSparks[id]?.s || 'rolling',
           ...(consistent.canonicalSource ? { u: consistent.canonicalSource } : {})
         };
+        if ((nextSparks[id].r === '1D') && merged[0][0] > now - SPARK_WINDOW_SEC + 7200 && curPrice > 0 && !opts.skipSparksBackfill) {
+          sparseDomArchiveBackfill.push(id);
+        }
       } else if (curPrice > 0 && !opts.skipSparksBackfill) {
         sparseDomArchiveBackfill.push(id);
       }
@@ -5168,7 +5187,7 @@ export async function buildAndPersistServerSparks(env, pricesSnap, now = nowS(),
         if (!item || !(Number(item.price) > 0)) return;
         const archRes = await archiveHistory(id, '1D', item, env);
         const pts = downsampleSparkPoints(archRes?.points || [], SPARK_MAX_POINTS);
-        if (pts.length >= 2) {
+        if (pts.length >= 2 && (!nextSparks[id] || pts[0][0] <= (nextSparks[id]?.p?.[0]?.[0] || Infinity) - 1800 || (nextSparks[id]?.p?.length || 0) < 2)) {
           nextSparks[id] = {
             r: '1D',
             p: pts,
@@ -6358,10 +6377,19 @@ async function route(req, env, url, ctx) {
     }
 
     const responseNow = nowS();
-    const canonicalBuilt = buildPublicSparksResponse(sparksSnap, env, responseNow, {}, { noStore: bypassLocalCache });
+    const pricedItems = Object.entries(inMemoryPrices?.items || {}).filter(([, it]) => it && Number(it.price) > 0);
+    const missingDomestic = ALL_DOMESTIC_IDS.some((did) => {
+      const it = inMemoryPrices?.items?.[did];
+      return it && Number(it.price) > 0 && !(sparksSnap?.sparks?.[did]?.p?.length >= 2);
+    });
+    const canonicalBuilt = buildPublicSparksResponse(sparksSnap, env, responseNow, {}, {
+      noStore: bypassLocalCache,
+      expectedCount: pricedItems.length,
+      missingDomestic
+    });
     if (canonicalBuilt.cacheable && edgeCache && Object.keys(canonicalBuilt.out.sparks || {}).length > 0) {
       const cacheSnapshot = bypassLocalCache
-        ? buildPublicSparksResponse(sparksSnap, env, responseNow).response
+        ? buildPublicSparksResponse(sparksSnap, env, responseNow, {}, { expectedCount: pricedItems.length, missingDomestic }).response
         : canonicalBuilt.response.clone();
       if (ctx && typeof ctx.waitUntil === 'function') {
         try { ctx.waitUntil(edgeCache.put(SPARKS_EDGE_CACHE_KEY, cacheSnapshot)); } catch {}

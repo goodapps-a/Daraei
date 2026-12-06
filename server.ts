@@ -1106,6 +1106,9 @@ async function updateServerSparks(items: Record<string, any>, nowSec: number, ma
           s: 'd1_intraday',
           ...(consistent.canonicalSource ? { u: consistent.canonicalSource } : {})
         };
+        if (rangeUsed === '1D' && merged[0][0] > nowSec - SPARK_WINDOW_SEC + 7200 && curPrice > 0 && nowSec >= (sparkBackfillCooldownUntil.get(`dom:${id}`) || 0)) {
+          sparseDomArchiveBackfill.push(id);
+        }
       } else if (curPrice > 0) {
         sparseDomArchiveBackfill.push(id);
       }
@@ -1126,6 +1129,9 @@ async function updateServerSparks(items: Record<string, any>, nowSec: number, ma
           s: nextSparks[id]?.s || 'rolling',
           ...(consistent.canonicalSource ? { u: consistent.canonicalSource } : {})
         };
+        if ((nextSparks[id].r === '1D') && merged[0][0] > nowSec - SPARK_WINDOW_SEC + 7200 && curPrice > 0 && nowSec >= (sparkBackfillCooldownUntil.get(`dom:${id}`) || 0)) {
+          sparseDomArchiveBackfill.push(id);
+        }
       } else if (curPrice > 0) {
         sparseDomArchiveBackfill.push(id);
       }
@@ -1143,13 +1149,15 @@ async function updateServerSparks(items: Record<string, any>, nowSec: number, ma
         if (!item || !(Number(item.price) > 0)) return;
         const archRes = await archiveHistory(id, '1D', item);
         const pts = downsampleSparkPoints(archRes?.points || [], SPARK_MAX_POINTS);
-        if (pts.length >= 2) {
+        if (pts.length >= 2 && (!nextSparks[id] || pts[0][0] <= (nextSparks[id]?.p?.[0]?.[0] || Infinity) - 1800 || (nextSparks[id]?.p?.length || 0) < 2)) {
           nextSparks[id] = {
             r: '1D',
             p: pts,
             s: archRes.source || 'd1_intraday',
             ...(archRes.chartSource ? { u: archRes.chartSource } : {})
           };
+        } else {
+          sparkBackfillCooldownUntil.set(`dom:${id}`, nowSec + 600);
         }
       }));
     }
@@ -1483,6 +1491,18 @@ app.get('/api/sparks', (req, res) => {
   const t = Math.floor(Date.now() / 1000);
   const normalized = normalizeSparksSnapshotMeta(cachedSparks);
   const count = Object.keys(normalized.sparks || {}).length;
+  const itemsMap: Record<string, any> = (cachedPrices?.items as Record<string, any>) || {};
+  const sparksMap: Record<string, any> = (normalized.sparks as Record<string, any>) || {};
+  const pricedCount = Object.values(itemsMap).filter((it) => it && Number(it.price) > 0).length;
+  const missingDomestic = ALL_DOMESTIC_IDS.some((did) => {
+    const it = itemsMap[did];
+    return it && Number(it.price) > 0 && !(sparksMap[did]?.p?.length >= 2);
+  });
+  const incomplete = count > 0 && (
+    Boolean(isWarmingSparks) ||
+    missingDomestic ||
+    (pricedCount > 0 && count < pricedCount - Math.max(5, Math.floor(pricedCount * 0.05)))
+  );
   const checkedAt = count > 0 ? normalized.checkedAt : 0;
   const updatedAt = count > 0 ? normalized.updatedAt : 0;
   const ageSec = (count > 0 && checkedAt > 0) ? Math.max(0, t - checkedAt) : null;
@@ -1499,7 +1519,7 @@ app.get('/api/sparks', (req, res) => {
   res.setHeader('X-Darayi-Sparks-At', String(checkedAt));
   res.setHeader('X-Darayi-Sparks-Status', snapshotStatus);
 
-  if (bypassLocalCache || stale || unavailable) {
+  if (bypassLocalCache || stale || unavailable || incomplete) {
     res.setHeader('Cache-Control', 'no-store, no-cache, private, must-revalidate');
     res.setHeader('CDN-Cache-Control', 'no-store');
   } else {
@@ -1526,6 +1546,8 @@ app.get('/api/sparks', (req, res) => {
     staleAfterSec: PREVIEW_SNAPSHOT_STALE_S,
     snapshotStatus,
     unavailable,
+    incomplete,
+    ...(pricedCount > 0 ? { expectedCount: pricedCount } : {}),
     ...(unavailable ? { reason: 'no_sparks_snapshot_yet' } : {}),
     source: 'server-sparks-snapshot',
     count,
@@ -1753,7 +1775,7 @@ async function archiveHistory(id: string, range: string, liveItem: any = null): 
             if (!startTs) continue;
             const openVal = Number(rec.open) > 0 ? preservePricePrecision(Number(rec.open) / div) : 0;
             const closeVal = Number(rec.close) > 0 ? preservePricePrecision(Number(rec.close) / div) : 0;
-            if (startTs <= windowStart && (closeVal > 0 || openVal > 0)) {
+            if (startTs >= windowStart - 2 * 86400 && startTs <= windowStart && (closeVal > 0 || openVal > 0)) {
               prevCloseForWindow = closeVal || openVal;
             }
             if (openVal > 0 && startTs >= windowStart && startTs < upperBoundTs) {
@@ -1789,13 +1811,17 @@ async function archiveHistory(id: string, range: string, liveItem: any = null): 
             const v = preservePricePrecision(row[1]);
             if (!/^\d{4}-\d{2}-\d{2}$/.test(dStr) || !(v > 0)) continue;
             const ts = Math.floor(Date.parse(`${dStr}T12:00:00Z`) / 1000);
-            if (ts <= windowStart + 43200) bestVal = v;
+            if (ts >= windowStart - 2 * 86400 && ts <= windowStart + 43200) bestVal = v;
             if (ts >= windowStart && ts <= now && ts < upperBoundTs) {
               ptsOut.push([ts, v]);
             }
           }
           if (bestVal > 0 && windowStart < upperBoundTs) {
-            ptsOut.unshift([windowStart, bestVal]);
+            if (ptsOut.length && ptsOut[0][1] === bestVal) {
+              ptsOut[0] = [windowStart, bestVal];
+            } else if (!ptsOut.length || ptsOut[0][0] > windowStart + 3600) {
+              ptsOut.unshift([windowStart, bestVal]);
+            }
           }
         }
         return ptsOut;
@@ -2035,7 +2061,7 @@ async function wallexHistory(symbol: string, range: string, refPrice = 0): Promi
           });
         }
       }
-      return validateHistoryPoints(clean.length >= 2 ? clean : deduped, range, now, true, refPrice, true);
+      return validateHistoryPoints(clean.length >= 2 ? clean : deduped, range, now, true, refPrice, false);
     }
   } catch {}
   return [];
