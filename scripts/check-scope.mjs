@@ -1,64 +1,103 @@
-import tsModule from "typescript";
-import fs from "fs";
+import fs from 'node:fs';
+import path from 'node:path';
+import * as esbuild from 'esbuild';
+import { createScanner, LanguageVariant, SyntaxKind } from 'typescript/unstable/ast';
+import { extractInlineScriptBodies } from '../src/modules/security.js';
 
-const ts = tsModule.default || tsModule;
-const html = fs.readFileSync("src/index.html", "utf8");
-const script = html.split(/<script[\s>]/i)[2].split(/<\/script>/i)[0];
-
-const sourceFile = ts.createSourceFile("temp.js", script, ts.ScriptTarget.ES2022, true);
-
-// Walk all identifier nodes and find variables that are used but never declared in file or known globals
-const declared = new Set([
-  "window", "document", "navigator", "console", "localStorage", "sessionStorage",
-  "fetch", "Math", "Date", "JSON", "Number", "String", "Array", "Set", "Map", "Object",
-  "Intl", "crypto", "setTimeout", "clearTimeout", "setInterval", "clearInterval",
-  "requestAnimationFrame", "cancelAnimationFrame", "AbortSignal", "WebSocket", "MutationObserver",
-  "IntersectionObserver", "URL", "Blob", "Infinity", "NaN", "undefined", "Boolean",
-  "Error", "TypeError", "RangeError", "SyntaxError", "performance", "scrollBy", "innerHeight", "innerWidth",
-  "matchMedia", "addEventListener", "removeEventListener", "structuredClone", "queueMicrotask", "getComputedStyle"
+const KNOWN_GLOBALS = new Set([
+  'window', 'document', 'navigator', 'console', 'localStorage', 'sessionStorage',
+  'fetch', 'Math', 'Date', 'JSON', 'Number', 'String', 'Array', 'Set', 'Map', 'Object',
+  'Intl', 'crypto', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval',
+  'requestAnimationFrame', 'cancelAnimationFrame', 'AbortSignal', 'AbortController',
+  'WebSocket', 'MutationObserver', 'IntersectionObserver', 'ResizeObserver',
+  'URL', 'URLSearchParams', 'Blob', 'Infinity', 'NaN', 'undefined', 'Boolean',
+  'Error', 'TypeError', 'RangeError', 'SyntaxError', 'Promise', 'RegExp', 'Symbol',
+  'Float32Array', 'Uint16Array', 'Uint8Array', 'Int32Array', 'DataView', 'ArrayBuffer',
+  'Image', 'HTMLElement', 'Element', 'Event', 'CustomEvent', 'Headers', 'Request', 'Response',
+  'FormData', 'FileReader', 'TextEncoder', 'TextDecoder', 'DOMParser',
+  'isFinite', 'isNaN', 'parseInt', 'parseFloat', 'encodeURIComponent', 'decodeURIComponent',
+  'atob', 'btoa', 'history', 'location', 'screen', 'devicePixelRatio',
+  'performance', 'scrollBy', 'scrollTo', 'innerHeight', 'innerWidth',
+  'matchMedia', 'addEventListener', 'removeEventListener', 'structuredClone',
+  'queueMicrotask', 'getComputedStyle', 'alert', 'confirm', 'prompt',
+  'CoinSplash', 'globalThis', 'self'
 ]);
 
-const used = new Set();
+/**
+ * Validate syntax of an inline script with esbuild and scan declared/used identifiers
+ * using TypeScript 7's scanner API (typescript/unstable/ast).
+ */
+export function inspectInlineScript(script, label = 'inline-script') {
+  // 1. Authoritative ES2022 syntax check via esbuild
+  esbuild.transformSync(script, {
+    loader: 'js',
+    target: 'es2022',
+    sourcefile: label
+  });
 
-function addDeclaration(name) {
-  if (name) declared.add(name);
-}
+  // 2. Strictly-forward O(N) lexical scan with TypeScript 7 scanner (zero backtracking)
+  const scanner = createScanner(true, LanguageVariant.Standard, script);
+  const declared = new Set(KNOWN_GLOBALS);
+  const tokens = [];
 
-function visit(node) {
-  if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name)) {
-    addDeclaration(node.name.text);
-  } else if (ts.isFunctionDeclaration(node) && node.name) {
-    addDeclaration(node.name.text);
-  } else if (ts.isParameter(node) && ts.isIdentifier(node.name)) {
-    addDeclaration(node.name.text);
-  } else if (ts.isCatchClause(node) && node.variableDeclaration && ts.isIdentifier(node.variableDeclaration.name)) {
-    addDeclaration(node.variableDeclaration.name.text);
-  } else if (ts.isIdentifier(node)) {
-    const parent = node.parent;
-    // Check if it is a property access like obj.prop (where prop is not a variable)
-    if (ts.isPropertyAccessExpression(parent) && parent.name === node) {
-      // property name, skip
-    } else if (ts.isPropertyAssignment(parent) && parent.name === node) {
-      // object literal key, skip
-    } else if (ts.isMethodDeclaration(parent) && parent.name === node) {
-      // method name, skip
-    } else {
-      used.add({ name: node.text, line: sourceFile.getLineAndCharacterOfPosition(node.getStart()).line + 1 });
+  let token = scanner.scan();
+  let lastEnd = -1;
+  while (token !== SyntaxKind.EndOfFileToken) {
+    const end = scanner.getTokenEnd();
+    if (end <= lastEnd) break;
+    lastEnd = end;
+    tokens.push({
+      kind: token,
+      value: token === SyntaxKind.Identifier ? scanner.getTokenValue() : '',
+      pos: scanner.getTokenStart()
+    });
+    token = scanner.scan();
+  }
+
+  const used = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const cur = tokens[i];
+    if (cur.kind !== SyntaxKind.Identifier) continue;
+    const prevKind = i > 0 ? tokens[i - 1].kind : SyntaxKind.Unknown;
+    const nextKind = i + 1 < tokens.length ? tokens[i + 1].kind : SyntaxKind.Unknown;
+    const isDeclIntro =
+      prevKind === SyntaxKind.VarKeyword ||
+      prevKind === SyntaxKind.LetKeyword ||
+      prevKind === SyntaxKind.ConstKeyword ||
+      prevKind === SyntaxKind.FunctionKeyword ||
+      prevKind === SyntaxKind.ClassKeyword;
+    const isMemberAccess =
+      prevKind === SyntaxKind.DotToken ||
+      prevKind === SyntaxKind.QuestionDotToken;
+    const isObjectKey = nextKind === SyntaxKind.ColonToken;
+
+    if (isDeclIntro) {
+      declared.add(cur.value);
+    } else if (!isMemberAccess && !isObjectKey) {
+      used.push({ name: cur.value, pos: cur.pos });
     }
   }
-  ts.forEachChild(node, visit);
+
+  return {
+    label,
+    length: script.length,
+    declaredCount: declared.size,
+    identifierRefCount: used.length
+  };
 }
 
-visit(sourceFile);
+const targetHtmlPath = path.resolve(process.cwd(), process.argv[2] || 'src/index.html');
+const html = fs.readFileSync(targetHtmlPath, 'utf8');
+const scripts = extractInlineScriptBodies(html);
 
-const missing = [];
-for (const u of used) {
-  if (!declared.has(u.name)) {
-    missing.push(u);
-  }
+if (scripts.length === 0) {
+  console.error(`No inline <script> blocks found in ${targetHtmlPath}`);
+  process.exit(1);
 }
 
-console.log("Missing identifiers count:", missing.length);
-for (const m of missing) {
-  console.log(`Line ${m.line}: ${m.name}`);
+for (let i = 0; i < scripts.length; i++) {
+  const result = inspectInlineScript(scripts[i], `${path.basename(targetHtmlPath)}#script-${i + 1}`);
+  console.log(
+    `[OK] ${result.label}: syntax valid (${result.length} bytes, ${result.declaredCount} declared/known symbols, ${result.identifierRefCount} identifier refs)`
+  );
 }

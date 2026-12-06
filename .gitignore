@@ -8,6 +8,7 @@ coverage/
 !.env.example
 .auth-session.json
 cached-prices.json
+cached-sparks.json
 cached-intraday-history.json
 .wrangler/
 .dev.vars

@@ -7,8 +7,39 @@ const cryptoDir = path.join(logosDir, 'crypto');
 const flagsDir = path.join(logosDir, 'flags');
 const manifestPath = path.join(logosDir, 'icons.json');
 
-fs.mkdirSync(cryptoDir, { recursive: true });
-fs.mkdirSync(flagsDir, { recursive: true });
+const args = new Set(process.argv.slice(2));
+const DRY_RUN = args.has('--dry-run');
+const OFFLINE = args.has('--offline');
+const WRITE_HTML = args.has('--write-html');
+const SHOW_HELP = args.has('--help') || args.has('-h');
+
+if (SHOW_HELP) {
+  console.log([
+    'Usage: node scripts/sync-logos.mjs [options]',
+    '',
+    'Explicit logo synchronization tool (never invoked implicitly by npm run build).',
+    '',
+    'Options:',
+    '  --offline      Skip all network downloads; rebuild manifests from existing public/logos/* files only.',
+    '  --write-html   Explicitly update the /* @LOCAL_ICONS_START */ block in src/index.html.',
+    '                 Without this flag, src/index.html is never modified.',
+    '  --dry-run      Compute updates and print planned file changes without writing to disk.',
+    '  -h, --help     Show this help message.',
+    '',
+    'Files touched (unless --dry-run):',
+    '  - public/logos/flags/*.svg        (when not --offline)',
+    '  - public/logos/crypto/*           (when not --offline)',
+    '  - public/logos/icons.json',
+    '  - src/modules/local-icons.js',
+    '  - src/index.html                  (ONLY when --write-html is explicitly passed)'
+  ].join('\n'));
+  process.exit(0);
+}
+
+if (!DRY_RUN) {
+  fs.mkdirSync(cryptoDir, { recursive: true });
+  fs.mkdirSync(flagsDir, { recursive: true });
+}
 
 const COUNTRY_CODES = [
   'us', 'eu', 'gb', 'ae', 'tr', 'cn', 'ca', 'au', 'ch', 'sa',
@@ -119,47 +150,84 @@ async function runPool(items, concurrency, worker) {
   await Promise.all(runners);
 }
 
-async function main() {
-  console.log('1/4 Downloading fiat country flags...');
-  let flagCount = 0;
-  await runPool(COUNTRY_CODES, 15, async (code) => {
-    const target = path.join(flagsDir, `${code}.svg`);
-    if (fs.existsSync(target) && fs.statSync(target).size > 32) {
-      try {
-        if (detectImageExt(fs.readFileSync(target)) === 'svg') {
-          flagCount++;
-          return;
-        }
-      } catch {}
-    }
-    const remoteCode = code === 'eu' ? 'european_union' : code;
-    const img = await downloadImage(`https://cdn.jsdelivr.net/gh/HatScripts/circle-flags@gh-pages/flags/${remoteCode}.svg`, 5000);
-    if (img && img.ext === 'svg') {
-      fs.writeFileSync(target, img.buf);
-      flagCount++;
-    }
-  });
-  console.log(`Flags synced: ${flagCount}/${COUNTRY_CODES.length}`);
-
-  console.log('2/4 Fetching exchange coin lists & icon registries...');
-  const [cmc1, cmc2, cp, cg1, cg2, kucoin, okx, gate, bin, kcCur] = await Promise.allSettled([
-    fetchJson('https://api.coinmarketcap.com/data-api/v3/cryptocurrency/listing?start=1&limit=4000&sortBy=market_cap&sortType=desc&convert=USD'),
-    fetchJson('https://api.coinmarketcap.com/data-api/v3/cryptocurrency/listing?start=4001&limit=4500&sortBy=market_cap&sortType=desc&convert=USD'),
-    fetchJson('https://api.coinpaprika.com/v1/coins'),
-    fetchJson('https://api.coingecko.com/api/v3/coins/markets?vs_currency=usd&order=market_cap_desc&per_page=250&page=1'),
-    fetchJson('https://api.coingecko.com/api/v3/coins/markets?vs_currency=usd&order=market_cap_desc&per_page=250&page=2'),
-    fetchJson('https://api.kucoin.com/api/v1/market/allTickers'),
-    fetchJson('https://www.okx.com/api/v5/market/tickers?instType=SPOT'),
-    fetchJson('https://api.gateio.ws/api/v4/spot/tickers'),
-    fetchJson('https://data-api.binance.vision/api/v3/ticker/24hr'),
-    fetchJson('https://api.kucoin.com/api/v3/currencies')
-  ]);
-
-  const activeSyms = new Set();
-  const nonCrypto = new Set(['usd','eur','gbp','try','cad','aed','cny','aud','chf','sar','qar','kwd','omr','iqd','afn','rub','inr','jpy','brl','aeur']);
-  if (bin.status === 'fulfilled' && Array.isArray(bin.value)) {
-    for (const t of bin.value) if (t.symbol?.endsWith('USDT')) activeSyms.add(t.symbol.slice(0, -4).toLowerCase());
+function writeIfChanged(filePath, content, label) {
+  const prev = fs.existsSync(filePath) ? fs.readFileSync(filePath, 'utf8') : null;
+  if (prev === content) {
+    console.log(`[unchanged] ${label}`);
+    return false;
   }
+  if (DRY_RUN) {
+    console.log(`[dry-run would write] ${label}`);
+    return true;
+  }
+  fs.writeFileSync(filePath, content, 'utf8');
+  console.log(`[updated] ${label}`);
+  return true;
+}
+
+async function main() {
+  let flagCount = 0;
+  const iconManifest = {};
+  let downloaded = 0, reused = 0, failed = 0;
+
+  if (OFFLINE) {
+    console.log('Offline mode: scanning existing public/logos/* without network requests...');
+    if (fs.existsSync(flagsDir)) {
+      for (const f of fs.readdirSync(flagsDir).sort()) {
+        if (f.endsWith('.svg')) flagCount++;
+      }
+    }
+    if (fs.existsSync(cryptoDir)) {
+      for (const f of fs.readdirSync(cryptoDir).sort()) {
+        const m = /^([a-z0-9]{1,20})\.(png|svg|webp|jpg)$/.exec(f);
+        if (!m) continue;
+        const p = path.join(cryptoDir, f);
+        if (fs.statSync(p).size > 32) {
+          iconManifest[m[1]] = `/logos/crypto/${f}`;
+          reused++;
+        }
+      }
+    }
+  } else {
+    console.log('1/4 Downloading fiat country flags...');
+    await runPool(COUNTRY_CODES, 15, async (code) => {
+      const target = path.join(flagsDir, `${code}.svg`);
+      if (fs.existsSync(target) && fs.statSync(target).size > 32) {
+        try {
+          if (detectImageExt(fs.readFileSync(target)) === 'svg') {
+            flagCount++;
+            return;
+          }
+        } catch {}
+      }
+      const remoteCode = code === 'eu' ? 'european_union' : code;
+      const img = await downloadImage(`https://cdn.jsdelivr.net/gh/HatScripts/circle-flags@gh-pages/flags/${remoteCode}.svg`, 5000);
+      if (img && img.ext === 'svg') {
+        if (!DRY_RUN) fs.writeFileSync(target, img.buf);
+        flagCount++;
+      }
+    });
+    console.log(`Flags synced: ${flagCount}/${COUNTRY_CODES.length}`);
+
+    console.log('2/4 Fetching exchange coin lists & icon registries...');
+    const [cmc1, cmc2, cp, cg1, cg2, kucoin, okx, gate, bin, kcCur] = await Promise.allSettled([
+      fetchJson('https://api.coinmarketcap.com/data-api/v3/cryptocurrency/listing?start=1&limit=4000&sortBy=market_cap&sortType=desc&convert=USD'),
+      fetchJson('https://api.coinmarketcap.com/data-api/v3/cryptocurrency/listing?start=4001&limit=4500&sortBy=market_cap&sortType=desc&convert=USD'),
+      fetchJson('https://api.coinpaprika.com/v1/coins'),
+      fetchJson('https://api.coingecko.com/api/v3/coins/markets?vs_currency=usd&order=market_cap_desc&per_page=250&page=1'),
+      fetchJson('https://api.coingecko.com/api/v3/coins/markets?vs_currency=usd&order=market_cap_desc&per_page=250&page=2'),
+      fetchJson('https://api.kucoin.com/api/v1/market/allTickers'),
+      fetchJson('https://www.okx.com/api/v5/market/tickers?instType=SPOT'),
+      fetchJson('https://api.gateio.ws/api/v4/spot/tickers'),
+      fetchJson('https://data-api.binance.vision/api/v3/ticker/24hr'),
+      fetchJson('https://api.kucoin.com/api/v3/currencies')
+    ]);
+
+    const activeSyms = new Set();
+    const nonCrypto = new Set(['usd','eur','gbp','try','cad','aed','cny','aud','chf','sar','qar','kwd','omr','iqd','afn','rub','inr','jpy','brl','aeur']);
+    if (bin.status === 'fulfilled' && Array.isArray(bin.value)) {
+      for (const t of bin.value) if (t.symbol?.endsWith('USDT')) activeSyms.add(t.symbol.slice(0, -4).toLowerCase());
+    }
   if (kucoin.status === 'fulfilled') {
     for (const t of kucoin.value?.data?.ticker || []) if (t.symbol?.endsWith('-USDT')) activeSyms.add(t.symbol.slice(0, -5).toLowerCase());
   }
@@ -275,50 +343,49 @@ async function main() {
     if (cands.length) targetMap.set(k, cands);
   }
 
-  console.log(`3/4 Downloading logos for ${targetMap.size} symbols (existing files skipped)...`);
-  const iconManifest = {};
-  const existingFiles = new Map();
-  for (const f of fs.readdirSync(cryptoDir)) {
-    const m = /^([a-z0-9]{1,20})\.(png|svg|webp|jpg)$/.exec(f);
-    if (m) existingFiles.set(m[1], f);
+    console.log(`3/4 Downloading logos for ${targetMap.size} symbols (existing files skipped)...`);
+    const existingFiles = new Map();
+    for (const f of fs.readdirSync(cryptoDir)) {
+      const m = /^([a-z0-9]{1,20})\.(png|svg|webp|jpg)$/.exec(f);
+      if (m) existingFiles.set(m[1], f);
+    }
+
+    const entries = [...targetMap.entries()];
+    await runPool(entries, 40, async ([sym, candidates]) => {
+      const existing = existingFiles.get(sym);
+      if (existing) {
+        const p = path.join(cryptoDir, existing);
+        const expectedExt = path.extname(existing).slice(1).toLowerCase();
+        if (fs.statSync(p).size > 32) {
+          try {
+            if (detectImageExt(fs.readFileSync(p)) === expectedExt) {
+              iconManifest[sym] = `/logos/crypto/${existing}`;
+              reused++;
+              return;
+            }
+          } catch {}
+        }
+      }
+      for (const url of candidates) {
+        const img = await downloadImage(url);
+        if (img) {
+          const filename = `${sym}.${img.ext}`;
+          if (!DRY_RUN) fs.writeFileSync(path.join(cryptoDir, filename), img.buf);
+          iconManifest[sym] = `/logos/crypto/${filename}`;
+          downloaded++;
+          return;
+        }
+      }
+      failed++;
+    });
   }
 
-  let downloaded = 0, reused = 0, failed = 0;
-  const entries = [...targetMap.entries()];
-  await runPool(entries, 40, async ([sym, candidates]) => {
-    const existing = existingFiles.get(sym);
-    if (existing) {
-      const p = path.join(cryptoDir, existing);
-      const expectedExt = path.extname(existing).slice(1).toLowerCase();
-      if (fs.statSync(p).size > 32) {
-        try {
-          if (detectImageExt(fs.readFileSync(p)) === expectedExt) {
-            iconManifest[sym] = `/logos/crypto/${existing}`;
-            reused++;
-            return;
-          }
-        } catch {}
-      }
-    }
-    for (const url of candidates) {
-      const img = await downloadImage(url);
-      if (img) {
-        const filename = `${sym}.${img.ext}`;
-        fs.writeFileSync(path.join(cryptoDir, filename), img.buf);
-        iconManifest[sym] = `/logos/crypto/${filename}`;
-        downloaded++;
-        return;
-      }
-    }
-    failed++;
-  });
-
-  // Sort keys cleanly
+  // Sort keys cleanly in deterministic order
   const sortedManifest = {};
   for (const k of Object.keys(iconManifest).sort()) {
     sortedManifest[k] = iconManifest[k];
   }
-  fs.writeFileSync(manifestPath, JSON.stringify(sortedManifest), 'utf8');
+  writeIfChanged(manifestPath, JSON.stringify(sortedManifest), 'public/logos/icons.json');
 
   const pngs = [];
   const extra = {};
@@ -354,7 +421,7 @@ async function main() {
     `  }\n` +
     `  return map;\n` +
     `}\n`;
-  fs.writeFileSync(path.join(rootDir, 'src', 'modules', 'local-icons.js'), localIconsJs, 'utf8');
+  writeIfChanged(path.join(rootDir, 'src', 'modules', 'local-icons.js'), localIconsJs, 'src/modules/local-icons.js');
 
   const indexHtmlPath = path.join(rootDir, 'src', 'index.html');
   if (fs.existsSync(indexHtmlPath)) {
@@ -367,14 +434,20 @@ async function main() {
       `const LOCAL_FLAG_SVGS = ${JSON.stringify(flagSvgs)};\n` +
       `/* @LOCAL_ICONS_END */`;
     const updatedHtml = html.replace(/\/\* @LOCAL_ICONS_START \*\/[\s\S]*?\/\* @LOCAL_ICONS_END \*\//, block);
-    if (updatedHtml !== html) fs.writeFileSync(indexHtmlPath, updatedHtml, 'utf8');
+    if (updatedHtml === html) {
+      console.log('[unchanged] src/index.html (@LOCAL_ICONS block already up to date)');
+    } else if (WRITE_HTML) {
+      writeIfChanged(indexHtmlPath, updatedHtml, 'src/index.html');
+    } else {
+      console.log('[skipped] src/index.html differs from synced logos (pass --write-html to explicitly update src/index.html)');
+    }
   }
 
   let totalBytes = 0;
   for (const f of fs.readdirSync(cryptoDir)) totalBytes += fs.statSync(path.join(cryptoDir, f)).size;
   for (const f of fs.readdirSync(flagsDir)) totalBytes += fs.statSync(path.join(flagsDir, f)).size;
 
-  console.log(`4/4 Done! Reused: ${reused}, Downloaded: ${downloaded}, Unavailable: ${failed}`);
+  console.log(`4/4 Done${DRY_RUN ? ' (dry-run)' : ''}! Reused: ${reused}, Downloaded: ${downloaded}, Unavailable: ${failed}`);
   console.log(`Total bundled crypto logos: ${Object.keys(sortedManifest).length}, flags: ${flagCount}`);
   console.log(`Total size in public/logos: ${(totalBytes / (1024 * 1024)).toFixed(2)} MB`);
 }

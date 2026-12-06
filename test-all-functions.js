@@ -3749,14 +3749,15 @@ test('chart & UI audit regressions: overnight gap bridges, domestic 1D cache-ske
   assert.equal(/cache\s*:\s*['"]no-store['"]/.test(pingSection), false, 'Cloudflare Worker ping fetch must not use unsupported cache: no-store');
   assert.ok(pingSection.includes("redirect: 'manual'"), 'Worker ping must handle safe redirects manually');
 
-  // 5. dist/worker.js bundles all 38 fiat SVG flags inline and serves them with image/svg+xml
-  const distWorkerPath = new URL('./dist/worker.js', import.meta.url);
-  assert.ok(fs.existsSync(distWorkerPath), 'dist/worker.js must exist after build');
-  const distWorker = fs.readFileSync(distWorkerPath, 'utf8');
-  assert.ok(distWorker.includes('const FLAG_SVGS = '), 'dist/worker.js must embed FLAG_SVGS');
+  // 5. Source fiat SVG flags and Worker FLAG_SVGS handler contract (dist/worker.js output is verified in tests/build-contract.test.js)
   for (const code of ['us', 'eu', 'gb', 'tr', 'ir', 'ae', 'ca', 'iq']) {
-    assert.ok(distWorker.includes(`"${code}":"<svg`), `FLAG_SVGS must embed ${code}.svg`);
+    const flagSvgPath = new URL(`./public/logos/flags/${code}.svg`, import.meta.url);
+    assert.ok(fs.existsSync(flagSvgPath), `public/logos/flags/${code}.svg must exist`);
+    const flagSvg = fs.readFileSync(flagSvgPath, 'utf8').trim();
+    assert.ok(flagSvg.startsWith('<svg'), `public/logos/flags/${code}.svg must contain valid SVG markup`);
   }
+  assert.ok(workerSrc.includes("if (path.startsWith('/logos/flags/') && path.endsWith('.svg') && typeof FLAG_SVGS === 'object' && FLAG_SVGS)"), 'src/worker.js must serve FLAG_SVGS for /logos/flags/*.svg');
+  assert.ok(workerSrc.includes("'content-type': 'image/svg+xml; charset=utf-8'"), 'src/worker.js must serve fiat flags with image/svg+xml');
 });
 
 test('all fiat currency flags resolve strictly from local public/logos/flags/*.svg with offline LOCAL_FLAG_SVGS recovery and clean unknown fallback', () => {
