@@ -213,3 +213,35 @@ test('build-contract: repeated builds are byte-for-byte deterministic and mutate
     fs.rmSync(tmpOutB, { recursive: true, force: true });
   }
 });
+
+test('build-contract: package.json root dependencies and devDependencies are consistent with both bun.lock and package-lock.json', () => {
+  const pkg = JSON.parse(fs.readFileSync(path.join(rootDir, 'package.json'), 'utf8'));
+  const npmLock = JSON.parse(fs.readFileSync(path.join(rootDir, 'package-lock.json'), 'utf8'));
+  const bunLockRaw = fs.readFileSync(path.join(rootDir, 'bun.lock'), 'utf8');
+
+  // 1. package-lock.json root package entry matches package.json
+  assert.deepEqual(
+    npmLock.packages[''].dependencies || {},
+    pkg.dependencies || {},
+    'package-lock.json root dependencies must match package.json'
+  );
+  assert.deepEqual(
+    npmLock.packages[''].devDependencies || {},
+    pkg.devDependencies || {},
+    'package-lock.json root devDependencies must match package.json'
+  );
+  assert.ok(
+    npmLock.packages['node_modules/esbuild']?.version,
+    'package-lock.json must contain resolved node_modules/esbuild entry'
+  );
+
+  // 2. bun.lock stays lockfileVersion 1 (no configVersion) and lists every direct dep/devDep
+  assert.match(bunLockRaw, /"lockfileVersion"\s*:\s*1\b/);
+  assert.doesNotMatch(bunLockRaw, /"configVersion"/);
+  for (const [name, range] of Object.entries({ ...(pkg.dependencies || {}), ...(pkg.devDependencies || {}) })) {
+    assert.ok(
+      bunLockRaw.includes(`"${name}": "${range}"`),
+      `bun.lock workspace root must declare "${name}": "${range}"`
+    );
+  }
+});

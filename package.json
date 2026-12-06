@@ -10,7 +10,8 @@
     "build": "node scripts/build.mjs",
     "test": "node --test test-all-functions.js",
     "test:build": "node --test tests/build-contract.test.js",
-    "verify:build": "npm run build && npm run test:build",
+    "test:scope": "node --test tests/check-scope.test.js",
+    "verify:build": "npm run build && npm run test:build && npm run test:scope",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit"
   },
