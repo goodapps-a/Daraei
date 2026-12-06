@@ -61,6 +61,7 @@ export const BONBAST_MAP = {
 export function preservePricePrecision(rawVal) {
   const num = Number(rawVal);
   if (!Number.isFinite(num) || num <= 0) return 0;
+  if (num < 1e-6) return Number(num.toPrecision(8));
   return num < 1 ? Number(num.toFixed(8)) : Number(num.toFixed(4));
 }
 
@@ -279,17 +280,19 @@ export function resolveHistoryDataStatus({ range, source, isDomestic, liveItem, 
   return 'live';
 }
 
-export function buildHistoryMetadata({ id, range, source, points, liveItem, nowSec = Math.floor(Date.now() / 1000), isDomestic = false }) {
+export function buildHistoryMetadata({ id, range, source, chartSource = /** @type {string | null} */ (null), points, liveItem, nowSec = Math.floor(Date.now() / 1000), isDomestic = false }) {
   const lastPtTs = Array.isArray(points) && points.length ? Number(points[points.length - 1]?.[0] || 0) : 0;
   const itemSrcTs = Number(liveItem?.sourceTimestamp || 0);
   const itemT = Number(liveItem?.t || 0);
   const candidates = [lastPtTs, itemSrcTs > 0 ? itemSrcTs : itemT].filter((x) => Number.isFinite(x) && x > 1500000000 && x <= nowSec + 43200);
   const lastDataAt = candidates.length ? Math.max(...candidates) : null;
-  const priceSource = (liveItem && (liveItem.src || liveItem.source)) ? (liveItem.src || liveItem.source) : (source || null);
+  const resolvedChartSource = normalizeHistorySourceTag(chartSource) || normalizeHistorySourceTag(source) || null;
+  const priceSource = resolvedChartSource || ((liveItem && (liveItem.src || liveItem.source)) ? (liveItem.src || liveItem.source) : (source || null));
   const resolution = resolveHistoryResolution(range, source, isDomestic);
   const dataStatus = resolveHistoryDataStatus({ range, source, isDomestic, liveItem, nowSec });
   return {
     source: source || null,
+    chartSource: resolvedChartSource,
     priceSource,
     lastDataAt,
     resolution,
@@ -570,8 +573,30 @@ export function normalizeHistorySourceTag(src) {
   if (s === 'iran-market' || s === 'iranmarket' || s === 'f_nerkh') return 'iran_market';
   if (s === 'f_nerkhara') return 'nerkhara';
   if (s === 'f_bonbast') return 'bonbast';
-  if (s === 'd1_intraday' || s === 'archive' || s === 'rolling' || s === 'unknown' || s === 'legacy') return '';
+  if (s === 'wallex_cache') return 'wallex';
+  if (
+    s === 'd1_intraday' || s === 'memory_intraday' || s === 'archive' ||
+    s === 'rolling' || s === 'unknown' || s === 'legacy' ||
+    s === 'server-sparks-snapshot' || s === 'live' || s === 'cache' || s === 'stale_snapshot'
+  ) return '';
   return s;
+}
+
+export function isLivePointCompatibleWithChart(chartSource, liveSource, chartLastPrice, livePrice, maxUnlabeledDiff = 0.015) {
+  const cSrc = normalizeHistorySourceTag(chartSource);
+  const lSrc = normalizeHistorySourceTag(liveSource);
+  const lPrice = Number(livePrice);
+  const lastP = Number(chartLastPrice);
+  if (!(lPrice > 0) || !(lastP > 0)) return false;
+  const diffRatio = Math.abs(lPrice - lastP) / lastP;
+  if (cSrc && lSrc) {
+    if (cSrc === lSrc) return true;
+    if ((cSrc === 'wallex' && lSrc === 'wallex_depth_mid') || (cSrc === 'wallex_depth_mid' && lSrc === 'wallex')) {
+      return diffRatio <= maxUnlabeledDiff;
+    }
+    return false;
+  }
+  return diffRatio <= maxUnlabeledDiff;
 }
 
 // انتخاب سری زمانی پیوسته از یک منبع واحد برای نمودارهای کوتاه‌مدت داخلی بدون ترکیب منابع ناسازگار و بدون قیمت مصنوعی
@@ -650,26 +675,24 @@ export function selectConsistentIntradaySeries(rawPoints, opts = {}) {
     return out;
   };
 
-  // حالت الف: تمام نقاط قدیمی/بدون برچسب منبع هستند (سازگاری کامل با داده‌های قبل از Migration)
+  // حالت الف: تمام نقاط قدیمی/بدون برچسب منبع هستند (سازگاری کامل با داده‌های قبل از Migration با کنترل سخت‌گیرانه اختلاف ۱.۵٪)
   if (sourceStats.size === 0) {
     const legacyOut = dedupeSameTimestamp(uniqueEntries);
+    let legacyCanonical = '';
     if (validLivePt && legacyOut.length) {
       const last = legacyOut[legacyOut.length - 1];
-      if (validLivePt[0] > last[0]) {
-        const diffRatio = Math.abs(validLivePt[1] - last[1]) / (last[1] || validLivePt[1]);
-        if (diffRatio <= 0.15) {
-          legacyOut.push([validLivePt[0], validLivePt[1]]);
-        }
-      } else if (validLivePt[0] === last[0]) {
-        const diffRatio = Math.abs(validLivePt[1] - last[1]) / (last[1] || validLivePt[1]);
-        if (diffRatio <= 0.15) {
-          legacyOut[legacyOut.length - 1][1] = validLivePt[1];
-        }
+      const diffRatio = Math.abs(validLivePt[1] - last[1]) / (last[1] || validLivePt[1]);
+      if (validLivePt[0] > last[0] && diffRatio <= legacyBoundaryMaxDiff) {
+        legacyOut.push([validLivePt[0], validLivePt[1]]);
+        legacyCanonical = validLivePt[2] || preferredSource;
+      } else if (validLivePt[0] === last[0] && diffRatio <= legacyBoundaryMaxDiff) {
+        legacyOut[legacyOut.length - 1][1] = validLivePt[1];
+        legacyCanonical = validLivePt[2] || preferredSource;
       }
     }
     return {
       points: legacyOut,
-      canonicalSource: validLivePt ? (validLivePt[2] || preferredSource) : preferredSource,
+      canonicalSource: legacyCanonical,
       rejectedCount: 0
     };
   }

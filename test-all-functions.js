@@ -48,7 +48,8 @@ import {
   normalizeSparksSnapshotMeta,
   normalizeHistorySourceTag,
   selectConsistentIntradaySeries,
-  isArchiveAnchorCompatible
+  isArchiveAnchorCompatible,
+  isLivePointCompatibleWithChart
 } from './src/modules/market-core.js';
 import worker, {
   PriceCoordinator,
@@ -2472,7 +2473,7 @@ test('local bundled crypto logos & flags skip external icon CDN calls when cover
   assert.ok(html.includes('LOCAL_FLAG_CODES = new Set(["'), 'Expected populated LOCAL_FLAG_CODES in src/index.html');
   assert.ok(html.includes('function renderSparkFromPoints(id, rawPts, usedRange'), 'Expected unified sparkline renderer');
   assert.ok(html.includes("usedRange = '1D'"), 'Expected card sparklines to default to 1D');
-  assert.ok(html.includes("if(range==='1D'){\n    renderSparkFromPoints(a.id,detailState.points,'1D');"), 'Expected modal 1D drawDetail to sync card sparkline');
+  assert.ok(html.includes("if(range==='1D'){\n    renderSparkFromPoints(a.id,detailState.points,'1D',false,detailState.meta||null);"), 'Expected modal 1D drawDetail to sync card sparkline');
 });
 
 test('PriceCoordinator Durable Object coalesces concurrent refreshes onto one upstream fetch and respects 60s freshness', async () => {
@@ -6013,6 +6014,341 @@ test('domestic 1H/1D charts and /api/sparks eliminate cross-source zigzag across
     globalThis.fetch = origFetch;
   }
 });
+
+test('market-core & client VM: preservePricePrecision handles micro-cap prices, isLivePointCompatibleWithChart & withCurrent block cross-source jumps while keeping genuine volatility', () => {
+  // 1. Micro-cap precision (babydoge ~1.99e-10) must NOT collapse to 0
+  assert.equal(preservePricePrecision(1.99e-10) > 1e-11, true, 'babydoge tiny price must remain positive');
+  assert.equal(preservePricePrecision('0.000000000199'), 1.99e-10);
+  assert.equal(preservePricePrecision(177.84), 177.84);
+
+  // 2. normalizeHistorySourceTag strips storage/UI wrappers & keeps canonical upstream
+  assert.equal(normalizeHistorySourceTag('f_nerkhara'), 'nerkhara');
+  assert.equal(normalizeHistorySourceTag('wallex_cache'), 'wallex');
+  assert.equal(normalizeHistorySourceTag('d1_intraday'), '');
+  assert.equal(normalizeHistorySourceTag('server-sparks-snapshot'), '');
+
+  // 3. isLivePointCompatibleWithChart blocks cross-source even at small 0.5% diff, permits same-source 4% volatility, caps unlabeled at 1.5%
+  assert.equal(isLivePointCompatibleWithChart('nerkhara', 'bonbast', 91000, 91450, 0.015), false, 'Known mismatched source must be rejected even at 0.5% diff');
+  assert.equal(isLivePointCompatibleWithChart('wallex', 'nerkhara', 91500, 91900, 0.015), false);
+  assert.equal(isLivePointCompatibleWithChart('nerkhara', 'nerkhara', 91000, 94640, 0.015), true, 'Same-source real 4% swing must be preserved');
+  assert.equal(isLivePointCompatibleWithChart('', 'bonbast', 91000, 92800, 0.015), false, 'Unlabeled chart rejects >1.5% jump');
+  assert.equal(isLivePointCompatibleWithChart('nerkhara', '', 91000, 92000, 0.015), true, 'Unlabeled <=1.5% is admitted');
+
+  // 4. selectConsistentIntradaySeries Mode A (legacy unlabeled D1 rows) caps live append at 1.5% and keeps canonicalSource empty if rejected
+  const now = Math.floor(Date.now() / 1000);
+  const modeARes = selectConsistentIntradaySeries(
+    [[now - 1200, 91000, ''], [now - 600, 91050, '']],
+    { preferredSource: 'bonbast', livePoint: [now - 60, 93200, 'bonbast'], legacyBoundaryMaxDiff: 0.015 }
+  );
+  assert.equal(modeARes.points.length, 2, 'Mode A must reject >1.5% legacy-to-live jump');
+  assert.equal(modeARes.canonicalSource, '', 'Mode A rejected live point must not mislabel canonicalSource');
+
+  // 5. Evaluate client withCurrent(), normalizeClientSourceTag(), resolveChartCanonicalSource(), renderDetailSourceMeta context in node:vm
+  const html = fs.readFileSync(new URL('./src/index.html', import.meta.url), 'utf8');
+  const chartStart = html.indexOf('function normalizeClientSourceTag(');
+  const chartEnd = html.indexOf('function spark(a){');
+  const clientRangesStart = html.indexOf('const CLIENT_RANGES=');
+  const valClientEnd = html.indexOf('const RESOLUTION_LABELS = {', clientRangesStart);
+  const withCurStart = html.indexOf('function withCurrent(');
+  const withCurEnd = html.indexOf('function applyServerSparks(', withCurStart);
+  assert.ok(chartStart > 0 && chartEnd > chartStart && clientRangesStart > 0 && valClientEnd > clientRangesStart && withCurStart > 0 && withCurEnd > withCurStart);
+
+  const clientSparkDom = new Map();
+  const ctx = {
+    Math, Number, Array, String, Boolean, Object, Set, Map, Date, isFinite,
+    uid: () => 't1',
+    histories: new Map(),
+    sparkSvgCache: new Map(),
+    sparkSvgMeta: new Map(),
+    sparkSvgSeq: 0,
+    instantiateSparkSvg: (s) => String(s || '').replace(/__SGID__/g, 'sg_test'),
+    normalizeChartPoints: (pts) => (Array.isArray(pts) ? pts.filter((p) => Array.isArray(p) && p[0] > 0 && p[1] > 0) : []),
+    chartGeometry: (pts) => pts.map((p, i) => [i * 10, 100]),
+    smoothPath: (p) => (p.length >= 2 ? `M${p[0][0]},${p[0][1]} L${p[1][0]},${p[1][1]}` : ''),
+    getClientGapThresholdSec: () => 90000,
+    splitClientChartGapSegments: (pts) => [pts.map((pt, i) => [pt, i])],
+    chartSVG: (pts) => `<svg data-pts="${pts.length}"><path d="M0,0"/></svg>`,
+    asset: (id) => ({ id, price: 96500, source: 'bonbast', updatedAt: now - 30, cat: 'currency', change: 1.2 }),
+    document: {
+      querySelectorAll: (sel) => {
+        const m = /^\[data-spark="([^"]+)"\]$/.exec(sel);
+        if (!m) return [];
+        const el = clientSparkDom.get(m[1]);
+        return el ? [el] : [];
+      }
+    }
+  };
+  vm.createContext(ctx);
+  vm.runInContext(
+    html.slice(clientRangesStart, valClientEnd) + '\n' +
+    html.slice(chartStart, chartEnd) + '\n' +
+    html.slice(withCurStart, withCurEnd),
+    ctx
+  );
+
+  // Confirm all portfolioChart / drawDetail call sites pass meta to withCurrent
+  const bareWithCurrentCalls = html.match(/withCurrent\([^)\n]+,\s*['"][^'"]+['"]\s*\)/g) || [];
+  assert.equal(bareWithCurrentCalls.length, 0, `Found withCurrent() calls missing meta argument: ${bareWithCurrentCalls.join('; ')}`);
+
+  const basePts = [[now - 1800, 91000], [now - 1200, 91150], [now - 600, 91300]];
+  // Live Bonbast (96500) onto NerkhAra 1D chart -> must be blocked
+  const blockedCross = ctx.withCurrent(basePts, { id: 'usd', price: 96500, source: 'bonbast', updatedAt: now - 20, cat: 'currency' }, '1D', { source: 'd1_intraday', chartSource: 'nerkhara', isDomestic: true });
+  assert.equal(blockedCross.length, 3, 'Client withCurrent must NOT append Bonbast live price onto NerkhAra series');
+  assert.equal(blockedCross.some((p) => p[1] === 96500), false);
+
+  // Small 0.4% cross-source (91500 vs 91300) must ALSO be blocked when sources explicitly differ
+  const blockedSmallCross = ctx.withCurrent(basePts, { id: 'usd', price: 91500, source: 'iran_market', updatedAt: now - 20, cat: 'currency' }, '1D', { source: 'd1_intraday', chartSource: 'nerkhara', isDomestic: true });
+  assert.equal(blockedSmallCross.length, 3, 'Client withCurrent must block known different source even when price is within 0.3%');
+
+  // Same-source real swing (94500, ~3.5%) MUST be appended cleanly
+  const sameSourceSwing = ctx.withCurrent(basePts, { id: 'usd', price: 94500, source: 'nerkhara', updatedAt: now - 20, cat: 'currency' }, '1D', { source: 'd1_intraday', chartSource: 'nerkhara', isDomestic: true });
+  assert.equal(sameSourceSwing.length, 4, 'Client withCurrent must preserve genuine same-source market volatility');
+  assert.equal(sameSourceSwing[3][1], 94500);
+
+  // Legacy unlabeled chart (meta = null) blocks >1.5% jump (formerly 35% allowed!)
+  const blockedLegacyJump = ctx.withCurrent(basePts, { id: 'usd', price: 93200, source: '', updatedAt: now - 20, cat: 'currency' }, '1D', null);
+  assert.equal(blockedLegacyJump.length, 3, 'Client withCurrent must reject >1.5% jump when chartSource is missing');
+});
+
+test('Worker & client sparkline immediate display: cold-start domestic sparse backfill builds u-tagged sparks including babydoge, and initial load renders SVGs with 0 clicks', async () => {
+  __resetWorkerStateForTests();
+  const now = Math.floor(Date.now() / 1000);
+  const db = new DatabaseSync(':memory:');
+  db.exec(fs.readFileSync(new URL('./schema.sql', import.meta.url), 'utf8'));
+  const { DB } = createSqliteD1Wrapper(db);
+
+  // Seed only 1 D1 point for silver999 & usd (cold-start / sparse intraday ticks), and 0 points for eur
+  db.prepare('INSERT INTO price_history_v2(asset_id, t, price, src) VALUES (?, ?, ?, ?)').run('usd', now - 1200, 91200, 'nerkhara');
+  db.prepare('INSERT INTO price_history_v2(asset_id, t, price, src) VALUES (?, ?, ?, ?)').run('silver999', now - 1200, 145000, 'nerkhara');
+
+  const kvStore = new Map([
+    [
+      KV_SNAPSHOT_KEY,
+      JSON.stringify({
+        version: 1,
+        snapshotId: 'snap_sparse_test',
+        snapshotSeq: 5,
+        updatedAt: now - 20,
+        checkedAt: now - 20,
+        items: {
+          usd: { price: 91300, change: 0.4, unit: 'IRT', src: 'nerkhara', t: now - 20, sourceTimestamp: now - 20 },
+          eur: { price: 99200, change: 0.5, unit: 'IRT', src: 'nerkhara', t: now - 20, sourceTimestamp: now - 20 },
+          silver999: { price: 145500, change: 0.6, unit: 'IRT', src: 'nerkhara', t: now - 20, sourceTimestamp: now - 20 },
+          usdt: { price: 91600, change: 0.2, unit: 'IRT', src: 'wallex', crypto: true, t: now - 20, sourceTimestamp: now - 20 },
+          btc: { price: 95200, change: 1.5, unit: 'USDT', crypto: true, src: 'kucoin', pair: 'BTC-USDT', sym: 'BTC', t: now - 20 },
+          babydoge: { price: 1.99e-10, change: 2.1, unit: 'USDT', crypto: true, src: 'okx', pair: 'BABYDOGE-USDT', sym: 'BABYDOGE', t: now - 20 }
+        },
+        feeds: {}
+      })
+    ]
+  ]);
+  const env = {
+    DB,
+    PRICES_KV: {
+      async get(k, opts) {
+        const raw = kvStore.get(k);
+        return raw && opts?.type === 'json' ? JSON.parse(raw) : raw;
+      },
+      async put(k, v) { kvStore.set(k, v); }
+    }
+  };
+
+  const yDay = new Date((now - 86400) * 1000).toISOString().slice(0, 10);
+  const tDay = new Date((now - 43200) * 1000).toISOString().slice(0, 10);
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    if (u === 'https://nerkhara.com/api/v1/history/usd.json') {
+      return new Response(JSON.stringify({ points: [[yDay, 90900], [tDay, 91050]] }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (u === 'https://nerkhara.com/api/v1/history/eur.json') {
+      return new Response(JSON.stringify({ points: [[yDay, 98800], [tDay, 99000]] }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (u.startsWith('https://nerkhara.com/api/v1/history/silver')) {
+      return new Response(JSON.stringify({ points: [[yDay, 144200], [tDay, 144800]] }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (u.startsWith('https://api.wallex.ir/v1/udf/history?')) {
+      return new Response(JSON.stringify({
+        s: 'ok',
+        t: [now - 3600, now - 2400, now - 1200],
+        c: [91400, 91500, 91550]
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (u.startsWith('https://api.kucoin.com/api/v1/market/candles?')) {
+      return new Response(JSON.stringify({
+        data: [[String(now - 3600), '94900', '95000'], [String(now - 1800), '95000', '95150']]
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (u.startsWith('https://www.okx.com/api/v5/market/candles?')) {
+      return new Response(JSON.stringify({
+        data: [
+          [String((now - 3600) * 1000), '0.000000000192', '0', '0', '0.000000000195'],
+          [String((now - 1800) * 1000), '0.000000000195', '0', '0', '0.000000000198']
+        ]
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    return new Response('{}', { status: 404 });
+  };
+
+  try {
+    const snap = await getPrices(env);
+    await buildAndPersistServerSparks(env, snap, now, { forceFull: true });
+    const sparksSnap = await getSparks(env);
+    assert.ok(sparksSnap?.sparks?.usd?.p?.length >= 2, 'Cold-start/sparse USD sparkline must be built on server');
+    assert.equal(sparksSnap.sparks.usd.u, 'nerkhara');
+    assert.ok(sparksSnap?.sparks?.eur?.p?.length >= 2, 'Zero-tick domestic EUR sparkline must be backfilled from archive');
+    assert.ok(sparksSnap?.sparks?.silver999?.p?.length >= 2, 'Sparse silver999 sparkline must be backfilled on server');
+    assert.ok(sparksSnap?.sparks?.babydoge?.p?.length >= 2, 'Micro-cap babydoge (1.99e-10) sparkline must survive precision preservation');
+    assert.ok(sparksSnap.sparks.babydoge.p[0][1] > 1e-11 && sparksSnap.sparks.babydoge.p[0][1] < 1e-8);
+    assert.equal(sparksSnap.sparks.usdt.u, 'wallex');
+
+    // Second pass preserves canonical source tag u even across rolling refresh
+    await buildAndPersistServerSparks(env, snap, now + 60, { forceFull: false });
+    const sparksSnap2 = await getSparks(env);
+    assert.equal(sparksSnap2.sparks.usd.u, 'nerkhara', 'Rolling refresh must preserve canonical upstream tag u');
+    assert.equal(sparksSnap2.sparks.babydoge.u, 'okx', 'Rolling crypto refresh must preserve canonical upstream tag u');
+
+    // Verify /api/history response includes explicit chartSource field for client matching
+    const histRes = await history(env, new URL('https://darayi.example/api/history?id=usd&range=1D'), { waitUntil() {} });
+    const histJson = await histRes.json();
+    assert.equal(histJson.chartSource, 'nerkhara');
+
+    // Verify client index.html spark() + applyServerSparks() + loadSparks() + loadPrices() in VM:
+    // even if 1 asset was clicked before loadSparks arrived (sparkSvgCache.size === 1),
+    // loadPrices() still triggers loadSparks() & populates remaining cards (eur, silver999, babydoge) without clicking!
+    const html = fs.readFileSync(new URL('./src/index.html', import.meta.url), 'utf8');
+    assert.equal(html.includes('sparkSvgCache.size===0'), false, 'loadPrices must NOT skip applyServerSparks/loadSparks just because 1 card was clicked');
+
+    const srcHelperStart = html.indexOf('const sparkSvgCache = new Map();');
+    const srcHelperEnd = html.indexOf('function lineChart(', srcHelperStart);
+    const clientRangesStart = html.indexOf('const CLIENT_RANGES=');
+    const valClientEnd = html.indexOf('const RESOLUTION_LABELS = {', clientRangesStart);
+    const loadPricesStart = html.indexOf('async function loadPrices(');
+    const loadPricesEnd = html.indexOf('let syncCryptoActive = false;', loadPricesStart);
+    const withCurStart = html.indexOf('function withCurrent(');
+    const loadSparksEnd = html.indexOf('const preloadedIconUrls = new Set();', withCurStart);
+    const hydStart = html.indexOf('function hydrateSparks(');
+    const hydEnd = html.indexOf('let sparkScrollTimer=0;', hydStart);
+
+    const cardEls = ['usd', 'eur', 'silver999', 'babydoge'].map((id) => ({
+      dataset: { spark: id, sparkState: '' },
+      innerHTML: '',
+      querySelector: function (q) { return q === 'svg' && this.innerHTML.includes('<svg') ? {} : null; }
+    }));
+    const liveAssets = {
+      usd: { id: 'usd', price: 91300, source: 'nerkhara', updatedAt: now - 15, cat: 'currency', change: 0.4 },
+      eur: { id: 'eur', price: 99200, source: 'nerkhara', updatedAt: now - 15, cat: 'currency', change: 0.5 },
+      silver999: { id: 'silver999', price: 145500, source: 'nerkhara', updatedAt: now - 15, cat: 'gold', change: 0.6 },
+      babydoge: { id: 'babydoge', price: 1.99e-10, source: 'okx', updatedAt: now - 15, cat: 'crypto', change: 2.1 }
+    };
+    let sparksCalls = 0;
+    const clientCtx = {
+      Math, Number, Array, String, Boolean, Object, Set, Map, Date, isFinite,
+      AbortSignal: { timeout: () => undefined },
+      clearTimeout, setTimeout,
+      uid: () => 't2',
+      escapeHtml: (s) => String(s ?? ''),
+      histories: new Map(),
+      state: { lastSync: '' },
+      window: {},
+      navigator: { onLine: true },
+      document: {
+        hidden: false,
+        querySelectorAll: (sel) => {
+          if (sel === '[data-spark]') return cardEls;
+          const m = /^\[data-spark="([^"]+)"\]$/.exec(sel);
+          if (m) return cardEls.filter((el) => el.dataset.spark === m[1]);
+          return [];
+        }
+      },
+      $: () => null,
+      normalizeChartPoints: (pts) => (Array.isArray(pts) ? pts.filter((p) => Array.isArray(p) && p[0] > 0 && p[1] > 0) : []),
+      chartGeometry: (pts) => pts.map((p, i) => [i * 10, 100]),
+      smoothPath: (p) => (p.length >= 2 ? `M${p[0][0]},${p[0][1]} L${p[1][0]},${p[1][1]}` : ''),
+      getClientGapThresholdSec: () => 90000,
+      splitClientChartGapSegments: (pts) => [pts.map((pt, i) => [pt, i])],
+      chartSVG: (pts) => `<svg data-pts="${pts.length}"><path d="M0,0"/></svg>`,
+      asset: (id) => liveAssets[id],
+      applyPrices: () => ({ n: 4, added: 0, sig: 's1' }),
+      savePriceCache: () => {},
+      loadCryptoIconsOnce: () => {},
+      evaluateAlerts: () => {},
+      renderAll: () => {},
+      softRender: () => {},
+      renderPortfolio: () => {},
+      snapshot: () => {},
+      updateTrust: () => {},
+      triggerServerStatusIntro: () => {},
+      toast: () => {},
+      prefetchUpcomingAssets: () => {},
+      api: async (url) => {
+        if (url.startsWith('/api/prices')) {
+          return {
+            ok: true,
+            snapshotId: 'snap_1',
+            snapshotSeq: 1,
+            sparksSnapshotId: 'spark_1',
+            updatedAt: now - 15,
+            items: liveAssets
+          };
+        }
+        if (url.startsWith('/api/sparks')) {
+          sparksCalls++;
+          if (sparksCalls === 1) {
+            return { ok: true, unavailable: true, count: 0, sparks: {} };
+          }
+          return { ok: true, unavailable: false, snapshotId: 'spark_1', sparks: sparksSnap.sparks };
+        }
+        throw new Error('unexpected api ' + url);
+      },
+      priceJob: null, sparksJob: null, serverSparksMap: {}, serverSparksLoadedOnce: false,
+      serverSparksUnavailable: false, serverSparksStale: false, serverSparksStatus: 'idle',
+      lastSparksLoadedAt: 0, lastSparksSnapshotId: null, sparksRetryCount: 0, sparksRetryTimer: 0,
+      lastPriceFetchTime: 0, lastServerReceiveTime: 0, consecutivePriceFails: 0, serverConnected: null,
+      lastServerSnapshotId: null, lastServerSnapshotSeq: 0, serverSnapshotStatus: 'idle',
+      serverSnapshotStale: false, serverSnapshotUpdatedAt: 0, hasFreshPricesLoaded: false,
+      lastPriceSig: '', splashPending: false, statusIntroTriggered: true
+    };
+    vm.createContext(clientCtx);
+    vm.runInContext(
+      html.slice(clientRangesStart, valClientEnd) + '\n' +
+      html.slice(srcHelperStart, srcHelperEnd) + '\n' +
+      html.slice(withCurStart, loadSparksEnd) + '\n' +
+      html.slice(hydStart, hydEnd) + '\n' +
+      html.slice(loadPricesStart, loadPricesEnd),
+      clientCtx
+    );
+
+    // Simulate user clicked only 1 card ('usd') while /api/sparks initially returned unavailable
+    vm.runInContext('sparkSvgCache.set("usd", "<svg id=\\"pre\\"></svg>");', clientCtx);
+    await vm.runInContext('loadSparks(true)', clientCtx);
+    assert.equal(vm.runInContext('serverSparksUnavailable', clientCtx), true);
+    vm.runInContext('clearTimeout(sparksRetryTimer); sparksRetryTimer = 0;', clientCtx);
+
+    // Now /api/prices runs -> must NOT bail out because sparkSvgCache.size === 1! It reloads /api/sparks and renders ALL 4 cards
+    await vm.runInContext('loadPrices(false)', clientCtx);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(sparksCalls, 2, 'loadPrices must trigger /api/sparks recovery even when 1 card was cached');
+    for (const el of cardEls) {
+      assert.equal(el.dataset.sparkState, 'ready', `Card ${el.dataset.spark} must be ready without clicking`);
+      assert.ok(el.innerHTML.includes('<svg'), `Card ${el.dataset.spark} must contain rendered SVG`);
+    }
+
+    // Also test synchronous spark(a) renders SVG directly from serverSparksMap without prior DOM pass
+    vm.runInContext('sparkSvgCache.clear();', clientCtx);
+    const directMarkup = vm.runInContext('spark(asset("babydoge"))', clientCtx);
+    assert.ok(directMarkup.includes('<svg') && directMarkup.includes('data-spark-state="ready"'));
+
+    // Mirror parity in server.ts
+    const serverSrc = fs.readFileSync(new URL('./server.ts', import.meta.url), 'utf8');
+    assert.ok(serverSrc.includes('isLivePointCompatibleWithChart'), 'server.ts must use isLivePointCompatibleWithChart');
+    assert.ok(serverSrc.includes('sparseDomArchiveBackfill'), 'server.ts must include domestic cold-start archive backfill for sparks');
+    assert.ok(serverSrc.includes('chartSource:'), 'server.ts /api/history must pass chartSource to buildHistoryMetadata');
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
 
 
 

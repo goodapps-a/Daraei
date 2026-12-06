@@ -23,6 +23,7 @@ import {
   normalizeHistorySourceTag,
   selectConsistentIntradaySeries,
   isArchiveAnchorCompatible,
+  isLivePointCompatibleWithChart,
   parseUtcTimestamp,
   isTehranMarketOpen,
   isPriceItemStale,
@@ -1074,6 +1075,7 @@ async function updateServerSparks(items: Record<string, any>, nowSec: number, ma
     }
   }
 
+  const sparseDomArchiveBackfill: string[] = [];
   for (const id of ALL_DOMESTIC_IDS) {
     if (id === 'usdt') continue;
     const item = items[id];
@@ -1104,6 +1106,8 @@ async function updateServerSparks(items: Record<string, any>, nowSec: number, ma
           s: 'd1_intraday',
           ...(consistent.canonicalSource ? { u: consistent.canonicalSource } : {})
         };
+      } else if (curPrice > 0) {
+        sparseDomArchiveBackfill.push(id);
       }
     } else if (Array.isArray(nextSparks[id]?.p) && nextSparks[id].p.length >= 2) {
       const prevUpSrc = normalizeHistorySourceTag(nextSparks[id]?.u);
@@ -1122,7 +1126,32 @@ async function updateServerSparks(items: Record<string, any>, nowSec: number, ma
           s: nextSparks[id]?.s || 'rolling',
           ...(consistent.canonicalSource ? { u: consistent.canonicalSource } : {})
         };
+      } else if (curPrice > 0) {
+        sparseDomArchiveBackfill.push(id);
       }
+    } else if (curPrice > 0) {
+      sparseDomArchiveBackfill.push(id);
+    }
+  }
+
+  if (sparseDomArchiveBackfill.length > 0 && maxBackfill > 0) {
+    for (let i = 0; i < sparseDomArchiveBackfill.length; i += 4) {
+      if (sparksCacheEpoch !== epochAtStart) break;
+      const chunk = sparseDomArchiveBackfill.slice(i, i + 4);
+      await Promise.allSettled(chunk.map(async (id) => {
+        const item = items[id];
+        if (!item || !(Number(item.price) > 0)) return;
+        const archRes = await archiveHistory(id, '1D', item);
+        const pts = downsampleSparkPoints(archRes?.points || [], SPARK_MAX_POINTS);
+        if (pts.length >= 2) {
+          nextSparks[id] = {
+            r: '1D',
+            p: pts,
+            s: archRes.source || 'd1_intraday',
+            ...(archRes.chartSource ? { u: archRes.chartSource } : {})
+          };
+        }
+      }));
     }
   }
 
@@ -1183,12 +1212,19 @@ async function updateServerSparks(items: Record<string, any>, nowSec: number, ma
     const rawTs = Math.floor(Number(item.sourceTimestamp || item.t || nowSec));
     const curTs = (rawTs > 1500000000 && rawTs <= nowSec + 60) ? rawTs : nowSec;
     const prevArr = Array.isArray(nextSparks[id]?.p) ? nextSparks[id].p : [];
-    const merged = mergeRollingSparkPoints(prevArr, curTs, curPrice, { windowSec: SPARK_WINDOW_SEC, maxPoints: SPARK_MAX_POINTS });
+    const prevUpSrc = normalizeHistorySourceTag(nextSparks[id]?.u || nextSparks[id]?.s);
+    const liveCryptoSrc = normalizeHistorySourceTag(item.src);
+    const lastPrevPrice = prevArr.length ? Number(prevArr[prevArr.length - 1]?.[1] || 0) : 0;
+    const canAppendLive = !prevArr.length || isLivePointCompatibleWithChart(prevUpSrc, liveCryptoSrc, lastPrevPrice, curPrice, 0.025);
+    const merged = canAppendLive
+      ? mergeRollingSparkPoints(prevArr, curTs, curPrice, { windowSec: SPARK_WINDOW_SEC, maxPoints: SPARK_MAX_POINTS })
+      : downsampleSparkPoints(prevArr, SPARK_MAX_POINTS);
     if (merged.length >= 1) {
       nextSparks[id] = {
         r: '1D',
         p: merged,
-        s: nextSparks[id]?.s || 'rolling'
+        s: nextSparks[id]?.s || 'rolling',
+        ...(prevUpSrc || liveCryptoSrc ? { u: prevUpSrc || liveCryptoSrc } : {})
       };
     }
     const retryAfter = sparkBackfillCooldownUntil.get(id) || 0;
@@ -1248,11 +1284,14 @@ async function updateServerSparks(items: Record<string, any>, nowSec: number, ma
         let filled = false;
         try {
           const rawPts = await src.klines(pair, '1h', 25);
-          const validated = validateHistoryPoints(rawPts, '1D', nowSec, false, Number(item.price) || 0, true, curTs);
+          const allowCryptoLive = !item?.src || normalizeHistorySourceTag(item.src) === normalizeHistorySourceTag(srcName);
+          const validated = validateHistoryPoints(rawPts, '1D', nowSec, false, Number(item.price) || 0, allowCryptoLive, curTs);
           if (validated.length >= 2) {
-            const merged = mergeRollingSparkPoints(validated, curTs, item.price, { windowSec: SPARK_WINDOW_SEC, maxPoints: SPARK_MAX_POINTS });
+            const merged = allowCryptoLive
+              ? mergeRollingSparkPoints(validated, curTs, item.price, { windowSec: SPARK_WINDOW_SEC, maxPoints: SPARK_MAX_POINTS })
+              : downsampleSparkPoints(validated, SPARK_MAX_POINTS);
             if (merged.length >= 2) {
-              nextSparks[id] = { r: '1D', p: merged, s: srcName };
+              nextSparks[id] = { r: '1D', p: merged, s: srcName, u: srcName };
               filled = true;
             }
           }
@@ -1652,7 +1691,7 @@ function parseArchiveRecTs(rec: any): number {
 }
 
 // Real history extraction with ZERO synthetic/interpolated points, strict range boundaries, and single-source continuity
-async function archiveHistory(id: string, range: string, liveItem: any = null): Promise<{ points: [number, number][]; source: string }> {
+async function archiveHistory(id: string, range: string, liveItem: any = null): Promise<{ points: [number, number][]; source: string; chartSource?: string | null }> {
   const now = Math.floor(Date.now() / 1000);
   const span = RANGES_MAP[range] || 86400;
   const minTs = now - span;
@@ -1781,7 +1820,7 @@ async function archiveHistory(id: string, range: string, liveItem: any = null): 
               finalOut.push(pt);
             }
           }
-          if (finalOut.length >= 2) return { points: finalOut, source: 'd1_intraday' };
+          if (finalOut.length >= 2) return { points: finalOut, source: 'd1_intraday', chartSource: canonicalSrc || compatibleAnchor.src || null };
         }
       } else {
         const singleArchive = anchorCandidates.find((cand) => cand.pts.length > 0);
@@ -1796,8 +1835,7 @@ async function archiveHistory(id: string, range: string, liveItem: any = null): 
           }
           if (curPrice > 0 && curTs >= windowStart && curTs <= now + 60 && curTs > (merged.at(-1)?.[0] || 0)) {
             const lastP = merged.at(-1)?.[1] || 0;
-            const liveCompatible = (liveSrc === singleArchive.src) || (!liveSrc && lastP > 0 && Math.abs(curPrice - lastP) / lastP <= 0.015);
-            if (liveCompatible) merged.push([curTs, curPrice]);
+            if (isLivePointCompatibleWithChart(singleArchive.src, liveSrc, lastP, curPrice, 0.015)) merged.push([curTs, curPrice]);
           }
           merged.sort((a, b) => a[0] - b[0]);
           const finalOut: [number, number][] = [];
@@ -1808,12 +1846,12 @@ async function archiveHistory(id: string, range: string, liveItem: any = null): 
               finalOut.push(pt);
             }
           }
-          if (finalOut.length >= 2) return { points: finalOut, source: 'd1_intraday' };
+          if (finalOut.length >= 2) return { points: finalOut, source: 'd1_intraday', chartSource: singleArchive.src || null };
         }
       }
     }
 
-    return { points: deduped.length >= 2 ? deduped : [], source: 'd1_intraday' };
+    return { points: deduped.length >= 2 ? deduped : [], source: 'd1_intraday', chartSource: canonicalSrc || null };
   }
 
   const recentIntraday = (range === '3D' || range === '1W')
@@ -1832,7 +1870,7 @@ async function archiveHistory(id: string, range: string, liveItem: any = null): 
     }
     if (!(curPrice > 0) || curTs < minTs || curTs > now + 3600 || curTs <= (out.at(-1)?.[0] || 0)) return;
     const lastP = out.at(-1)?.[1] || 0;
-    if (!liveSrc || liveSrc === archSource || (lastP > 0 && Math.abs(curPrice - lastP) / lastP <= 0.015)) {
+    if (isLivePointCompatibleWithChart(archSource, liveSrc, lastP, curPrice, 0.015)) {
       out.push([curTs, curPrice]);
     }
   };
@@ -1845,7 +1883,7 @@ async function archiveHistory(id: string, range: string, liveItem: any = null): 
     naId ? fetchNerkharaDailyRaw(naId) : Promise.resolve(null)
   ]);
 
-  const tryImMulti = (): { points: [number, number][]; source: string } | null => {
+  const tryImMulti = (): { points: [number, number][]; source: string; chartSource: string } | null => {
     if (!sym || imMultiSettled.status !== 'fulfilled' || !imMultiSettled.value) return null;
     try {
       const j = imMultiSettled.value;
@@ -1866,13 +1904,13 @@ async function archiveHistory(id: string, range: string, liveItem: any = null): 
         parsedOut.sort((a, b) => a[0] - b[0]);
         const out = parsedOut.slice(-maxSlice);
         appendCompatibleMultiLiveTail(out, 'iran_market');
-        if (out.length >= 2) return { points: out, source: 'iran_market' };
+        if (out.length >= 2) return { points: out, source: 'iran_market', chartSource: 'iran_market' };
       }
     } catch {}
     return null;
   };
 
-  const tryNaMulti = (): { points: [number, number][]; source: string } | null => {
+  const tryNaMulti = (): { points: [number, number][]; source: string; chartSource: string } | null => {
     if (!naId || naMultiSettled.status !== 'fulfilled' || !naMultiSettled.value) return null;
     try {
       const j = naMultiSettled.value;
@@ -1892,7 +1930,7 @@ async function archiveHistory(id: string, range: string, liveItem: any = null): 
         parsedOut.sort((a, b) => a[0] - b[0]);
         const out = parsedOut.slice(-maxSlice);
         appendCompatibleMultiLiveTail(out, 'nerkhara');
-        if (out.length >= 2) return { points: out, source: 'nerkhara' };
+        if (out.length >= 2) return { points: out, source: 'nerkhara', chartSource: 'nerkhara' };
       }
     } catch {}
     return null;
@@ -1930,7 +1968,7 @@ async function archiveHistory(id: string, range: string, liveItem: any = null): 
             parsedOut.sort((a, b) => a[0] - b[0]);
             const out = parsedOut.slice(-maxSlice);
             appendCompatibleMultiLiveTail(out, 'nerkhsanj');
-            if (out.length >= 2) return { points: out, source: 'nerkhsanj' };
+            if (out.length >= 2) return { points: out, source: 'nerkhsanj', chartSource: 'nerkhsanj' };
           }
         }
       }
@@ -1939,15 +1977,17 @@ async function archiveHistory(id: string, range: string, liveItem: any = null): 
 
   if (range === '3D' || range === '1W') {
     const livePtFallback = (curPrice > 0 && curTs >= minTs && curTs <= now + 3600) ? [curTs, curPrice, liveSrc] : null;
-    const consistentFallback = selectConsistentIntradaySeries(recentIntraday, {
+    const consistentObjFallback = selectConsistentIntradaySeries(recentIntraday, {
       preferredSource: liveSrc,
       minTs,
       maxTs: now + 3600,
       livePoint: livePtFallback
-    }).points as [number, number][];
-    if (consistentFallback.length >= 2) return { points: consistentFallback, source: 'd1_intraday' };
+    });
+    if (consistentObjFallback.points.length >= 2) {
+      return { points: consistentObjFallback.points as [number, number][], source: 'd1_intraday', chartSource: consistentObjFallback.canonicalSource || null };
+    }
   }
-  return { points: [], source: 'archive' };
+  return { points: [], source: 'archive', chartSource: null };
 }
 
 async function wallexHistory(symbol: string, range: string, refPrice = 0): Promise<[number, number][]> {
@@ -2046,18 +2086,22 @@ app.get('/api/history', async (req, res) => {
       const refP = (item && !isPriceItemStale(item, 'usdt', now)) ? (item.price || 0) : 0;
       let pts = await wallexHistory('USDTTMN', range, refP);
       let srcUsed = 'wallex';
+      let archChartSource: string | null = null;
       if (pts.length < 2) {
         const archRes = await archiveHistory('usdt', range, item);
-        pts = validateHistoryPoints(archRes.points, range, now, true, refP, range !== '1H' && range !== '1D', liveRefTs);
+        pts = validateHistoryPoints(archRes.points, range, now, true, refP, false, liveRefTs);
         srcUsed = archRes.source || ((range === '1H' || range === '1D') ? 'd1_intraday' : 'archive');
+        archChartSource = archRes.chartSource || null;
       }
       if (pts.length >= 2) {
+        const usdtChartSource = (srcUsed === 'wallex' || srcUsed === 'wallex_cache')
+          ? 'wallex'
+          : (normalizeHistorySourceTag(archChartSource || srcUsed) || null);
         const itSrc = normalizeHistorySourceTag(item?.src);
-        const isWallexCompatibleLive = (srcUsed !== 'wallex' && srcUsed !== 'wallex_cache') || !itSrc || itSrc === 'wallex' || itSrc === 'wallex_depth_mid';
-        if (isWallexCompatibleLive && refP > 0 && liveRefTs > 1500000000 && liveRefTs <= now + 60) {
+        if (refP > 0 && liveRefTs > 1500000000 && liveRefTs <= now + 60) {
           const lastPt = pts[pts.length - 1];
           const roundedRef = Math.round(refP);
-          if (lastPt && Math.abs(roundedRef - lastPt[1]) / (lastPt[1] || roundedRef) <= 0.15) {
+          if (lastPt && isLivePointCompatibleWithChart(usdtChartSource, itSrc, lastPt[1], roundedRef, 0.015)) {
             if (liveRefTs > lastPt[0]) {
               pts = [...pts, [liveRefTs, roundedRef]];
             } else if (liveRefTs === lastPt[0]) {
@@ -2066,7 +2110,7 @@ app.get('/api/history', async (req, res) => {
             }
           }
         }
-        const meta = buildHistoryMetadata({ id, range, source: srcUsed, points: pts, liveItem: item, nowSec: now, isDomestic: true });
+        const meta = buildHistoryMetadata({ id, range, source: srcUsed, chartSource: usdtChartSource, points: pts, liveItem: item, nowSec: now, isDomestic: true });
         const payload = { id, range, currency: 'IRT', ...meta, points: pts };
         setBoundedMapEntry(historyMemCache, cacheKey, { at: now, data: payload }, 400);
         return res.json(payload);
@@ -2086,14 +2130,15 @@ app.get('/api/history', async (req, res) => {
         ? item.pair
         : name === 'gate' ? `${base}_USDT` : name === 'binance' ? `${base}USDT` : `${base}-USDT`;
       const rawPts = await src.klines(pair, iv, lim);
-      const points = validateHistoryPoints(rawPts, range, now, false, refP, true, liveRefTs);
+      const allowCryptoLiveAppend = !item?.src || normalizeHistorySourceTag(item.src) === normalizeHistorySourceTag(name);
+      const points = validateHistoryPoints(rawPts, range, now, false, refP, allowCryptoLiveAppend, liveRefTs);
       if (points.length >= 2) return { name, points };
       throw new Error('insufficient_points');
     };
     if (exchangeOrder.length) {
       try {
         const firstHit = await tryExchangeKlines(exchangeOrder[0]);
-        const meta = buildHistoryMetadata({ id, range, source: firstHit.name, points: firstHit.points, liveItem: item, nowSec: now, isDomestic: false });
+        const meta = buildHistoryMetadata({ id, range, source: firstHit.name, chartSource: firstHit.name, points: firstHit.points, liveItem: item, nowSec: now, isDomestic: false });
         const payload = { id, range, currency: 'USDT', ...meta, points: firstHit.points };
         setBoundedMapEntry(historyMemCache, cacheKey, { at: now, data: payload }, 400);
         return res.json(payload);
@@ -2101,7 +2146,7 @@ app.get('/api/history', async (req, res) => {
       if (exchangeOrder.length > 1) {
         try {
           const raceHit = await Promise.any(exchangeOrder.slice(1).map((name) => tryExchangeKlines(name)));
-          const meta = buildHistoryMetadata({ id, range, source: raceHit.name, points: raceHit.points, liveItem: item, nowSec: now, isDomestic: false });
+          const meta = buildHistoryMetadata({ id, range, source: raceHit.name, chartSource: raceHit.name, points: raceHit.points, liveItem: item, nowSec: now, isDomestic: false });
           const payload = { id, range, currency: 'USDT', ...meta, points: raceHit.points };
           setBoundedMapEntry(historyMemCache, cacheKey, { at: now, data: payload }, 400);
           return res.json(payload);
@@ -2116,7 +2161,7 @@ app.get('/api/history', async (req, res) => {
     const curPrice = (item && !isPriceItemStale(item, id, now)) ? (item.price || 0) : 0;
     const isIntraday = range === '1H' || range === '1D';
     const archRes = await archiveHistory(id, range, item);
-    const points = validateHistoryPoints(archRes.points, range, now, true, curPrice, !isIntraday, liveRefTs);
+    const points = validateHistoryPoints(archRes.points, range, now, true, curPrice, false, liveRefTs);
     if (points.length < 2) {
       return res.json({
         id,
@@ -2129,7 +2174,7 @@ app.get('/api/history', async (req, res) => {
     }
 
     const srcUsed = archRes.source || (isIntraday ? 'd1_intraday' : 'archive');
-    const meta = buildHistoryMetadata({ id, range, source: srcUsed, points, liveItem: item, nowSec: now, isDomestic: true });
+    const meta = buildHistoryMetadata({ id, range, source: srcUsed, chartSource: archRes.chartSource || null, points, liveItem: item, nowSec: now, isDomestic: true });
     const payload = {
       id,
       range,

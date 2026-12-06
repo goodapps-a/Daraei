@@ -4442,6 +4442,27 @@ function instantiateSparkSvg(svgTemplate) {
   if (!svgTemplate) return '';
   return svgTemplate.replace(/__SGID__/g, 'sg_' + (++sparkSvgSeq));
 }
+function normalizeClientSourceTag(src) {
+  const s = String(src || '').trim().toLowerCase();
+  if (!s) return '';
+  if (s === 'iran-market' || s === 'iranmarket' || s === 'f_nerkh') return 'iran_market';
+  if (s === 'f_nerkhara') return 'nerkhara';
+  if (s === 'f_bonbast') return 'bonbast';
+  if (s === 'wallex_cache') return 'wallex';
+  if (
+    s === 'd1_intraday' || s === 'memory_intraday' || s === 'archive' ||
+    s === 'rolling' || s === 'unknown' || s === 'legacy' ||
+    s === 'server-sparks-snapshot' || s === 'live' || s === 'cache' || s === 'stale_snapshot'
+  ) return '';
+  return s;
+}
+function resolveChartCanonicalSource(meta = null) {
+  if (!meta || typeof meta !== 'object') return '';
+  return normalizeClientSourceTag(meta.chartSource)
+    || normalizeClientSourceTag(meta.u)
+    || normalizeClientSourceTag(meta.upstreamSource)
+    || normalizeClientSourceTag(meta.source);
+}
 function isDomesticMarketAsset(a, meta = null) {
   if (a?.id === 'usdt') return false;
   if (meta && typeof meta.isDomestic === 'boolean') return meta.isDomestic;
@@ -4453,18 +4474,21 @@ function isDomesticMarketAsset(a, meta = null) {
 function renderSparkFromPoints(id, rawPts, usedRange = '1D', deferDom = false, sparkMeta = null) {
   if (!id) return '';
   const curA = asset(id);
-  const p = withCurrent(rawPts, curA, usedRange);
+  const cachedMeta = sparkMeta || histories.get(id + ':' + usedRange)?.meta || null;
+  const p = withCurrent(rawPts, curA, usedRange, cachedMeta);
   if (p.length < 2) return '';
   const sparkPct = p[0][1] > 0
     ? ((p.at(-1)[1] - p[0][1]) / p[0][1]) * 100
     : (Number.isFinite(curA?.change) ? curA.change : 0);
   const isUp = sparkPct >= 0;
-  const cachedMeta = sparkMeta || histories.get(id + ':' + usedRange)?.meta || null;
   const svg = chartSVG(p, isUp ? '#10b981' : '#f43f5e', true, true, usedRange, isDomesticMarketAsset(curA, cachedMeta));
   sparkSvgCache.set(id, svg);
-  sparkSvgMeta.set(id, { at: Date.now(), range: usedRange });
+  sparkSvgMeta.set(id, { at: Date.now(), range: usedRange, chartSource: resolveChartCanonicalSource(cachedMeta) || null });
   if (!deferDom) {
-    document.querySelectorAll('[data-spark="' + id + '"]').forEach(el => { el.innerHTML = instantiateSparkSvg(svg); });
+    document.querySelectorAll('[data-spark="' + id + '"]').forEach(el => {
+      el.innerHTML = instantiateSparkSvg(svg);
+      el.dataset.sparkState = 'ready';
+    });
   }
   return svg;
 }
@@ -4473,10 +4497,22 @@ function spark(a){
     return `<span data-spark="" aria-hidden="true"></span>`;
   }
   const label = 'نمودار ۲۴ ساعت';
-  if (sparkSvgCache.has(a.id)) {
-    return `<span data-spark="${escapeHtml(a.id)}" aria-label="${escapeHtml(label)}">${instantiateSparkSvg(sparkSvgCache.get(a.id))}</span>`;
+  let svgTpl = sparkSvgCache.get(a.id) || '';
+  if (!svgTpl && serverSparksMap && serverSparksMap[a.id] && Array.isArray(serverSparksMap[a.id].p) && serverSparksMap[a.id].p.length >= 2) {
+    const entry = serverSparksMap[a.id];
+    const isDom = entry.s === 'd1_intraday' || (a.id !== 'usdt' && a.cat !== 'crypto');
+    svgTpl = renderSparkFromPoints(a.id, entry.p, entry.r || '1D', true, {
+      source: entry.s || 'server-sparks-snapshot',
+      chartSource: entry.u || null,
+      isDomestic: isDom
+    });
   }
-  return `<span data-spark="${escapeHtml(a.id)}" aria-label="${escapeHtml(label)}"></span>`;
+  if (svgTpl) {
+    return `<span data-spark="${escapeHtml(a.id)}" data-spark-state="ready" aria-label="${escapeHtml(label)}">${instantiateSparkSvg(svgTpl)}</span>`;
+  }
+  const hasAnySparks = Boolean(serverSparksMap && Object.keys(serverSparksMap).length > 0);
+  const stateTag = (!serverSparksLoadedOnce || sparksJob || !hasAnySparks || serverSparksUnavailable) ? 'loading' : 'unavailable';
+  return `<span data-spark="${escapeHtml(a.id)}" data-spark-state="${stateTag}" aria-label="${escapeHtml(label)}"></span>`;
 }
 function lineChart(values,color='#d7ff61',fill=true){return chartSVG(values.map((v,i)=>[i,v]),color,fill)}
 function normalizeChartPoints(rawPoints) {
@@ -5047,7 +5083,7 @@ async function computePortfolioHistoryPoints(range, unitId = 'toman') {
     await Promise.all(allAssetIds.map(async assetId => {
       const a = asset(assetId);
       const raw = await getHistory(assetId, r);
-      const valid = withCurrent(raw, a, r);
+      const valid = withCurrent(raw, a, r, histories.get(assetId + ':' + r)?.meta || null);
       if (valid.length >= 2) {
         seriesMap.set(assetId, valid);
       }
@@ -5071,10 +5107,10 @@ async function computePortfolioHistoryPoints(range, unitId = 'toman') {
       const usdtAsset = asset('usdt');
       const uRange = (apiRange === '1D' || apiRange === '1H') ? '1D' : apiRange;
       const uRaw = await getHistory('usdt', uRange);
-      usdtSeries = withCurrent(uRaw, usdtAsset, uRange);
+      usdtSeries = withCurrent(uRaw, usdtAsset, uRange, histories.get('usdt:' + uRange)?.meta || null);
       if (usdtSeries.length < 2 && uRange === '1D') {
         const uRawW = await getHistory('usdt', '1W');
-        usdtSeries = withCurrent(uRawW, usdtAsset, '1W');
+        usdtSeries = withCurrent(uRawW, usdtAsset, '1W', histories.get('usdt:1W')?.meta || null);
       }
     }
   }
@@ -5087,7 +5123,7 @@ async function computePortfolioHistoryPoints(range, unitId = 'toman') {
     } else {
       const targetA = asset(uInfo.id);
       const tRaw = await getHistory(uInfo.id, apiRange);
-      const tValid = withCurrent(tRaw, targetA, apiRange);
+      const tValid = withCurrent(tRaw, targetA, apiRange, histories.get(uInfo.id + ':' + apiRange)?.meta || null);
       if (tValid.length >= 2) unitAssetSeries = tValid;
     }
   }
@@ -7672,15 +7708,18 @@ function loadPriceCache(){
 let lastPriceFetchTime = 0, hasFreshPricesLoaded = false, serverConnected = null, lastServerReceiveTime = 0, consecutivePriceFails = 0;
 let lastServerSnapshotId = null, lastServerSnapshotSeq = 0, serverSnapshotStatus = 'empty', serverSnapshotStale = false, serverSnapshotUpdatedAt = 0;
 let sparksJob = null, lastSparksSnapshotId = null, lastSparksLoadedAt = 0, serverSparksMap = null;
+let serverSparksStatus = 'empty', serverSparksUnavailable = false, serverSparksStale = false, serverSparksLoadedOnce = false;
+let sparksRetryTimer = 0, sparksRetryCount = 0;
 function isConnectionFreshForSmartRefresh() {
   if (navigator.onLine === false || !hasFreshPricesLoaded || serverConnected === false) return false;
   const now = Date.now();
   return lastServerReceiveTime > 0 && (now - lastServerReceiveTime < 10000);
 }
 // کلاینت فقط نمایش‌دهنده است: همیشه صرفاً آخرین اسنپ‌شات مرکزی /api/prices را می‌خواند و هرگز درخواست به‌روزرسانی به صرافی‌ها ارسال نمی‌کند
-async function loadPrices(manual=false){if(priceJob)return priceJob;priceJob=(async()=>{try{const j=await api('/api/prices',{cache:manual?'no-cache':'default',signal:AbortSignal.timeout(30000)});lastPriceFetchTime=Date.now();lastServerReceiveTime=Date.now();consecutivePriceFails=0;serverConnected=true;const prevSnapId=lastServerSnapshotId;const nextSnapId=j.snapshotId||null;const nextSparksSnapId=j.sparksSnapshotId||null;lastServerSnapshotId=nextSnapId;lastServerSnapshotSeq=Number(j.snapshotSeq)||0;serverSnapshotStatus=j.snapshotStatus||(j.unavailable?'empty':(j.stale?'stale':'fresh'));serverSnapshotStale=Boolean(j.stale);serverSnapshotUpdatedAt=Number(j.updatedAt||j.checkedAt||0);const r0=applyPrices(j.items||{});let n=r0.n,added=r0.added,sig=r0.sig;const snapshotChanged=Boolean(nextSnapId&&nextSnapId!==prevSnapId);if(n){savePriceCache(j.items);if(added&&serverSparksMap){applyServerSparks(serverSparksMap,{onlyMissing:true,skipHydrate:true});}hasFreshPricesLoaded=true;if(added)loadCryptoIconsOnce(false);}
-if((nextSparksSnapId&&nextSparksSnapId!==lastSparksSnapshotId)||(!serverSparksMap&&!sparksJob&&sparkSvgCache.size===0)){loadSparks(manual);}
-state.lastSync=serverSnapshotUpdatedAt?new Date(serverSnapshotUpdatedAt*1000).toISOString():state.lastSync;window.feedStatus=j.feeds||{};evaluateAlerts();if(added){renderAll();}else if(snapshotChanged||sig!==lastPriceSig||manual){softRender();if($('#portfolio')?.classList.contains('active'))renderPortfolio();}lastPriceSig=sig;snapshot();updateTrust();if(!splashPending&&!statusIntroTriggered)triggerServerStatusIntro();hydrateSparks();if(manual){if(j.unavailable||!n)toast('هنوز اسنپ‌شات قیمتی از سرور منتشر نشده است.');else if(j.stale)toast('آخرین قیمت‌های ذخیره‌شده سرور دریافت شدند (دادهٔ قدیمی).');else toast('آخرین قیمت‌های منتشرشده سرور دریافت شدند.');}return n>0}catch(e){consecutivePriceFails++;const recentHttp=Boolean(lastServerReceiveTime>0&&Date.now()-lastServerReceiveTime<45000);if(navigator.onLine===false){serverConnected=false;}else if(serverConnected===true){if(consecutivePriceFails>=3&&!recentHttp){serverConnected=false;}else if(consecutivePriceFails===1&&!manual){setTimeout(()=>{if(!document.hidden)loadPrices(false);},2500);}}else{if(consecutivePriceFails>=2||manual){serverConnected=false;}else{setTimeout(()=>{if(!document.hidden)loadPrices(false);},2000);}}if($('#syncStatus'))$('#syncStatus').textContent='دریافت ناموفق؛ '+(e.message==='no_api'?'سایت باید روی Worker باز شود.':e.message);updateTrust();if(!splashPending&&!statusIntroTriggered&&serverConnected!==null)triggerServerStatusIntro();hydrateSparks();if(manual)toast('قیمت تازه دریافت نشد؛ آخرین داده با زمان خودش نمایش داده می‌شود.');return false}finally{priceJob=null}})();return priceJob;}
+async function loadPrices(manual=false){if(priceJob)return priceJob;priceJob=(async()=>{try{const j=await api('/api/prices',{cache:manual?'no-cache':'default',signal:AbortSignal.timeout(30000)});lastPriceFetchTime=Date.now();lastServerReceiveTime=Date.now();consecutivePriceFails=0;serverConnected=true;const prevSnapId=lastServerSnapshotId;const nextSnapId=j.snapshotId||null;const nextSparksSnapId=j.sparksSnapshotId||null;lastServerSnapshotId=nextSnapId;lastServerSnapshotSeq=Number(j.snapshotSeq)||0;serverSnapshotStatus=j.snapshotStatus||(j.unavailable?'empty':(j.stale?'stale':'fresh'));serverSnapshotStale=Boolean(j.stale);serverSnapshotUpdatedAt=Number(j.updatedAt||j.checkedAt||0);const r0=applyPrices(j.items||{});let n=r0.n,added=r0.added,sig=r0.sig;const snapshotChanged=Boolean(nextSnapId&&nextSnapId!==prevSnapId);const hasServerSparks=Boolean(serverSparksMap&&Object.keys(serverSparksMap).length>0);if(n){savePriceCache(j.items);if(hasServerSparks&&(added>0||snapshotChanged||manual||!hasFreshPricesLoaded)){applyServerSparks(serverSparksMap,{onlyMissing:false,skipHydrate:true});}hasFreshPricesLoaded=true;if(added)loadCryptoIconsOnce(false);}
+const missingServerSparks=!hasServerSparks||serverSparksUnavailable;
+if((nextSparksSnapId&&nextSparksSnapId!==lastSparksSnapshotId)||(missingServerSparks&&!sparksJob)){loadSparks(manual||missingServerSparks);}
+state.lastSync=serverSnapshotUpdatedAt?new Date(serverSnapshotUpdatedAt*1000).toISOString():state.lastSync;window.feedStatus=j.feeds||{};evaluateAlerts();if(added){renderAll();}else if(snapshotChanged||sig!==lastPriceSig||manual){softRender();if($('#portfolio')?.classList.contains('active'))renderPortfolio();}lastPriceSig=sig;snapshot();updateTrust();if(!splashPending&&!statusIntroTriggered)triggerServerStatusIntro();hydrateSparks(added>0||snapshotChanged||manual);if(manual){if(j.unavailable||!n)toast('هنوز اسنپ‌شات قیمتی از سرور منتشر نشده است.');else if(j.stale)toast('آخرین قیمت‌های ذخیره‌شده سرور دریافت شدند (دادهٔ قدیمی).');else toast('آخرین قیمت‌های منتشرشده سرور دریافت شدند.');}return n>0}catch(e){consecutivePriceFails++;const recentHttp=Boolean(lastServerReceiveTime>0&&Date.now()-lastServerReceiveTime<45000);if(navigator.onLine===false){serverConnected=false;}else if(serverConnected===true){if(consecutivePriceFails>=3&&!recentHttp){serverConnected=false;}else if(consecutivePriceFails===1&&!manual){setTimeout(()=>{if(!document.hidden)loadPrices(false);},2500);}}else{if(consecutivePriceFails>=2||manual){serverConnected=false;}else{setTimeout(()=>{if(!document.hidden)loadPrices(false);},2000);}}if($('#syncStatus'))$('#syncStatus').textContent='دریافت ناموفق؛ '+(e.message==='no_api'?'سایت باید روی Worker باز شود.':e.message);updateTrust();if(!splashPending&&!statusIntroTriggered&&serverConnected!==null)triggerServerStatusIntro();hydrateSparks();if(manual)toast('قیمت تازه دریافت نشد؛ آخرین داده با زمان خودش نمایش داده می‌شود.');return false}finally{priceJob=null}})();return priceJob;}
 let syncCryptoActive = false;
 async function syncCrypto(){
   const buttons=[$('#syncNow'),$('#refreshBtn')].filter(Boolean);
@@ -7849,7 +7888,7 @@ function renderDetailSourceMeta(a, range, pts, meta = null) {
   const box = $('#detailSourceMeta');
   if (!box) return;
   const isDomestic = isDomesticMarketAsset(a, meta);
-  const srcRaw = meta?.priceSource || a?.source || meta?.source || '';
+  const srcRaw = resolveChartCanonicalSource(meta) || meta?.priceSource || a?.source || meta?.source || '';
   const srcText = srcRaw ? formatApiSourceName(srcRaw) : 'نامشخص';
   const lastPtTs = Array.isArray(pts) && pts.length ? Number(pts[pts.length - 1]?.[0] || 0) : 0;
   const itemTs = Number(a?.sourceTimestamp || 0) || Number(a?.updatedAt || 0);
@@ -7922,7 +7961,7 @@ function formatAxisTime(ts, range, isDomestic) {
 function drawDetail(){
   if(!detailState||!$('#detailChart'))return;
   const a=asset(detailState.id),range=detailState.range,isDomestic=isDomesticMarketAsset(a,detailState.meta||null);
-  const pts=withCurrent(detailState.points,a,range);
+  const pts=withCurrent(detailState.points,a,range,detailState.meta||null);
   const box=$('#detailChart');
   const hdrChange=$('#detailHeaderChange');
   if(pts.length<2){
@@ -7955,7 +7994,7 @@ function drawDetail(){
   if(end)end.textContent=formatAxisTime(pts.at(-1)[0],range,isDomestic);
   renderDetailSourceMeta(a,range,pts,detailState.meta||null);
   if(range==='1D'){
-    renderSparkFromPoints(a.id,detailState.points,'1D');
+    renderSparkFromPoints(a.id,detailState.points,'1D',false,detailState.meta||null);
   }
 }
 const histories=new Map(),historyBusy=new Map();
@@ -7975,7 +8014,8 @@ async function getHistory(id,range='1D'){
     if(points.length>=2){
       const meta={
         source:j.source||null,
-        priceSource:j.priceSource||j.source||null,
+        chartSource:j.chartSource||normalizeClientSourceTag(j.source)||null,
+        priceSource:j.priceSource||j.chartSource||j.source||null,
         lastDataAt:Number(j.lastDataAt)>0?Number(j.lastDataAt):null,
         resolution:j.resolution||null,
         dataStatus:j.dataStatus||null,
@@ -8004,7 +8044,7 @@ async function getHistory(id,range='1D'){
   historyBusy.set(key,job);
   return job;
 }
-function withCurrent(points, a, range = '1D') {
+function withCurrent(points, a, range = '1D', meta = null) {
   if (!Array.isArray(points) || points.length < 2) return [];
   const valid = validateClientHistory(points, range, a);
   if (valid.length < 2) return [];
@@ -8013,7 +8053,23 @@ function withCurrent(points, a, range = '1D') {
   const refTs = a ? Math.floor(Number(a.sourceTimestamp || a.updatedAt || 0)) : 0;
   if (!a || !(a.price > 0) || !(refTs > 1500000000) || refTs < nowSec - span || refTs > nowSec + 300) return valid;
   const last = valid.at(-1);
-  if (Math.abs(a.price - last[1]) / last[1] > 0.35) return valid;
+  if (!(last && last[1] > 0)) return valid;
+  const chartSrc = resolveChartCanonicalSource(meta);
+  const liveSrc = normalizeClientSourceTag(a.source || a.src);
+  const diffRatio = Math.abs(a.price - last[1]) / last[1];
+  if (chartSrc && liveSrc) {
+    if (chartSrc !== liveSrc) {
+      const isWallexPair = (chartSrc === 'wallex' && liveSrc === 'wallex_depth_mid') || (chartSrc === 'wallex_depth_mid' && liveSrc === 'wallex');
+      if (!isWallexPair || diffRatio > 0.015) return valid;
+    } else {
+      const ratio = a.price / last[1];
+      const isDom = isDomesticMarketAsset(a, meta);
+      if (isDom ? (ratio < 0.25 || ratio > 4.0) : (ratio < 0.05 || ratio > 20.0)) return valid;
+    }
+  } else {
+    // داده‌های قدیمی بدون برچسب منبع یا منبع نامشخص: تنها تغییر پیوسته تا ۱.۵٪ مجاز است و پرش بین منابع رد می‌شود
+    if (diffRatio > 0.015) return valid;
+  }
   if (refTs > last[0]) {
     return [...valid, [refTs, a.price]];
   } else if (refTs === last[0]) {
@@ -8033,25 +8089,58 @@ function applyServerSparks(sparksMap, opts = {}) {
     if (onlyMissing && sparkSvgCache.has(id)) continue;
     const usedRange = entry.r || '1D';
     const isDom = entry.s === 'd1_intraday' || Boolean(asset(id) && asset(id).id !== 'usdt' && asset(id).cat !== 'crypto');
-    const svg = renderSparkFromPoints(id, entry.p, usedRange, true, { source: entry.s || 'server-sparks-snapshot', isDomestic: isDom });
+    const svg = renderSparkFromPoints(id, entry.p, usedRange, true, {
+      source: entry.s || 'server-sparks-snapshot',
+      chartSource: entry.u || null,
+      isDomestic: isDom
+    });
     if (svg) built++;
   }
-  if (!opts?.skipHydrate) hydrateSparks();
+  if (!opts?.skipHydrate) hydrateSparks(!onlyMissing);
   return built;
 }
 async function loadSparks(manual = false) {
   if (sparksJob) return sparksJob;
+  if (sparksRetryTimer) {
+    clearTimeout(sparksRetryTimer);
+    sparksRetryTimer = 0;
+  }
   sparksJob = (async () => {
     try {
       const j = await api('/api/sparks', { cache: manual ? 'no-cache' : 'default', signal: AbortSignal.timeout(20000) });
       lastSparksLoadedAt = Date.now();
-      if (j && j.sparks && typeof j.sparks === 'object') {
-        serverSparksMap = j.sparks;
+      serverSparksLoadedOnce = true;
+      serverSparksStatus = j?.snapshotStatus || (j?.unavailable ? 'empty' : (j?.stale ? 'stale' : 'fresh'));
+      serverSparksStale = Boolean(j?.stale);
+      const incoming = (j && j.sparks && typeof j.sparks === 'object') ? j.sparks : null;
+      const incomingCount = incoming ? Object.keys(incoming).length : 0;
+      serverSparksUnavailable = Boolean(j?.unavailable || incomingCount === 0);
+      if (incoming && incomingCount > 0) {
+        serverSparksMap = incoming;
         if (j.snapshotId) lastSparksSnapshotId = j.snapshotId;
         applyServerSparks(serverSparksMap);
+        sparksRetryCount = 0;
+      } else {
+        serverSparksMap = serverSparksMap || {};
+        hydrateSparks();
+        if (sparksRetryCount < 6 && typeof document !== 'undefined' && !document.hidden) {
+          const delayMs = Math.min(12000, 1500 * Math.pow(1.6, sparksRetryCount));
+          sparksRetryCount++;
+          sparksRetryTimer = setTimeout(() => { sparksRetryTimer = 0; loadSparks(true); }, delayMs);
+        }
       }
-      return Number(j?.count) || 0;
+      return incomingCount;
     } catch {
+      serverSparksLoadedOnce = true;
+      if (!serverSparksMap || Object.keys(serverSparksMap).length === 0) {
+        serverSparksStatus = 'error';
+      }
+      hydrateSparks();
+      if (sparksRetryCount < 6 && typeof document !== 'undefined' && !document.hidden) {
+        const delayMs = Math.min(12000, 1500 * Math.pow(1.6, sparksRetryCount));
+        sparksRetryCount++;
+        sparksRetryTimer = setTimeout(() => { sparksRetryTimer = 0; loadSparks(true); }, delayMs);
+      }
       return 0;
     } finally {
       sparksJob = null;
@@ -8125,16 +8214,27 @@ function prefetchUpcomingAssets() {
   drainIconPreloads();
 }
 function prefetchUpcomingSparks() { prefetchUpcomingAssets(); }
-function hydrateSparks(){
+function hydrateSparks(forceUpdate = false){
+  const hasAnySparks = Boolean(serverSparksMap && Object.keys(serverSparksMap).length > 0);
   document.querySelectorAll('[data-spark]').forEach(el=>{
     const id=el.dataset.spark;
     if(!id)return;
-    if(sparkSvgCache.has(id)){if(!el.firstElementChild)el.innerHTML=instantiateSparkSvg(sparkSvgCache.get(id));return;}
-    if(serverSparksMap&&serverSparksMap[id]&&Array.isArray(serverSparksMap[id].p)&&serverSparksMap[id].p.length>=2){
+    let svgTpl=sparkSvgCache.get(id)||'';
+    if(!svgTpl&&serverSparksMap&&serverSparksMap[id]&&Array.isArray(serverSparksMap[id].p)&&serverSparksMap[id].p.length>=2){
       const entry=serverSparksMap[id];
-      const isDom=entry.s==='d1_intraday'||Boolean(asset(id)&&asset(id).id!=='usdt'&&asset(id).cat!=='crypto');
-      const svg=renderSparkFromPoints(id,entry.p,entry.r||'1D',true,{source:entry.s||'server-sparks-snapshot',isDomestic:isDom});
-      if(svg)el.innerHTML=instantiateSparkSvg(svg);
+      const curA=asset(id);
+      const isDom=entry.s==='d1_intraday'||Boolean(curA&&curA.id!=='usdt'&&curA.cat!=='crypto');
+      svgTpl=renderSparkFromPoints(id,entry.p,entry.r||'1D',true,{source:entry.s||'server-sparks-snapshot',chartSource:entry.u||null,isDomestic:isDom});
+    }
+    if(svgTpl){
+      if(forceUpdate||!el.querySelector('svg')||el.dataset.sparkState!=='ready'){
+        el.innerHTML=instantiateSparkSvg(svgTpl);
+        el.dataset.sparkState='ready';
+      }
+      return;
+    }
+    if(!el.querySelector('svg')){
+      el.dataset.sparkState=(!serverSparksLoadedOnce||sparksJob||!hasAnySparks||serverSparksUnavailable)?'loading':'unavailable';
     }
   });
   prefetchUpcomingAssets();
@@ -8975,6 +9075,11 @@ async function renderAdmin() {
         sparkSvgCache.clear();
         sparkSvgMeta.clear();
         serverSparksMap = null;
+        serverSparksLoadedOnce = false;
+        serverSparksUnavailable = false;
+        serverSparksStale = false;
+        serverSparksStatus = 'empty';
+        sparksRetryCount = 0;
         lastSparksSnapshotId = null;
         lastSparksLoadedAt = 0;
         lastPriceSig = -1;

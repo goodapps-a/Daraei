@@ -21,7 +21,7 @@
  * | hasActiveAlertsCache          | D1 (alerts WHERE triggered_at NULL)| 30m (1800s) | جلوگیری از اسکن جدول هشدارها در صورت نبود هشدار فعال  |
  * ============================================================================
  */
-import { NERKHARA_MAP, BONBAST_MAP, parseBonbastPayload, preservePricePrecision, DOMESTIC_META, ALL_DOMESTIC_IDS, D1_HISTORY_ASSET_IDS, KV_SNAPSHOT_KEY, KV_SNAPSHOT_VERSION, SPARKS_SNAPSHOT_KEY, SPARKS_SNAPSHOT_VERSION, SPARK_MAX_POINTS, SPARK_WINDOW_SEC, downsampleSparkPoints, mergeRollingSparkPoints, emptySparksSnapshot, normalizeSparksSnapshotMeta, normalizeHistorySourceTag, selectConsistentIntradaySeries, isArchiveAnchorCompatible, parseUtcTimestamp, isTehranMarketOpen, getStaleThresholdSec, isPriceItemStale, normalizeCandleOpenTimeSec, parseBinanceKlineEntry, buildHistoryMetadata, resolveCryptoIconByAssetId, filterIsolatedHistorySpikes, pruneStaleCryptoItems, setBoundedMapEntry } from './modules/market-core.js';
+import { NERKHARA_MAP, BONBAST_MAP, parseBonbastPayload, preservePricePrecision, DOMESTIC_META, ALL_DOMESTIC_IDS, D1_HISTORY_ASSET_IDS, KV_SNAPSHOT_KEY, KV_SNAPSHOT_VERSION, SPARKS_SNAPSHOT_KEY, SPARKS_SNAPSHOT_VERSION, SPARK_MAX_POINTS, SPARK_WINDOW_SEC, downsampleSparkPoints, mergeRollingSparkPoints, emptySparksSnapshot, normalizeSparksSnapshotMeta, normalizeHistorySourceTag, selectConsistentIntradaySeries, isArchiveAnchorCompatible, isLivePointCompatibleWithChart, parseUtcTimestamp, isTehranMarketOpen, getStaleThresholdSec, isPriceItemStale, normalizeCandleOpenTimeSec, parseBinanceKlineEntry, buildHistoryMetadata, resolveCryptoIconByAssetId, filterIsolatedHistorySpikes, pruneStaleCryptoItems, setBoundedMapEntry } from './modules/market-core.js';
 import { enc, SEC_HEADERS, PROD_CSP, buildHtmlCsp, b64u, b64uDec, teq, sha256, sha256Hex, hmacB64u, isValidAndroidPackageName, parseAndroidCertFingerprints, buildAndroidAssetLinks, isValidAppExchangeCode, createSignedOAuthState, verifySignedOAuthState, encryptAppExchangeToken, decryptAppExchangeToken, createMemoryRateLimiter, cleanEmail, isEmail, okPass, normCode, getAdminEmails, getPrimaryAdminEmail, isEmailAdmin, getConfiguredAdminPassword, getAdminSecret, PBKDF2_DEFAULT, iterOf, pbkdf2, parsePbkdf2Hash, hashPassword, verifyPassword, isSafePublicUrl, cleanData, validateTransactions } from './modules/security.js';
 import { buildLocalCryptoIconsMap } from './modules/local-icons.js';
 export { cleanData, validateTransactions, isSafePublicUrl, hashPassword, verifyPassword, normCode, getAdminEmails, getPrimaryAdminEmail, isEmailAdmin, parseBonbastPayload, getAdminSecret };
@@ -4432,7 +4432,7 @@ async function archiveHistory(id, range, liveItem = null, env = null) {
               finalOut.push(pt);
             }
           }
-          if (finalOut.length >= 2) return { points: finalOut, source: 'd1_intraday' };
+          if (finalOut.length >= 2) return { points: finalOut, source: 'd1_intraday', chartSource: canonicalSrc || compatibleAnchor.src || null };
         }
       } else {
         // در حالت Cold Start (کمتر از ۲ نقطه درون‌روزی)، تنها از یک منبع آرشیو یکدست استفاده کن
@@ -4448,8 +4448,7 @@ async function archiveHistory(id, range, liveItem = null, env = null) {
           }
           if (curPrice > 0 && curTs >= windowStart && curTs <= now + 60 && curTs > (merged.at(-1)?.[0] || 0)) {
             const lastP = merged.at(-1)?.[1] || 0;
-            const liveCompatible = (liveSrc === singleArchive.src) || (!liveSrc && lastP > 0 && Math.abs(curPrice - lastP) / lastP <= 0.015);
-            if (liveCompatible) merged.push([curTs, curPrice]);
+            if (isLivePointCompatibleWithChart(singleArchive.src, liveSrc, lastP, curPrice, 0.015)) merged.push([curTs, curPrice]);
           }
           merged.sort((a, b) => a[0] - b[0]);
           const finalOut = [];
@@ -4460,12 +4459,12 @@ async function archiveHistory(id, range, liveItem = null, env = null) {
               finalOut.push(pt);
             }
           }
-          if (finalOut.length >= 2) return { points: finalOut, source: 'd1_intraday' };
+          if (finalOut.length >= 2) return { points: finalOut, source: 'd1_intraday', chartSource: singleArchive.src || null };
         }
       }
     }
 
-    return { points: deduped.length >= 2 ? deduped : [], source: 'd1_intraday' };
+    return { points: deduped.length >= 2 ? deduped : [], source: 'd1_intraday', chartSource: canonicalSrc || null };
   }
 
   // ۲. برای بازه‌های چندروزه و بلندمدت (3D, 1W, 1M, 1Y): واکشی هم‌زمان آرشیو iran-market و NerkhAra با اولویت هماهنگ با منبع زنده
@@ -4479,7 +4478,7 @@ async function archiveHistory(id, range, liveItem = null, env = null) {
   const appendCompatibleMultiLiveTail = (out, archSource) => {
     if (!(curPrice > 0) || curTs < minTs || curTs > now + 3600 || curTs <= (out.at(-1)?.[0] || 0)) return;
     const lastP = out.at(-1)?.[1] || 0;
-    if (!liveSrc || liveSrc === archSource || (lastP > 0 && Math.abs(curPrice - lastP) / lastP <= 0.015)) {
+    if (isLivePointCompatibleWithChart(archSource, liveSrc, lastP, curPrice, 0.015)) {
       out.push([curTs, curPrice]);
     }
   };
@@ -4505,7 +4504,7 @@ async function archiveHistory(id, range, liveItem = null, env = null) {
         parsedOut.sort((a, b) => a[0] - b[0]);
         const out = parsedOut.slice(-maxSlice);
         appendCompatibleMultiLiveTail(out, 'iran_market');
-        if (out.length >= 2) return { points: out, source: 'iran_market' };
+        if (out.length >= 2) return { points: out, source: 'iran_market', chartSource: 'iran_market' };
       }
     } catch {}
     return null;
@@ -4531,7 +4530,7 @@ async function archiveHistory(id, range, liveItem = null, env = null) {
         parsedOut.sort((a, b) => a[0] - b[0]);
         const out = parsedOut.slice(-maxSlice);
         appendCompatibleMultiLiveTail(out, 'nerkhara');
-        if (out.length >= 2) return { points: out, source: 'nerkhara' };
+        if (out.length >= 2) return { points: out, source: 'nerkhara', chartSource: 'nerkhara' };
       }
     } catch {}
     return null;
@@ -4574,7 +4573,7 @@ async function archiveHistory(id, range, liveItem = null, env = null) {
             parsedOut.sort((a, b) => a[0] - b[0]);
             const out = parsedOut.slice(-maxSlice);
             appendCompatibleMultiLiveTail(out, 'nerkhsanj');
-            if (out.length >= 2) return { points: out, source: 'nerkhsanj' };
+            if (out.length >= 2) return { points: out, source: 'nerkhsanj', chartSource: 'nerkhsanj' };
           }
         }
       }
@@ -4585,15 +4584,17 @@ async function archiveHistory(id, range, liveItem = null, env = null) {
   if (range === '3D' || range === '1W') {
     const d1RawFallback = await queryD1DomesticHistoryRaw(env, id, minTs);
     const livePtFallback = (curPrice > 0 && curTs >= minTs && curTs <= now + 3600) ? [curTs, curPrice, liveSrc] : null;
-    const consistentFallback = selectConsistentIntradaySeries(d1RawFallback, {
+    const consistentObjFallback = selectConsistentIntradaySeries(d1RawFallback, {
       preferredSource: liveSrc,
       minTs,
       maxTs: now + 3600,
       livePoint: livePtFallback
-    }).points;
-    if (consistentFallback.length >= 2) return { points: consistentFallback, source: 'd1_intraday' };
+    });
+    if (consistentObjFallback.points.length >= 2) {
+      return { points: consistentObjFallback.points, source: 'd1_intraday', chartSource: consistentObjFallback.canonicalSource || null };
+    }
   }
-  return { points: [], source: 'archive' };
+  return { points: [], source: 'archive', chartSource: null };
 }
 
 const historyMemCache = new Map();
@@ -4781,18 +4782,22 @@ export async function history(env, url, ctx = null) {
             }
           } catch {}
         }
+        let archChartSource = null;
         if (pts.length < 2) {
           const archRes = await archiveHistory('usdt', range, it, env);
-          pts = validateHistoryPoints(archRes.points, range, t, true, refP, range !== '1H' && range !== '1D', liveRefTs);
+          pts = validateHistoryPoints(archRes.points, range, t, true, refP, false, liveRefTs);
           srcUsed = archRes.source || ((range === '1H' || range === '1D') ? 'd1_intraday' : 'archive');
+          archChartSource = archRes.chartSource || null;
         }
         if (pts.length >= 2) {
+          const usdtChartSource = (srcUsed === 'wallex' || srcUsed === 'wallex_cache')
+            ? 'wallex'
+            : (normalizeHistorySourceTag(archChartSource || srcUsed) || null);
           const itSrc = normalizeHistorySourceTag(it?.src);
-          const isWallexCompatibleLive = (srcUsed !== 'wallex' && srcUsed !== 'wallex_cache') || !itSrc || itSrc === 'wallex' || itSrc === 'wallex_depth_mid';
-          if (isWallexCompatibleLive && refP > 0 && liveRefTs > 1500000000 && liveRefTs <= t + 60) {
+          if (refP > 0 && liveRefTs > 1500000000 && liveRefTs <= t + 60) {
             const lastPt = pts[pts.length - 1];
             const roundedRef = Math.round(refP);
-            if (lastPt && Math.abs(roundedRef - lastPt[1]) / (lastPt[1] || roundedRef) <= 0.15) {
+            if (lastPt && isLivePointCompatibleWithChart(usdtChartSource, itSrc, lastPt[1], roundedRef, 0.015)) {
               if (liveRefTs > lastPt[0]) {
                 pts = [...pts, [liveRefTs, roundedRef]];
               } else if (liveRefTs === lastPt[0]) {
@@ -4801,7 +4806,7 @@ export async function history(env, url, ctx = null) {
               }
             }
           }
-          const meta = buildHistoryMetadata({ id, range, source: srcUsed, points: pts, liveItem: it, nowSec: t, isDomestic: true });
+          const meta = buildHistoryMetadata({ id, range, source: srcUsed, chartSource: usdtChartSource, points: pts, liveItem: it, nowSec: t, isDomestic: true });
           resPayload = buildCachedResult({ id, range, currency: 'IRT', ...meta, points: pts });
           return json(resPayload.body, 200, resPayload.headers);
         }
@@ -4821,21 +4826,22 @@ export async function history(env, url, ctx = null) {
           ? it.pair
           : name === 'gate' ? `${base}_USDT` : name === 'binance' ? `${base}USDT` : `${base}-USDT`;
         const rawPts = await src.klines(pair, iv, lim);
-        const points = validateHistoryPoints(rawPts, range, t, false, refP, true, liveRefTs);
+        const allowCryptoLiveAppend = !it?.src || normalizeHistorySourceTag(it.src) === normalizeHistorySourceTag(name);
+        const points = validateHistoryPoints(rawPts, range, t, false, refP, allowCryptoLiveAppend, liveRefTs);
         if (points.length >= 2) return { name, points };
         throw new Error('insufficient_points');
       };
       if (exchangeOrder.length) {
         try {
           const firstHit = await tryExchangeKlines(exchangeOrder[0]);
-          const meta = buildHistoryMetadata({ id, range, source: firstHit.name, points: firstHit.points, liveItem: it, nowSec: t, isDomestic: false });
+          const meta = buildHistoryMetadata({ id, range, source: firstHit.name, chartSource: firstHit.name, points: firstHit.points, liveItem: it, nowSec: t, isDomestic: false });
           resPayload = buildCachedResult({ id, range, currency: 'USDT', ...meta, points: firstHit.points });
           return json(resPayload.body, 200, resPayload.headers);
         } catch {}
         if (exchangeOrder.length > 1) {
           try {
             const raceHit = await Promise.any(exchangeOrder.slice(1).map((name) => tryExchangeKlines(name)));
-            const meta = buildHistoryMetadata({ id, range, source: raceHit.name, points: raceHit.points, liveItem: it, nowSec: t, isDomestic: false });
+            const meta = buildHistoryMetadata({ id, range, source: raceHit.name, chartSource: raceHit.name, points: raceHit.points, liveItem: it, nowSec: t, isDomestic: false });
             resPayload = buildCachedResult({ id, range, currency: 'USDT', ...meta, points: raceHit.points });
             return json(resPayload.body, 200, resPayload.headers);
           } catch {}
@@ -4846,14 +4852,15 @@ export async function history(env, url, ctx = null) {
     }
 
     // ۲. تاریخچه واقعی طلا، سکه و ارزهای داخلی (بدون هیچ نقطه مصنوعی و با فیلتر سخت‌گیرانه بازه)
-    let archRes = { points: [], source: 'archive' };
+    let archRes = { points: [], source: 'archive', chartSource: null };
     try {
       archRes = await archiveHistory(id, range, it, env);
     } catch {}
 
     const curPrice = (it && !isPriceItemStale(it, id, t)) ? (it.price || 0) : 0;
     const isIntraday = range === '1H' || range === '1D';
-    const points = validateHistoryPoints(archRes.points, range, t, true, curPrice, !isIntraday, liveRefTs);
+    // appendCompatibleMultiLiveTail و selectConsistentIntradaySeries کنترل هم‌منبعی را انجام داده‌اند؛ از الحاق بدون بررسی منبع در validateHistoryPoints جلوگیری می‌شود
+    const points = validateHistoryPoints(archRes.points, range, t, true, curPrice, false, liveRefTs);
     if (points.length < 2) {
       resPayload = {
         body: {
@@ -4870,7 +4877,7 @@ export async function history(env, url, ctx = null) {
     }
 
     const srcUsed = archRes.source || (isIntraday ? 'd1_intraday' : 'archive');
-    const meta = buildHistoryMetadata({ id, range, source: srcUsed, points, liveItem: it, nowSec: t, isDomestic: true });
+    const meta = buildHistoryMetadata({ id, range, source: srcUsed, chartSource: archRes.chartSource || null, points, liveItem: it, nowSec: t, isDomestic: true });
     resPayload = buildCachedResult({
       id,
       range,
@@ -5025,7 +5032,8 @@ export async function buildAndPersistServerSparks(env, pricesSnap, now = nowS(),
       nextSparks[id] = {
         r: entry?.r || '1D',
         p: Array.isArray(entry?.p) ? entry.p.slice() : [],
-        ...(entry?.s ? { s: entry.s } : {})
+        ...(entry?.s ? { s: entry.s } : {}),
+        ...(entry?.u ? { u: entry.u } : {})
       };
     }
   }
@@ -5086,6 +5094,7 @@ export async function buildAndPersistServerSparks(env, pricesSnap, now = nowS(),
     }
   }
 
+  const sparseDomArchiveBackfill = [];
   for (const id of ALL_DOMESTIC_IDS) {
     if (id === 'usdt') continue;
     const item = items[id];
@@ -5114,6 +5123,8 @@ export async function buildAndPersistServerSparks(env, pricesSnap, now = nowS(),
           s: 'd1_intraday',
           ...(consistent.canonicalSource ? { u: consistent.canonicalSource } : {})
         };
+      } else if (curPrice > 0 && !opts.skipSparksBackfill) {
+        sparseDomArchiveBackfill.push(id);
       }
     } else if (Array.isArray(nextSparks[id]?.p) && nextSparks[id].p.length >= 2) {
       const prevUpSrc = normalizeHistorySourceTag(nextSparks[id]?.u);
@@ -5132,7 +5143,40 @@ export async function buildAndPersistServerSparks(env, pricesSnap, now = nowS(),
           s: nextSparks[id]?.s || 'rolling',
           ...(consistent.canonicalSource ? { u: consistent.canonicalSource } : {})
         };
+      } else if (curPrice > 0 && !opts.skipSparksBackfill) {
+        sparseDomArchiveBackfill.push(id);
       }
+    } else if (curPrice > 0 && !opts.skipSparksBackfill) {
+      sparseDomArchiveBackfill.push(id);
+    }
+  }
+
+  // تکمیل کنترل‌شده نمودارهای کوچک دارایی‌های داخلی در شروع سرد یا بازار کم‌تیک از آرشیو هم‌منبع ۱ روزه
+  if (sparseDomArchiveBackfill.length > 0 && !opts.skipSparksBackfill) {
+    const domPriority = ['usd', 'eur', 'gbp', 'aed', 'try', 'gold18', 'gold24', 'coin', 'gram', 'silver999', 'bahar', 'halfcoin', 'quartercoin', 'gramcoin'];
+    sparseDomArchiveBackfill.sort((a, b) => {
+      const ia = domPriority.indexOf(a);
+      const ib = domPriority.indexOf(b);
+      return (ia === -1 ? 999 : ia) - (ib === -1 ? 999 : ib);
+    });
+    const domCap = Math.min(12, Math.max(4, Number(opts.maxSparksBackfill ?? 12)));
+    const domBatch = sparseDomArchiveBackfill.slice(0, domCap);
+    for (let i = 0; i < domBatch.length; i += 4) {
+      const chunk = domBatch.slice(i, i + 4);
+      await Promise.allSettled(chunk.map(async (id) => {
+        const item = items[id];
+        if (!item || !(Number(item.price) > 0)) return;
+        const archRes = await archiveHistory(id, '1D', item, env);
+        const pts = downsampleSparkPoints(archRes?.points || [], SPARK_MAX_POINTS);
+        if (pts.length >= 2) {
+          nextSparks[id] = {
+            r: '1D',
+            p: pts,
+            s: archRes.source || 'd1_intraday',
+            ...(archRes.chartSource ? { u: archRes.chartSource } : {})
+          };
+        }
+      }));
     }
   }
 
@@ -5199,12 +5243,19 @@ export async function buildAndPersistServerSparks(env, pricesSnap, now = nowS(),
     const rawTs = Math.floor(Number(item.sourceTimestamp || item.t || now));
     const curTs = (rawTs > 1500000000 && rawTs <= now + 60) ? rawTs : now;
     const prevArr = Array.isArray(nextSparks[id]?.p) ? nextSparks[id].p : [];
-    const merged = mergeRollingSparkPoints(prevArr, curTs, curPrice, { windowSec: SPARK_WINDOW_SEC, maxPoints: SPARK_MAX_POINTS });
+    const prevUpSrc = normalizeHistorySourceTag(nextSparks[id]?.u || nextSparks[id]?.s);
+    const liveCryptoSrc = normalizeHistorySourceTag(item.src);
+    const lastPrevPrice = prevArr.length ? Number(prevArr[prevArr.length - 1]?.[1] || 0) : 0;
+    const canAppendLive = !prevArr.length || isLivePointCompatibleWithChart(prevUpSrc, liveCryptoSrc, lastPrevPrice, curPrice, 0.025);
+    const merged = canAppendLive
+      ? mergeRollingSparkPoints(prevArr, curTs, curPrice, { windowSec: SPARK_WINDOW_SEC, maxPoints: SPARK_MAX_POINTS })
+      : downsampleSparkPoints(prevArr, SPARK_MAX_POINTS);
     if (merged.length >= 1) {
       nextSparks[id] = {
         r: '1D',
         p: merged,
-        s: nextSparks[id]?.s || 'rolling'
+        s: nextSparks[id]?.s || 'rolling',
+        ...(prevUpSrc || liveCryptoSrc ? { u: prevUpSrc || liveCryptoSrc } : {})
       };
     }
     if ((merged.length < 6) && !opts.skipSparksBackfill) {
@@ -5258,11 +5309,14 @@ export async function buildAndPersistServerSparks(env, pricesSnap, now = nowS(),
         const curTs = (rawTs > 1500000000 && rawTs <= now + 60) ? rawTs : now;
         try {
           const rawPts = await src.klines(pair, '1h', 25);
-          const validated = validateHistoryPoints(rawPts, '1D', now, false, Number(item.price) || 0, true, curTs);
+          const allowCryptoLive = !item?.src || normalizeHistorySourceTag(item.src) === normalizeHistorySourceTag(srcName);
+          const validated = validateHistoryPoints(rawPts, '1D', now, false, Number(item.price) || 0, allowCryptoLive, curTs);
           if (validated.length >= 2) {
-            const merged = mergeRollingSparkPoints(validated, curTs, item.price, { windowSec: SPARK_WINDOW_SEC, maxPoints: SPARK_MAX_POINTS });
+            const merged = allowCryptoLive
+              ? mergeRollingSparkPoints(validated, curTs, item.price, { windowSec: SPARK_WINDOW_SEC, maxPoints: SPARK_MAX_POINTS })
+              : downsampleSparkPoints(validated, SPARK_MAX_POINTS);
             if (merged.length >= 2) {
-              nextSparks[id] = { r: '1D', p: merged, s: srcName };
+              nextSparks[id] = { r: '1D', p: merged, s: srcName, u: srcName };
             }
           }
         } catch {}
