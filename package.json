@@ -15,8 +15,10 @@
     "test:worker": "node --test tests/worker-modules.test.js",
     "test:preview": "tsx --test tests/preview-modules.test.ts",
     "test:client": "node --test tests/client-modules.test.js",
-    "verify:build": "npm run build && npm run test:build && npm run test:scope && npm run test:shared && npm run test:worker && npm run test:preview && npm run test:client",
-    "verify": "npm run clean && npm test && npm run verify:build && npm run lint",
+    "test:migrations": "node --test tests/migrations.test.js",
+    "test:ui": "tsx --test tests/ui-e2e.test.ts",
+    "verify:build": "npm run build && npm run test:build && npm run test:scope && npm run test:shared && npm run test:worker && npm run test:preview && npm run test:client && npm run test:migrations",
+    "verify": "npm run clean && npm test && npm run test:ui && npm run verify:build && npm run lint",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit"
   },
