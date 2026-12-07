@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as esbuild from 'esbuild';
-import { extractInlineScriptBodies } from '../src/modules/security.js';
+import { extractInlineScriptBodies } from '../src/shared/security/index.js';
 
 /**
  * Load all valid fiat SVG flags from public/logos/flags/*.svg in deterministic sorted order.

@@ -1,0 +1,369 @@
+// Shared domestic archive history extraction and single-source stitching (runtime-independent)
+import {
+  CHART_RANGES,
+  IRAN_MARKET_MAP,
+  NERKHARA_MAP,
+  NERKH,
+  DOMESTIC_EXTRA,
+  preservePricePrecision,
+  jalaliToGregorian,
+  isPriceItemStale
+} from '../market/index.js';
+import {
+  normalizeHistorySourceTag,
+  selectConsistentIntradaySeries,
+  isArchiveAnchorCompatible,
+  isLivePointCompatibleWithChart,
+  parseArchiveRecTs
+} from './series.js';
+
+export function extractIranMarket1DAnchors(jIm, { windowStart, upperBoundTs, nowSec }) {
+  if (!jIm) return [];
+  const ptsOut = [];
+  const records = Array.isArray(jIm?.data) ? jIm.data : jIm?.data?.records;
+  const isToman = jIm?.meta?.unit === 'toman' || jIm?.meta?.currency === 'IRT';
+  const div = isToman ? 1 : 10;
+  if (Array.isArray(records) && records.length) {
+    const recent = records.slice(-5);
+    let prevCloseForWindow = null;
+    for (const rec of recent) {
+      const startTs = parseArchiveRecTs(rec);
+      if (!startTs) continue;
+      const openVal = Number(rec.open) > 0 ? preservePricePrecision(Number(rec.open) / div) : 0;
+      const closeVal = Number(rec.close) > 0 ? preservePricePrecision(Number(rec.close) / div) : 0;
+      if (startTs >= windowStart - 2 * 86400 && startTs <= windowStart && (closeVal > 0 || openVal > 0)) {
+        prevCloseForWindow = closeVal || openVal;
+      }
+      if (openVal > 0 && startTs >= windowStart && startTs < upperBoundTs) {
+        ptsOut.push([startTs, openVal]);
+      }
+      if (closeVal > 0) {
+        const pubMs = typeof jIm?.meta?.published_at === 'string' ? Date.parse(jIm.meta.published_at) : NaN;
+        const recEndTs = (rec === recent[recent.length - 1] && Number.isFinite(pubMs))
+          ? Math.floor(pubMs / 1000)
+          : (startTs + 45000);
+        if (recEndTs >= windowStart && recEndTs <= nowSec && recEndTs < upperBoundTs) {
+          ptsOut.push([recEndTs, closeVal]);
+        }
+      }
+    }
+    if (prevCloseForWindow && prevCloseForWindow > 0 && windowStart < upperBoundTs) {
+      ptsOut.unshift([windowStart, prevCloseForWindow]);
+    }
+  }
+  return ptsOut;
+}
+
+export function extractNerkhara1DAnchors(nj, { windowStart, upperBoundTs, nowSec }) {
+  if (!nj) return [];
+  const ptsOut = [];
+  const pts = nj?.points;
+  if (Array.isArray(pts) && pts.length) {
+    const recentNa = pts.slice(-4);
+    let bestVal = 0;
+    for (const row of recentNa) {
+      if (!Array.isArray(row) || row.length < 2) continue;
+      const dStr = String(row[0] || '').trim();
+      const v = preservePricePrecision(row[1]);
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(dStr) || !(v > 0)) continue;
+      const ts = Math.floor(Date.parse(`${dStr}T12:00:00Z`) / 1000);
+      if (ts >= windowStart - 2 * 86400 && ts <= windowStart + 43200) bestVal = v;
+      if (ts >= windowStart && ts <= nowSec && ts < upperBoundTs) {
+        ptsOut.push([ts, v]);
+      }
+    }
+    if (bestVal > 0 && windowStart < upperBoundTs) {
+      if (ptsOut.length && ptsOut[0][1] === bestVal) {
+        ptsOut[0] = [windowStart, bestVal];
+      } else if (!ptsOut.length || ptsOut[0][0] > windowStart + 3600) {
+        ptsOut.unshift([windowStart, bestVal]);
+      }
+    }
+  }
+  return ptsOut;
+}
+
+export function extractIranMarketMultiDay(jIm, { minTs, nowSec, maxSlice }) {
+  if (!jIm) return [];
+  const records = Array.isArray(jIm?.data) ? jIm.data : jIm?.data?.records;
+  const isToman = jIm?.meta?.unit === 'toman' || jIm?.meta?.currency === 'IRT';
+  const div = isToman ? 1 : 10;
+  if (!Array.isArray(records) || records.length < 2) return [];
+  const parsedOut = [];
+  for (const rec of records) {
+    const closeRaw = Number(rec.close);
+    if (!(closeRaw > 0)) continue;
+    const closeToman = preservePricePrecision(closeRaw / div);
+    const baseTs = parseArchiveRecTs(rec);
+    if (baseTs >= minTs && baseTs <= nowSec + 3600) {
+      parsedOut.push([baseTs, closeToman]);
+    }
+  }
+  parsedOut.sort((a, b) => a[0] - b[0]);
+  return parsedOut.slice(-maxSlice);
+}
+
+export function extractNerkharaMultiDay(nj, { minTs, nowSec, maxSlice }) {
+  if (!nj) return [];
+  const pts = nj?.points;
+  if (!Array.isArray(pts) || pts.length < 2) return [];
+  const parsedOut = [];
+  for (const row of pts) {
+    if (!Array.isArray(row) || row.length < 2) continue;
+    const dateStr = String(row[0] || '').trim();
+    const val = preservePricePrecision(row[1]);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr) || !(val > 0)) continue;
+    const ts = Math.floor(Date.parse(`${dateStr}T12:00:00Z`) / 1000);
+    if (Number.isFinite(ts) && ts >= minTs && ts <= nowSec + 3600) {
+      parsedOut.push([ts, val]);
+    }
+  }
+  parsedOut.sort((a, b) => a[0] - b[0]);
+  return parsedOut.slice(-maxSlice);
+}
+
+export function extractNerkhsanjMultiDay(ratesText, key, { minTs, nowSec, maxSlice }) {
+  if (!ratesText || !key) return [];
+  const marker = `"key":"${key}"`;
+  const idx = ratesText.indexOf(marker);
+  if (idx === -1) return [];
+  const daysIdx = ratesText.indexOf('"days":', idx);
+  const endDaysIdx = ratesText.indexOf(']]', daysIdx);
+  if (daysIdx === -1 || endDaysIdx === -1) return [];
+  try {
+    const days = JSON.parse(ratesText.slice(daysIdx + 7, endDaysIdx + 2));
+    const parsedOut = [];
+    for (const [d, v] of days) {
+      const m = /^(\d{4})\/(\d{2})\/(\d{2})$/.exec(d);
+      if (!m || !(v > 0)) continue;
+      const [gy, gm, gd] = jalaliToGregorian(+m[1], +m[2], +m[3]);
+      const ts = Math.floor(Date.UTC(gy, gm - 1, gd, 12) / 1000) - 12600;
+      if (ts >= minTs && ts <= nowSec + 3600) {
+        parsedOut.push([ts, Number(v)]);
+      }
+    }
+    parsedOut.sort((a, b) => a[0] - b[0]);
+    return parsedOut.slice(-maxSlice);
+  } catch {
+    return [];
+  }
+}
+
+function dedupeSortedPairs(points) {
+  points.sort((a, b) => a[0] - b[0]);
+  const out = [];
+  for (const pt of points) {
+    if (out.length && out[out.length - 1][0] === pt[0]) {
+      out[out.length - 1][1] = pt[1];
+    } else {
+      out.push(pt);
+    }
+  }
+  return out;
+}
+
+// استخراج تاریخچه واقعی طلا، سکه و ارز بدون هیچ‌گونه نقطه مصنوعی، خط فرضی، یا ترکیب منابع ناسازگار
+export async function resolveArchiveHistory({
+  id,
+  range,
+  liveItem = null,
+  nowSec = Math.floor(Date.now() / 1000),
+  adapters = {},
+  policies = {}
+}) {
+  const selectSeries = policies.selectConsistentIntradaySeries || selectConsistentIntradaySeries;
+  const checkAnchor = policies.isArchiveAnchorCompatible || isArchiveAnchorCompatible;
+  const checkLive = policies.isLivePointCompatibleWithChart || isLivePointCompatibleWithChart;
+
+  const span = CHART_RANGES[range] || 86400;
+  const minTs = nowSec - span;
+  const maxSlice = range === '3D' ? 10 : range === '1W' ? 18 : range === '1M' ? 45 : 400;
+  const liveSrc = normalizeHistorySourceTag(liveItem?.src);
+  const curPrice = (liveItem && Number(liveItem.price) > 0 && !isPriceItemStale(liveItem, id, nowSec))
+    ? preservePricePrecision(liveItem.price)
+    : 0;
+  const curTs = Number(liveItem?.sourceTimestamp) > 0
+    ? Math.floor(Number(liveItem.sourceTimestamp))
+    : (Number(liveItem?.t) > 1500000000 ? Math.floor(Number(liveItem.t)) : (Number(liveItem?.receivedAt) > 1500000000 ? Math.floor(Number(liveItem.receivedAt)) : 0));
+
+  const fetchImDaily = typeof adapters.fetchIranMarketDaily === 'function' ? adapters.fetchIranMarketDaily : async () => null;
+  const fetchNaDaily = typeof adapters.fetchNerkharaDaily === 'function' ? adapters.fetchNerkharaDaily : async () => null;
+  const fetchRatesText = typeof adapters.fetchNerkhsanjRatesText === 'function' ? adapters.fetchNerkhsanjRatesText : async () => null;
+
+  // ۱. برای بازه‌های کوتاه‌مدت (1H و 1D): نقاط واقعی یک منبع واحد + پر کردن هم‌منبع و کنترل‌شده ابتدای ۲۴ ساعت
+  if (range === '1H' || range === '1D') {
+    const windowStart = nowSec - span;
+    const rawIntraday = typeof adapters.getIntradayPoints === 'function'
+      ? await adapters.getIntradayPoints(id, windowStart, nowSec)
+      : [];
+    const livePoint = (curPrice > 0 && curTs >= windowStart && curTs <= nowSec + 60)
+      ? [curTs, curPrice, liveSrc]
+      : null;
+
+    const consistent = selectSeries(rawIntraday, {
+      preferredSource: liveSrc,
+      minTs: windowStart,
+      maxTs: nowSec + 60,
+      livePoint
+    });
+    const deduped = consistent.points;
+    const canonicalSrc = consistent.canonicalSource || '';
+
+    if (range === '1D' && (!deduped.length || deduped[0][0] > windowStart + 3600)) {
+      const sym = id === 'usdt' ? 'USDT_IRR' : (IRAN_MARKET_MAP[id] || [])[0];
+      const naId = NERKHARA_MAP[id];
+      const targetAnchorSrc = canonicalSrc || liveSrc;
+
+      const needColdFallback = deduped.length < 2;
+      const shouldFetchIm = Boolean(sym) && (targetAnchorSrc === 'iran_market' || targetAnchorSrc === '' || needColdFallback);
+      const shouldFetchNa = Boolean(naId) && (targetAnchorSrc === 'nerkhara' || targetAnchorSrc === '' || needColdFallback);
+
+      const [imAnchorSettled, naAnchorSettled] = await Promise.allSettled([
+        shouldFetchIm ? fetchImDaily(sym) : Promise.resolve(null),
+        shouldFetchNa ? fetchNaDaily(naId) : Promise.resolve(null)
+      ]);
+      const jIm = imAnchorSettled.status === 'fulfilled' ? imAnchorSettled.value : null;
+      const nj = naAnchorSettled.status === 'fulfilled' ? naAnchorSettled.value : null;
+
+      const upperBoundTs = deduped.length ? (deduped[0][0] - 300) : ((curTs > windowStart ? curTs : nowSec) + 1);
+      const anchorCtx = { windowStart, upperBoundTs, nowSec };
+
+      const anchorCandidates = targetAnchorSrc === 'iran_market'
+        ? [
+            { src: 'iran_market', pts: extractIranMarket1DAnchors(jIm, anchorCtx) },
+            { src: 'nerkhara', pts: extractNerkhara1DAnchors(nj, anchorCtx) }
+          ]
+        : [
+            { src: 'nerkhara', pts: extractNerkhara1DAnchors(nj, anchorCtx) },
+            { src: 'iran_market', pts: extractIranMarket1DAnchors(jIm, anchorCtx) }
+          ];
+
+      if (deduped.length >= 2) {
+        const compatibleAnchor = anchorCandidates.find(
+          (cand) => cand.pts.length > 0 && checkAnchor(cand.src, canonicalSrc, cand.pts[cand.pts.length - 1][1], deduped[0][1])
+        );
+        if (compatibleAnchor) {
+          const finalOut = dedupeSortedPairs([...compatibleAnchor.pts, ...deduped]);
+          if (finalOut.length >= 2) {
+            return { points: finalOut, source: 'd1_intraday', chartSource: canonicalSrc || compatibleAnchor.src || null };
+          }
+        }
+      } else {
+        const singleArchive = anchorCandidates.find((cand) => cand.pts.length > 0);
+        if (singleArchive) {
+          const merged = [...singleArchive.pts];
+          for (const pt of deduped) {
+            if (pt[0] > (merged[merged.length - 1]?.[0] || 0)) {
+              const lastP = merged[merged.length - 1]?.[1] || 0;
+              const sameSrcOrContinuous = (canonicalSrc === singleArchive.src) || (!canonicalSrc && lastP > 0 && Math.abs(pt[1] - lastP) / lastP <= 0.015);
+              if (sameSrcOrContinuous) merged.push(pt);
+            }
+          }
+          if (curPrice > 0 && curTs >= windowStart && curTs <= nowSec + 60 && curTs > (merged.at(-1)?.[0] || 0)) {
+            const lastP = merged.at(-1)?.[1] || 0;
+            if (checkLive(singleArchive.src, liveSrc, lastP, curPrice, 0.015)) merged.push([curTs, curPrice]);
+          }
+          const finalOut = dedupeSortedPairs(merged);
+          if (finalOut.length >= 2) {
+            return { points: finalOut, source: 'd1_intraday', chartSource: singleArchive.src || null };
+          }
+        }
+      }
+    }
+
+    return { points: deduped.length >= 2 ? deduped : [], source: 'd1_intraday', chartSource: canonicalSrc || null };
+  }
+
+  const rawTail = (range === '3D' || range === '1W') && typeof adapters.getRecentIntradayForMultiTail === 'function'
+    ? await adapters.getRecentIntradayForMultiTail(id, minTs, nowSec)
+    : [];
+  const recentIntradayForTail = Array.isArray(rawTail) ? rawTail : [];
+
+  const appendCompatibleMultiLiveTail = (out, archSource) => {
+    for (const pt of recentIntradayForTail) {
+      const ptSrc = normalizeHistorySourceTag(pt[2]);
+      const lastTs = out.at(-1)?.[0] || 0;
+      const lastP = out.at(-1)?.[1] || 0;
+      if (pt[0] <= lastTs) continue;
+      if (ptSrc === archSource || (!ptSrc && lastP > 0 && Math.abs(pt[1] - lastP) / lastP <= 0.015)) {
+        out.push([pt[0], pt[1]]);
+      }
+    }
+    if (!(curPrice > 0) || curTs < minTs || curTs > nowSec + 3600 || curTs <= (out.at(-1)?.[0] || 0)) return;
+    const lastP = out.at(-1)?.[1] || 0;
+    if (checkLive(archSource, liveSrc, lastP, curPrice, 0.015)) {
+      out.push([curTs, curPrice]);
+    }
+  };
+
+  // ۲. برای بازه‌های چندروزه و بلندمدت (3D, 1W, 1M, 1Y): واکشی هم‌زمان آرشیو iran-market و NerkhAra با اولویت هماهنگ با منبع زنده
+  const sym = id === 'usdt' ? 'USDT_IRR' : (IRAN_MARKET_MAP[id] || [])[0];
+  const naId = NERKHARA_MAP[id];
+  const [imMultiSettled, naMultiSettled] = await Promise.allSettled([
+    sym ? fetchImDaily(sym) : Promise.resolve(null),
+    naId ? fetchNaDaily(naId) : Promise.resolve(null)
+  ]);
+
+  const tryImMulti = () => {
+    if (!sym || imMultiSettled.status !== 'fulfilled' || !imMultiSettled.value) return null;
+    try {
+      const out = extractIranMarketMultiDay(imMultiSettled.value, { minTs, nowSec, maxSlice });
+      if (out.length >= 2 || (out.length >= 1 && (recentIntradayForTail.length || curPrice > 0))) {
+        appendCompatibleMultiLiveTail(out, 'iran_market');
+        if (out.length >= 2) return { points: out, source: 'iran_market', chartSource: 'iran_market' };
+      }
+    } catch {}
+    return null;
+  };
+
+  const tryNaMulti = () => {
+    if (!naId || naMultiSettled.status !== 'fulfilled' || !naMultiSettled.value) return null;
+    try {
+      const out = extractNerkharaMultiDay(naMultiSettled.value, { minTs, nowSec, maxSlice });
+      if (out.length >= 2 || (out.length >= 1 && (recentIntradayForTail.length || curPrice > 0))) {
+        appendCompatibleMultiLiveTail(out, 'nerkhara');
+        if (out.length >= 2) return { points: out, source: 'nerkhara', chartSource: 'nerkhara' };
+      }
+    } catch {}
+    return null;
+  };
+
+  const multiOrder = liveSrc === 'nerkhara' ? [tryNaMulti, tryImMulti] : [tryImMulti, tryNaMulti];
+  for (const fn of multiOrder) {
+    const hit = fn();
+    if (hit) return hit;
+  }
+
+  // منبع سوم تاریخچه روزانه (پشتیبان): آرشیو نرخ‌سنج (rates.json)
+  const key = (NERKH[id] || [])[0] || (DOMESTIC_EXTRA[id] || [])[0];
+  if (key) {
+    try {
+      const text = await fetchRatesText();
+      if (text) {
+        const out = extractNerkhsanjMultiDay(text, key, { minTs, nowSec, maxSlice });
+        if (out.length >= 2 || (out.length >= 1 && (recentIntradayForTail.length || curPrice > 0))) {
+          appendCompatibleMultiLiveTail(out, 'nerkhsanj');
+          if (out.length >= 2) return { points: out, source: 'nerkhsanj', chartSource: 'nerkhsanj' };
+        }
+      }
+    } catch {}
+  }
+
+  // فقط در صورتی که هر سه آرشیو روزانه برای بازه 3D یا 1W در دسترس نباشند، به تاریخچه کوتاه‌مدت پیوسته مراجعه کن
+  if (range === '3D' || range === '1W') {
+    const rawFallback = typeof adapters.getMultiDayFallbackPoints === 'function'
+      ? await adapters.getMultiDayFallbackPoints(id, minTs, nowSec)
+      : recentIntradayForTail;
+    const livePtFallback = (curPrice > 0 && curTs >= minTs && curTs <= nowSec + 3600) ? [curTs, curPrice, liveSrc] : null;
+    const consistentObjFallback = selectSeries(rawFallback, {
+      preferredSource: liveSrc,
+      minTs,
+      maxTs: nowSec + 3600,
+      livePoint: livePtFallback
+    });
+    if (consistentObjFallback.points.length >= 2) {
+      return { points: consistentObjFallback.points, source: 'd1_intraday', chartSource: consistentObjFallback.canonicalSource || null };
+    }
+  }
+  return { points: [], source: 'archive', chartSource: null };
+}

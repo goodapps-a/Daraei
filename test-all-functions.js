@@ -2084,16 +2084,27 @@ test('wrangler.toml sets keep_vars = true and dark mode viewport styling + SW v1
   assert.ok(swFile.includes("url.pathname.startsWith('/.well-known/')"), 'public/sw.js must bypass /.well-known/ App Links');
   assert.ok(swFile.includes('url.origin !== self.location.origin'), 'public/sw.js must never cache cross-origin responses');
   assert.ok(swFile.includes("status: 503"), 'public/sw.js must return clean 503 Response on offline cache miss instead of undefined');
-  const workerSrc = fs.readFileSync(new URL('./src/worker.js', import.meta.url), 'utf8');
-  assert.ok(workerSrc.includes("darayi-shell-v18"));
-  assert.ok(workerSrc.includes("u.pathname.startsWith('/auth/')"), 'worker SW_JS must bypass /auth/ callbacks');
-  assert.ok(workerSrc.includes("u.pathname.startsWith('/.well-known/')"), 'worker SW_JS must bypass /.well-known/ App Links');
-  assert.ok(workerSrc.includes("status:503"), 'worker SW_JS must return clean 503 Response on offline cache miss');
+  const workerStaticSrc = fs.readFileSync(new URL('./src/worker/routes/static.js', import.meta.url), 'utf8');
+  assert.ok(workerStaticSrc.includes("darayi-shell-v18"));
+  assert.ok(workerStaticSrc.includes("u.pathname.startsWith('/auth/')"), 'worker SW_JS must bypass /auth/ callbacks');
+  assert.ok(workerStaticSrc.includes("u.pathname.startsWith('/.well-known/')"), 'worker SW_JS must bypass /.well-known/ App Links');
+  assert.ok(workerStaticSrc.includes("status:503"), 'worker SW_JS must return clean 503 Response on offline cache miss');
 });
 
 test('shared Promises eliminated in worker.js while concurrent refreshPrices still coalesces without cross-request Promise sharing', async () => {
   __resetWorkerStateForTests();
-  const workerSrc = fs.readFileSync(new URL('./src/worker.js', import.meta.url), 'utf8');
+  const collectWorkerSources = (dirUrl) => {
+    let out = '';
+    for (const entry of fs.readdirSync(dirUrl, { withFileTypes: true })) {
+      const childUrl = new URL(`${entry.name}${entry.isDirectory() ? '/' : ''}`, dirUrl);
+      if (entry.isDirectory()) out += collectWorkerSources(childUrl);
+      else if (entry.name.endsWith('.js')) out += '\n' + fs.readFileSync(childUrl, 'utf8');
+    }
+    return out;
+  };
+  const workerSrc =
+    fs.readFileSync(new URL('./src/worker.js', import.meta.url), 'utf8') +
+    collectWorkerSources(new URL('./src/worker/', import.meta.url));
   assert.equal(/\binFlightRefreshJob\s*=\s*\(\s*async/.test(workerSrc), false);
   assert.equal(/\bhistoryInFlight\.set\([^,]+,\s*(?:p|run)\b/.test(workerSrc), false);
 
@@ -3116,9 +3127,9 @@ test('All local crypto logos, 38 fiat SVG flags, and PWA manifest maskable paths
 
   const pubManifest = JSON.parse(fs.readFileSync(new URL('./public/manifest.webmanifest', import.meta.url), 'utf8'));
   const pubMaskable = pubManifest.icons.find(ic => String(ic.purpose || '').includes('maskable'));
-  const workerSrc = fs.readFileSync(new URL('./src/worker.js', import.meta.url), 'utf8');
+  const workerStaticSrc = fs.readFileSync(new URL('./src/worker/routes/static.js', import.meta.url), 'utf8');
   assert.equal(pubMaskable.src, '/icons/icon-maskable-512.png');
-  assert.ok(workerSrc.includes("src: '/icons/icon-maskable-512.png'"));
+  assert.ok(workerStaticSrc.includes("src: '/icons/icon-maskable-512.png'"));
   assert.ok(fs.existsSync(new URL('./public/icons/icon-maskable-512.png', import.meta.url)));
 
   // Verify index.html keeps exact 6 inline <script> blocks and zero inline on*= handlers
@@ -3742,10 +3753,11 @@ test('chart & UI audit regressions: overnight gap bridges, domestic 1D cache-ske
   assert.ok(html.includes("$('#feedSearchInput')?.addEventListener('input', () => renderFeedsResults())"));
 
   // 4. Worker admin ping must NOT pass cache: 'no-store' (unsupported in Cloudflare Workers runtime -> causes خطا (۰))
-  const workerSrc = fs.readFileSync(new URL('./src/worker.js', import.meta.url), 'utf8');
-  const pingStart = workerSrc.indexOf("if (p.startsWith('/api/admin/feeds/') && p.endsWith('/test') && m === 'POST')");
-  const pingEnd = workerSrc.indexOf("if (p.startsWith('/api/admin/feeds/') && p.endsWith('/toggle') && m === 'POST')", pingStart);
-  const pingSection = workerSrc.slice(pingStart, pingEnd);
+  const workerAdminSrc = fs.readFileSync(new URL('./src/worker/routes/admin.js', import.meta.url), 'utf8');
+  const pingStart = workerAdminSrc.indexOf("if (p.startsWith('/api/admin/feeds/') && p.endsWith('/test') && m === 'POST')");
+  const pingEnd = workerAdminSrc.indexOf("if (p.startsWith('/api/admin/feeds/') && p.endsWith('/toggle') && m === 'POST')", pingStart);
+  assert.ok(pingStart >= 0 && pingEnd > pingStart, 'Worker admin feed ping route must exist in src/worker/routes/admin.js');
+  const pingSection = workerAdminSrc.slice(pingStart, pingEnd);
   assert.equal(/cache\s*:\s*['"]no-store['"]/.test(pingSection), false, 'Cloudflare Worker ping fetch must not use unsupported cache: no-store');
   assert.ok(pingSection.includes("redirect: 'manual'"), 'Worker ping must handle safe redirects manually');
 
@@ -3756,8 +3768,9 @@ test('chart & UI audit regressions: overnight gap bridges, domestic 1D cache-ske
     const flagSvg = fs.readFileSync(flagSvgPath, 'utf8').trim();
     assert.ok(flagSvg.startsWith('<svg'), `public/logos/flags/${code}.svg must contain valid SVG markup`);
   }
-  assert.ok(workerSrc.includes("if (path.startsWith('/logos/flags/') && path.endsWith('.svg') && typeof FLAG_SVGS === 'object' && FLAG_SVGS)"), 'src/worker.js must serve FLAG_SVGS for /logos/flags/*.svg');
-  assert.ok(workerSrc.includes("'content-type': 'image/svg+xml; charset=utf-8'"), 'src/worker.js must serve fiat flags with image/svg+xml');
+  const workerStaticSrc = fs.readFileSync(new URL('./src/worker/routes/static.js', import.meta.url), 'utf8');
+  assert.ok(workerStaticSrc.includes("if (path.startsWith('/logos/flags/') && path.endsWith('.svg') && typeof FLAG_SVGS === 'object' && FLAG_SVGS)"), 'src/worker/routes/static.js must serve FLAG_SVGS for /logos/flags/*.svg');
+  assert.ok(workerStaticSrc.includes("'content-type': 'image/svg+xml; charset=utf-8'"), 'src/worker/routes/static.js must serve fiat flags with image/svg+xml');
 });
 
 test('all fiat currency flags resolve strictly from local public/logos/flags/*.svg with offline LOCAL_FLAG_SVGS recovery and clean unknown fallback', () => {
@@ -5491,16 +5504,19 @@ test('Server-only price architecture (4, 6 & 7): empty snapshot transparency, st
     assert.equal(bodyAfterFailure.items.btc.price, 94000, 'Failed Cron must preserve crypto prices');
 
     // 5. Verify history() does NOT invoke refreshPrices() when live snapshot is empty
-    const workerSrc = fs.readFileSync(new URL('./src/worker.js', import.meta.url), 'utf8');
-    const histIdx = workerSrc.indexOf('export async function history(');
-    const histBody = workerSrc.slice(histIdx, histIdx + 2500);
+    const workerHistorySrc = fs.readFileSync(new URL('./src/worker/market/history.js', import.meta.url), 'utf8');
+    const histIdx = workerHistorySrc.indexOf('export async function history(');
+    assert.ok(histIdx >= 0, 'history() must exist in src/worker/market/history.js');
+    const histBody = workerHistorySrc.slice(histIdx, histIdx + 2500);
     assert.equal(/refreshPrices\s*\(/.test(histBody), false, 'history() must never call refreshPrices()');
 
-    // 6. Verify GET /api/prices route in src/worker.js and server.ts never calls refreshPrices/updateAllPrices
-    const apiPricesIdx = workerSrc.indexOf("if (p === '/api/prices' && m === 'GET')");
-    const apiPricesEnd = workerSrc.indexOf("if (p === '/api/crypto-icons' && m === 'GET')", apiPricesIdx);
-    const apiPricesBlock = workerSrc.slice(apiPricesIdx, apiPricesEnd);
-    assert.equal(/refreshPrices\s*\(/.test(apiPricesBlock), false, 'GET /api/prices in worker.js must never call refreshPrices()');
+    // 6. Verify GET /api/prices route in src/worker/routes/public.js and server.ts never calls refreshPrices/updateAllPrices
+    const workerPublicSrc = fs.readFileSync(new URL('./src/worker/routes/public.js', import.meta.url), 'utf8');
+    const apiPricesIdx = workerPublicSrc.indexOf("if (p === '/api/prices' && m === 'GET')");
+    const apiPricesEnd = workerPublicSrc.indexOf("if (p === '/api/crypto-icons' && m === 'GET')", apiPricesIdx);
+    assert.ok(apiPricesIdx >= 0 && apiPricesEnd > apiPricesIdx, 'GET /api/prices route must exist in src/worker/routes/public.js');
+    const apiPricesBlock = workerPublicSrc.slice(apiPricesIdx, apiPricesEnd);
+    assert.equal(/refreshPrices\s*\(/.test(apiPricesBlock), false, 'GET /api/prices in worker public routes must never call refreshPrices()');
 
     const serverSrc = fs.readFileSync(new URL('./server.ts', import.meta.url), 'utf8');
     const srvPricesIdx = serverSrc.indexOf("app.get('/api/prices'");
@@ -5731,11 +5747,12 @@ test('Server-only precomputed sparklines: Cron populates DO/KV/D1, GET /api/spar
     assert.equal(bodyAfterFail.snapshotId, cron2.sparksSnapshotId);
     assert.ok(bodyAfterFail.sparks.btc?.p?.length >= 6);
 
-    // 8. Verify static guarantees in worker.js, server.ts, and src/index.html
-    const workerSrc = fs.readFileSync(new URL('./src/worker.js', import.meta.url), 'utf8');
-    const apiSparksIdx = workerSrc.indexOf("if (p === '/api/sparks' && m === 'GET')");
-    const apiIconsIdx = workerSrc.indexOf("if (p === '/api/crypto-icons' && m === 'GET')", apiSparksIdx);
-    const apiSparksBlock = workerSrc.slice(apiSparksIdx, apiIconsIdx);
+    // 8. Verify static guarantees in worker public routes, server.ts, and src/index.html
+    const workerPublicSrc = fs.readFileSync(new URL('./src/worker/routes/public.js', import.meta.url), 'utf8');
+    const apiSparksIdx = workerPublicSrc.indexOf("if (p === '/api/sparks' && m === 'GET')");
+    const apiIconsIdx = workerPublicSrc.indexOf("if (p === '/api/crypto-icons' && m === 'GET')", apiSparksIdx);
+    assert.ok(apiSparksIdx >= 0 && apiIconsIdx > apiSparksIdx, 'GET /api/sparks route must exist in src/worker/routes/public.js');
+    const apiSparksBlock = workerPublicSrc.slice(apiSparksIdx, apiIconsIdx);
     assert.equal(/refreshPrices|buildAndPersistServerSparks|klines|wallexHistory/.test(apiSparksBlock), false, 'GET /api/sparks must never fetch upstreams');
 
     const serverSrc = fs.readFileSync(new URL('./server.ts', import.meta.url), 'utf8');

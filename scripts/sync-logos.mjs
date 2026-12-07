@@ -30,7 +30,7 @@ if (SHOW_HELP) {
     '  - public/logos/flags/*.svg        (when not --offline)',
     '  - public/logos/crypto/*           (when not --offline)',
     '  - public/logos/icons.json',
-    '  - src/modules/local-icons.js',
+    '  - src/shared/icons/local-icons.js',
     '  - src/index.html                  (ONLY when --write-html is explicitly passed)'
   ].join('\n'));
   process.exit(0);
@@ -421,7 +421,7 @@ async function main() {
     `  }\n` +
     `  return map;\n` +
     `}\n`;
-  writeIfChanged(path.join(rootDir, 'src', 'modules', 'local-icons.js'), localIconsJs, 'src/modules/local-icons.js');
+  writeIfChanged(path.join(rootDir, 'src', 'shared', 'icons', 'local-icons.js'), localIconsJs, 'src/shared/icons/local-icons.js');
 
   const indexHtmlPath = path.join(rootDir, 'src', 'index.html');
   if (fs.existsSync(indexHtmlPath)) {

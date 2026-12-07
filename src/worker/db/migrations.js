@@ -1,0 +1,463 @@
+// Cloudflare D1 schema reconciliation, non-destructive migrations, and schema readiness state
+import { nowS, HttpError } from '../http.js';
+
+export const REQUIRED_SCHEMA_COLUMNS = {
+  users: ['id', 'email', 'name', 'google_sub', 'password_hash', 'created_at'],
+  sessions: ['id_hash', 'user_id', 'expires_at', 'created_at'],
+  otp_codes: ['email', 'purpose', 'code_hash', 'payload', 'expires_at', 'attempts', 'created_at'],
+  oauth_states: ['state_hash', 'verifier', 'expires_at'],
+  user_data: ['user_id', 'holdings', 'watch', 'featured', 'settings', 'updated_at'],
+  alerts: ['id', 'user_id', 'asset_id', 'direction', 'price', 'triggered_at', 'attempts', 'created_at'],
+  alert_units: ['alert_id', 'currency'],
+  alert_delivery: ['alert_id', 'lease_until', 'retry_at'],
+  alert_state: ['alert_id', 'version'],
+  kv: ['k', 'v', 'updated_at'],
+  price_history: ['asset_id', 't', 'price'],
+  price_history_v2: ['asset_id', 't', 'price', 'src'],
+  api_keys: ['key_hash', 'label', 'active', 'created_at'],
+  rate_limits: ['k', 'count', 'reset_at'],
+  mail_deliveries: ['delivery_id', 'status', 'updated_at'],
+  admin_roles: ['user_id', 'email', 'role', 'granted_by', 'created_at'],
+  schema_migrations: ['version', 'name', 'applied_at', 'status', 'details'],
+  app_auth_codes: ['code_hash', 'user_id', 'session_id_hash', 'token_enc', 'expires_at', 'created_at', 'consumed_at']
+};
+
+export const CURRENT_SCHEMA_FINGERPRINT = 'v6_18t_11i_72c';
+
+let rateLimitSchemaMode = 'standard'; // 'standard' | 'legacy_altered'
+let adminRolesTableEnsured = false;
+let appAuthCodesTableEnsured = false;
+let priceHistorySrcColumnKnown = null; // null | boolean
+let schemaMigrationsEnsured = false;
+
+export function getRateLimitSchemaMode() {
+  return rateLimitSchemaMode;
+}
+
+export function setRateLimitSchemaMode(mode) {
+  if (mode === 'standard' || mode === 'legacy_altered') {
+    rateLimitSchemaMode = mode;
+  }
+}
+
+export function isSchemaMigrationsEnsured() {
+  return schemaMigrationsEnsured;
+}
+
+export function resetMigrationState() {
+  rateLimitSchemaMode = 'standard';
+  adminRolesTableEnsured = false;
+  appAuthCodesTableEnsured = false;
+  priceHistorySrcColumnKnown = null;
+  schemaMigrationsEnsured = false;
+}
+
+export async function getTableColumnsSet(env, tableName, errors = null) {
+  if (!env || !env.DB || !/^[a-zA-Z0-9_]+$/.test(tableName)) return new Set();
+  try {
+    const res = await env.DB.prepare(`PRAGMA table_info(${tableName})`).all();
+    return new Set((res?.results || []).map((c) => String(c.name || '').toLowerCase()).filter(Boolean));
+  } catch (err) {
+    if (Array.isArray(errors)) {
+      errors.push(`pragma_${tableName}: ${String(err?.message || err)}`);
+    }
+    return new Set();
+  }
+}
+
+export async function ensureTableColumns(env, tableName, columnSpecs, errors = null) {
+  const added = [];
+  if (!env || !env.DB || !Array.isArray(columnSpecs) || !columnSpecs.length) return added;
+  const cols = await getTableColumnsSet(env, tableName, errors);
+  for (const [colName, colDef] of columnSpecs) {
+    const lower = String(colName).toLowerCase();
+    if (cols.size > 0 && cols.has(lower)) continue;
+    try {
+      await env.DB.prepare(`ALTER TABLE ${tableName} ADD COLUMN ${colName} ${colDef}`).run();
+      added.push(`${tableName}.${colName}`);
+      cols.add(lower);
+    } catch (err) {
+      const msg = String(err?.message || err);
+      if (/duplicate column name/i.test(msg)) {
+        cols.add(lower);
+      } else if (Array.isArray(errors)) {
+        errors.push(`alter_${tableName}_${colName}: ${msg}`);
+      }
+    }
+  }
+  return added;
+}
+
+export async function ensureAdminRolesTable(env) {
+  if (!env || !env.DB) throw new HttpError(503, 'دیتابیس در دسترس نیست.');
+  if (adminRolesTableEnsured) return;
+  await env.DB.prepare("CREATE TABLE IF NOT EXISTS admin_roles (user_id TEXT PRIMARY KEY, email TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'secondary_admin', granted_by TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL DEFAULT 0)").run();
+  await ensureTableColumns(env, 'admin_roles', [
+    ['email', "TEXT NOT NULL DEFAULT ''"],
+    ['role', "TEXT NOT NULL DEFAULT 'secondary_admin'"],
+    ['granted_by', "TEXT NOT NULL DEFAULT ''"],
+    ['created_at', 'INTEGER NOT NULL DEFAULT 0']
+  ]);
+  await env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_admin_roles_email ON admin_roles(email)').run();
+  adminRolesTableEnsured = true;
+}
+
+export async function ensureAppAuthCodesTable(env) {
+  if (!env || !env.DB) throw new HttpError(503, 'دیتابیس در دسترس نیست.');
+  if (appAuthCodesTableEnsured) return;
+  await env.DB.prepare('CREATE TABLE IF NOT EXISTS app_auth_codes (code_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL, session_id_hash TEXT NOT NULL, token_enc TEXT NOT NULL, expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL DEFAULT 0, consumed_at INTEGER)').run();
+  await env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_app_auth_codes_expires ON app_auth_codes(expires_at)').run();
+  await env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_app_auth_codes_user ON app_auth_codes(user_id)').run();
+  appAuthCodesTableEnsured = true;
+}
+
+export async function ensureLegacyOtpSchema(env) {
+  if (!env || !env.DB) return;
+  try {
+    await env.DB.prepare('CREATE TABLE IF NOT EXISTS otp_codes (email TEXT NOT NULL, purpose TEXT NOT NULL, code_hash TEXT NOT NULL, payload TEXT, expires_at INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (email, purpose))').run();
+  } catch {}
+  await ensureTableColumns(env, 'otp_codes', [
+    ['payload', 'TEXT'],
+    ['attempts', 'INTEGER NOT NULL DEFAULT 0'],
+    ['created_at', 'INTEGER NOT NULL DEFAULT 0']
+  ]);
+  try {
+    await env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_otp_expires ON otp_codes(expires_at)').run();
+  } catch {}
+}
+
+export async function ensureLegacyAlertSchema(env) {
+  if (!env || !env.DB) return;
+  const createStmts = [
+    "CREATE TABLE IF NOT EXISTS alert_units (alert_id TEXT PRIMARY KEY, currency TEXT NOT NULL DEFAULT 'IRT')",
+    "CREATE TABLE IF NOT EXISTS alert_state (alert_id TEXT PRIMARY KEY, version TEXT NOT NULL DEFAULT 'legacy')",
+    'CREATE TABLE IF NOT EXISTS alert_delivery (alert_id TEXT PRIMARY KEY, lease_until INTEGER NOT NULL DEFAULT 0, retry_at INTEGER NOT NULL DEFAULT 0)'
+  ];
+  for (const sql of createStmts) {
+    try { await env.DB.prepare(sql).run(); } catch {}
+  }
+  await ensureTableColumns(env, 'alerts', [
+    ['triggered_at', 'INTEGER'],
+    ['attempts', 'INTEGER NOT NULL DEFAULT 0'],
+    ['created_at', 'INTEGER NOT NULL DEFAULT 0']
+  ]);
+  await ensureTableColumns(env, 'alert_units', [['currency', "TEXT NOT NULL DEFAULT 'IRT'"]]);
+  await ensureTableColumns(env, 'alert_state', [['version', "TEXT NOT NULL DEFAULT 'legacy'"]]);
+  await ensureTableColumns(env, 'alert_delivery', [
+    ['lease_until', 'INTEGER NOT NULL DEFAULT 0'],
+    ['retry_at', 'INTEGER NOT NULL DEFAULT 0']
+  ]);
+  try { await env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_alerts_user ON alerts(user_id)').run(); } catch {}
+  try { await env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_alerts_active ON alerts(triggered_at)').run(); } catch {}
+}
+
+export async function hasPriceHistorySrcColumn(env) {
+  if (!env || !env.DB) return false;
+  if (priceHistorySrcColumnKnown !== null) return priceHistorySrcColumnKnown;
+  try {
+    const cols = await getTableColumnsSet(env, 'price_history_v2');
+    priceHistorySrcColumnKnown = cols.has('src');
+    return priceHistorySrcColumnKnown;
+  } catch {
+    return false;
+  }
+}
+
+export async function ensureDatabaseMigrations(env, opts = {}) {
+  if (!env || !env.DB) {
+    return { ok: false, healthy: false, reason: 'no_db', errors: ['no_db'], addedColumns: [], appliedMigrations: [] };
+  }
+  const force = Boolean(opts && opts.force);
+  if (!force && schemaMigrationsEnsured) {
+    return {
+      ok: true,
+      healthy: true,
+      cached: true,
+      fastPath: false,
+      errors: [],
+      addedColumns: [],
+      missingTables: [],
+      missingColumns: [],
+      missingIndexes: [],
+      rateLimitSchemaMode,
+      appliedMigrations: ['001_fix', '002_admin_roles', '003_legacy_columns', '004_schema_reconcile', '005_android_app_auth', '006_price_history_source']
+    };
+  }
+
+  // مسیر سریع (Cold Start Fast-Path): در شروع مجدد محیط اجرایی جدید، فقط با ۱ کوئری PK وضعیت مهاجرت تاییدشده را بررسی کن
+  if (!force) {
+    try {
+      const migRow = await env.DB.prepare(
+        "SELECT version, status, details FROM schema_migrations WHERE version = '006_price_history_source' LIMIT 1"
+      ).first();
+      if (migRow && migRow.status === 'applied' && migRow.details) {
+        const parsed = JSON.parse(migRow.details);
+        if (parsed && parsed.verified === true && parsed.fingerprint === CURRENT_SCHEMA_FINGERPRINT) {
+          if (parsed.rateLimitSchemaMode === 'legacy_altered' || parsed.rateLimitSchemaMode === 'standard') {
+            rateLimitSchemaMode = parsed.rateLimitSchemaMode;
+          }
+          schemaMigrationsEnsured = true;
+          priceHistorySrcColumnKnown = true;
+          adminRolesTableEnsured = true;
+          appAuthCodesTableEnsured = true;
+          return {
+            ok: true,
+            healthy: true,
+            cached: false,
+            fastPath: true,
+            errors: [],
+            addedColumns: [],
+            missingTables: [],
+            missingColumns: [],
+            missingIndexes: [],
+            rateLimitSchemaMode,
+            appliedMigrations: ['001_fix', '002_admin_roles', '003_legacy_columns', '004_schema_reconcile', '005_android_app_auth', '006_price_history_source']
+          };
+        }
+      }
+    } catch {
+      // اگر جدول schema_migrations هنوز وجود ندارد یا نیاز به بررسی کامل است، ادامه بده
+    }
+  }
+
+  const now = nowS();
+  const errors = [];
+  const tableDdls = [
+    "CREATE TABLE IF NOT EXISTS schema_migrations (version TEXT PRIMARY KEY, name TEXT NOT NULL, applied_at INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'applied', details TEXT NOT NULL DEFAULT '{}')",
+    'CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, email TEXT UNIQUE NOT NULL, name TEXT, google_sub TEXT UNIQUE, password_hash TEXT, created_at INTEGER NOT NULL DEFAULT 0)',
+    'CREATE TABLE IF NOT EXISTS sessions (id_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL, expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL DEFAULT 0)',
+    'CREATE TABLE IF NOT EXISTS otp_codes (email TEXT NOT NULL, purpose TEXT NOT NULL, code_hash TEXT NOT NULL, payload TEXT, expires_at INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (email, purpose))',
+    'CREATE TABLE IF NOT EXISTS oauth_states (state_hash TEXT PRIMARY KEY, verifier TEXT NOT NULL, expires_at INTEGER NOT NULL)',
+    "CREATE TABLE IF NOT EXISTS user_data (user_id TEXT PRIMARY KEY, holdings TEXT NOT NULL DEFAULT '[]', watch TEXT NOT NULL DEFAULT '[]', featured TEXT NOT NULL DEFAULT '[]', settings TEXT NOT NULL DEFAULT '{}', updated_at INTEGER NOT NULL DEFAULT 0)",
+    'CREATE TABLE IF NOT EXISTS alerts (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, asset_id TEXT NOT NULL, direction TEXT NOT NULL, price REAL NOT NULL, triggered_at INTEGER, attempts INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL DEFAULT 0)',
+    "CREATE TABLE IF NOT EXISTS alert_units (alert_id TEXT PRIMARY KEY, currency TEXT NOT NULL DEFAULT 'IRT' CHECK(currency IN ('IRT','USD','USDT')))",
+    'CREATE TABLE IF NOT EXISTS alert_delivery (alert_id TEXT PRIMARY KEY, lease_until INTEGER NOT NULL DEFAULT 0, retry_at INTEGER NOT NULL DEFAULT 0)',
+    "CREATE TABLE IF NOT EXISTS alert_state (alert_id TEXT PRIMARY KEY, version TEXT NOT NULL DEFAULT 'legacy')",
+    'CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT NOT NULL, updated_at INTEGER NOT NULL DEFAULT 0)',
+    'CREATE TABLE IF NOT EXISTS price_history (asset_id TEXT NOT NULL, t INTEGER NOT NULL, price REAL NOT NULL, PRIMARY KEY (asset_id, t))',
+    'CREATE TABLE IF NOT EXISTS price_history_v2 (asset_id TEXT NOT NULL, t INTEGER NOT NULL, price REAL NOT NULL, PRIMARY KEY (asset_id, t))',
+    'CREATE TABLE IF NOT EXISTS api_keys (key_hash TEXT PRIMARY KEY, label TEXT, active INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL DEFAULT 0)',
+    'CREATE TABLE IF NOT EXISTS rate_limits (k TEXT PRIMARY KEY, count INTEGER NOT NULL DEFAULT 0, reset_at INTEGER NOT NULL DEFAULT 0)',
+    'CREATE TABLE IF NOT EXISTS mail_deliveries (delivery_id TEXT PRIMARY KEY, status TEXT NOT NULL, updated_at INTEGER NOT NULL DEFAULT 0)',
+    "CREATE TABLE IF NOT EXISTS admin_roles (user_id TEXT PRIMARY KEY, email TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'secondary_admin', granted_by TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL DEFAULT 0)",
+    'CREATE TABLE IF NOT EXISTS app_auth_codes (code_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL, session_id_hash TEXT NOT NULL, token_enc TEXT NOT NULL, expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL DEFAULT 0, consumed_at INTEGER)'
+  ];
+
+  for (const sql of tableDdls) {
+    try {
+      await env.DB.prepare(sql).run();
+    } catch (err) {
+      errors.push(`table_ddl: ${String(err?.message || err)}`);
+    }
+  }
+
+  const columnMatrix = [
+    ['users', [['name', 'TEXT'], ['google_sub', 'TEXT'], ['password_hash', 'TEXT'], ['created_at', 'INTEGER NOT NULL DEFAULT 0']]],
+    ['sessions', [['created_at', 'INTEGER NOT NULL DEFAULT 0']]],
+    ['otp_codes', [['payload', 'TEXT'], ['attempts', 'INTEGER NOT NULL DEFAULT 0'], ['created_at', 'INTEGER NOT NULL DEFAULT 0']]],
+    ['oauth_states', [['verifier', "TEXT NOT NULL DEFAULT ''"], ['expires_at', 'INTEGER NOT NULL DEFAULT 0']]],
+    ['user_data', [['holdings', "TEXT NOT NULL DEFAULT '[]'"], ['watch', "TEXT NOT NULL DEFAULT '[]'"], ['featured', "TEXT NOT NULL DEFAULT '[]'"], ['settings', "TEXT NOT NULL DEFAULT '{}'"], ['updated_at', 'INTEGER NOT NULL DEFAULT 0']]],
+    ['alerts', [['user_id', "TEXT NOT NULL DEFAULT ''"], ['asset_id', "TEXT NOT NULL DEFAULT ''"], ['direction', "TEXT NOT NULL DEFAULT 'above'"], ['price', 'REAL NOT NULL DEFAULT 0'], ['triggered_at', 'INTEGER'], ['attempts', 'INTEGER NOT NULL DEFAULT 0'], ['created_at', 'INTEGER NOT NULL DEFAULT 0']]],
+    ['alert_units', [['currency', "TEXT NOT NULL DEFAULT 'IRT'"]]],
+    ['alert_delivery', [['lease_until', 'INTEGER NOT NULL DEFAULT 0'], ['retry_at', 'INTEGER NOT NULL DEFAULT 0']]],
+    ['alert_state', [['version', "TEXT NOT NULL DEFAULT 'legacy'"]]],
+    ['kv', [['v', "TEXT NOT NULL DEFAULT ''"], ['updated_at', 'INTEGER NOT NULL DEFAULT 0']]],
+    ['price_history', [['price', 'REAL NOT NULL DEFAULT 0']]],
+    ['price_history_v2', [['price', 'REAL NOT NULL DEFAULT 0'], ['src', "TEXT NOT NULL DEFAULT ''"]]],
+    ['api_keys', [['label', 'TEXT'], ['active', 'INTEGER NOT NULL DEFAULT 1'], ['created_at', 'INTEGER NOT NULL DEFAULT 0']]],
+    ['rate_limits', [['count', 'INTEGER NOT NULL DEFAULT 0'], ['reset_at', 'INTEGER NOT NULL DEFAULT 0']]],
+    ['mail_deliveries', [['status', "TEXT NOT NULL DEFAULT ''"], ['updated_at', 'INTEGER NOT NULL DEFAULT 0']]],
+    ['admin_roles', [['email', "TEXT NOT NULL DEFAULT ''"], ['role', "TEXT NOT NULL DEFAULT 'secondary_admin'"], ['granted_by', "TEXT NOT NULL DEFAULT ''"], ['created_at', 'INTEGER NOT NULL DEFAULT 0']]],
+    ['schema_migrations', [['name', "TEXT NOT NULL DEFAULT ''"], ['applied_at', 'INTEGER NOT NULL DEFAULT 0'], ['status', "TEXT NOT NULL DEFAULT 'applied'"], ['details', "TEXT NOT NULL DEFAULT '{}'"]]],
+    ['app_auth_codes', [['user_id', "TEXT NOT NULL DEFAULT ''"], ['session_id_hash', "TEXT NOT NULL DEFAULT ''"], ['token_enc', "TEXT NOT NULL DEFAULT ''"], ['expires_at', 'INTEGER NOT NULL DEFAULT 0'], ['created_at', 'INTEGER NOT NULL DEFAULT 0'], ['consumed_at', 'INTEGER']]]
+  ];
+
+  const addedColumns = [];
+  for (const [tbl, specs] of columnMatrix) {
+    const newlyAdded = await ensureTableColumns(env, tbl, specs, errors);
+    addedColumns.push(...newlyAdded);
+  }
+
+  if (addedColumns.includes('users.google_sub')) {
+    try {
+      await env.DB.prepare('CREATE UNIQUE INDEX IF NOT EXISTS idx_users_google_sub ON users(google_sub) WHERE google_sub IS NOT NULL').run();
+    } catch (err) {
+      errors.push(`idx_users_google_sub: ${String(err?.message || err)}`);
+    }
+  }
+
+  const rlCols = await getTableColumnsSet(env, 'rate_limits', errors);
+  if (rlCols.has('n') || rlCols.has('win')) {
+    rateLimitSchemaMode = 'legacy_altered';
+  }
+
+  const indexDdls = [
+    'CREATE INDEX IF NOT EXISTS idx_ph2_t ON price_history_v2(t)',
+    'CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id)',
+    'CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at)',
+    'CREATE INDEX IF NOT EXISTS idx_otp_expires ON otp_codes(expires_at)',
+    'CREATE INDEX IF NOT EXISTS idx_oauth_expires ON oauth_states(expires_at)',
+    'CREATE INDEX IF NOT EXISTS idx_alerts_user ON alerts(user_id)',
+    'CREATE INDEX IF NOT EXISTS idx_alerts_active ON alerts(triggered_at)',
+    'CREATE INDEX IF NOT EXISTS idx_rate_limits_reset ON rate_limits(reset_at)',
+    'CREATE INDEX IF NOT EXISTS idx_admin_roles_email ON admin_roles(email)',
+    'CREATE INDEX IF NOT EXISTS idx_app_auth_codes_expires ON app_auth_codes(expires_at)',
+    'CREATE INDEX IF NOT EXISTS idx_app_auth_codes_user ON app_auth_codes(user_id)'
+  ];
+  for (const sql of indexDdls) {
+    try {
+      await env.DB.prepare(sql).run();
+    } catch (err) {
+      errors.push(`index_ddl: ${String(err?.message || err)}`);
+    }
+  }
+
+  const postStatus = await getDatabaseMigrationStatus(env);
+  if (Array.isArray(postStatus.errors) && postStatus.errors.length) {
+    errors.push(...postStatus.errors);
+  }
+  const isHealthy = errors.length === 0 && Boolean(postStatus.healthy);
+  const migStatusLabel = isHealthy ? 'applied' : 'failed';
+
+  const migrationsToRecord = [
+    ['001_fix', 'Base tables, alert auxiliary tables, and core indexes', JSON.stringify({ file: '001_fix.sql', verified: isHealthy })],
+    ['002_admin_roles', 'Secondary and primary admin RBAC table and email index', JSON.stringify({ file: '002_admin_roles.sql', verified: isHealthy })],
+    ['003_legacy_columns', 'Non-destructive legacy column additions for rate_limits, sessions, and alerts', JSON.stringify({ file: '003_legacy_columns.sql', addedColumns, verified: isHealthy })],
+    ['004_schema_reconcile', 'Idempotent schema, index, and migration tracking reconciliation', JSON.stringify({
+      file: '004_schema_reconcile.sql',
+      verified: isHealthy,
+      destructive: false
+    })],
+    ['005_android_app_auth', 'Android OAuth one-time SHA-256 exchange codes table and indexes', JSON.stringify({
+      file: '005_android_app_auth.sql',
+      verified: isHealthy,
+      destructive: false
+    })],
+    ['006_price_history_source', 'Add source (src) column to price_history_v2 for domestic chart source continuity', JSON.stringify({
+      file: '006_price_history_source.sql',
+      fingerprint: CURRENT_SCHEMA_FINGERPRINT,
+      verified: isHealthy,
+      addedColumns,
+      rateLimitSchemaMode,
+      missingTables: postStatus.missingTables,
+      missingColumns: postStatus.missingColumns,
+      missingIndexes: postStatus.missingIndexes,
+      errors,
+      destructive: false
+    })]
+  ];
+  for (const [ver, name, details] of migrationsToRecord) {
+    try {
+      await env.DB.prepare(
+        "INSERT INTO schema_migrations(version, name, applied_at, status, details) VALUES(?, ?, ?, ?, ?) ON CONFLICT(version) DO UPDATE SET name=excluded.name, status=excluded.status, details=excluded.details, applied_at=CASE WHEN schema_migrations.applied_at > 0 THEN schema_migrations.applied_at ELSE excluded.applied_at END"
+      ).bind(ver, name, now, migStatusLabel, details).run();
+    } catch (err) {
+      errors.push(`record_migration_${ver}: ${String(err?.message || err)}`);
+    }
+  }
+
+  const finalOk = errors.length === 0 && isHealthy;
+  schemaMigrationsEnsured = finalOk;
+  if (finalOk) {
+    priceHistorySrcColumnKnown = true;
+    adminRolesTableEnsured = true;
+    appAuthCodesTableEnsured = true;
+  }
+  return {
+    ok: finalOk,
+    healthy: finalOk,
+    cached: false,
+    fastPath: false,
+    errors,
+    addedColumns,
+    missingTables: postStatus.missingTables,
+    missingColumns: postStatus.missingColumns,
+    missingIndexes: postStatus.missingIndexes,
+    rateLimitSchemaMode,
+    appliedMigrations: finalOk ? migrationsToRecord.map((m) => m[0]) : []
+  };
+}
+
+export async function getDatabaseMigrationStatus(env) {
+  if (!env || !env.DB) {
+    throw new HttpError(503, 'دیتابیس در دسترس نیست.');
+  }
+  const requiredTables = Object.keys(REQUIRED_SCHEMA_COLUMNS);
+  const requiredIndexes = [
+    'idx_ph2_t', 'idx_sessions_user', 'idx_sessions_expires', 'idx_otp_expires',
+    'idx_oauth_expires', 'idx_alerts_user', 'idx_alerts_active', 'idx_rate_limits_reset',
+    'idx_admin_roles_email', 'idx_app_auth_codes_expires', 'idx_app_auth_codes_user'
+  ];
+
+  const errors = [];
+  let masterRows = [];
+  try {
+    const res = await env.DB.prepare("SELECT type, name, tbl_name FROM sqlite_master WHERE type IN ('table', 'index') AND name NOT LIKE 'sqlite_%' ORDER BY type, name").all();
+    masterRows = res?.results || [];
+  } catch (err) {
+    errors.push(`sqlite_master: ${String(err?.message || err)}`);
+  }
+
+  const existingTables = new Set(masterRows.filter((r) => r.type === 'table').map((r) => r.name));
+  const existingIndexes = new Set(masterRows.filter((r) => r.type === 'index').map((r) => r.name));
+  const missingTables = requiredTables.filter((t) => !existingTables.has(t));
+  const missingIndexes = requiredIndexes.filter((idx) => !existingIndexes.has(idx));
+
+  const tableColumns = {};
+  const missingColumns = [];
+  for (const tbl of requiredTables) {
+    const reqCols = REQUIRED_SCHEMA_COLUMNS[tbl] || [];
+    if (!existingTables.has(tbl)) {
+      tableColumns[tbl] = [];
+      for (const rc of reqCols) {
+        missingColumns.push(`${tbl}.${rc}`);
+      }
+      continue;
+    }
+    const colsSet = await getTableColumnsSet(env, tbl, errors);
+    tableColumns[tbl] = [...colsSet];
+    for (const rc of reqCols) {
+      if (!colsSet.has(rc.toLowerCase())) {
+        missingColumns.push(`${tbl}.${rc}`);
+      }
+    }
+  }
+
+  const rateLimitsColumns = tableColumns.rate_limits || [];
+  const adminRolesColumns = tableColumns.admin_roles || [];
+  if (rateLimitsColumns.includes('n') || rateLimitsColumns.includes('win')) {
+    rateLimitSchemaMode = 'legacy_altered';
+  }
+
+  let migrations = [];
+  if (existingTables.has('schema_migrations')) {
+    try {
+      const mRes = await env.DB.prepare('SELECT version, name, applied_at, status, details FROM schema_migrations ORDER BY version ASC').all();
+      migrations = mRes?.results || [];
+    } catch (err) {
+      errors.push(`schema_migrations_read: ${String(err?.message || err)}`);
+    }
+  }
+
+  const healthy =
+    errors.length === 0 &&
+    missingTables.length === 0 &&
+    missingColumns.length === 0 &&
+    missingIndexes.length === 0 &&
+    rateLimitsColumns.includes('count') &&
+    rateLimitsColumns.includes('reset_at');
+
+  return {
+    ok: errors.length === 0,
+    healthy,
+    errors,
+    missingTables,
+    missingColumns,
+    missingIndexes,
+    tableColumns,
+    rateLimitsColumns,
+    adminRolesColumns,
+    rateLimitSchemaMode,
+    migrations
+  };
+}

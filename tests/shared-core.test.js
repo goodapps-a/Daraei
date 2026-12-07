@@ -1,0 +1,783 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import * as market from '../src/shared/market/index.js';
+import * as security from '../src/shared/security/index.js';
+import * as icons from '../src/shared/icons/index.js';
+import * as providers from '../src/shared/providers/index.js';
+import * as history from '../src/shared/history/index.js';
+import * as sparks from '../src/shared/sparks/index.js';
+
+import * as compatMarketCore from '../src/modules/market-core.js';
+import * as compatSecurity from '../src/modules/security.js';
+import * as compatLocalIcons from '../src/modules/local-icons.js';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const ROOT = path.resolve(__dirname, '..');
+const SHARED_DIR = path.join(ROOT, 'src', 'shared');
+
+function walkJsFiles(dir) {
+  const out = [];
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) out.push(...walkJsFiles(full));
+    else if (entry.isFile() && entry.name.endsWith('.js')) out.push(full);
+  }
+  return out.sort();
+}
+
+function extractImports(src) {
+  const specs = [];
+  const re = /\b(?:import|export)\s+(?:[\s\S]*?\s+from\s+)?['"]([^'"]+)['"]/g;
+  let m;
+  while ((m = re.exec(src)) !== null) {
+    specs.push(m[1]);
+  }
+  return specs;
+}
+
+test('1. Dependency boundaries, runtime isolation, acyclic import DAG, and compat barrels', () => {
+  const files = walkJsFiles(SHARED_DIR);
+  assert.ok(files.length >= 18, `Expected >= 18 shared module files, got ${files.length}`);
+
+  const forbiddenImportPatterns = [
+    /(?:^|\/)worker\.js$/,
+    /(?:^|\/)server\.ts$/,
+    /^express(?:\/|$)/,
+    /^node:/,
+    /^cloudflare:/
+  ];
+  const forbiddenRuntimeTokens = [
+    /\benv\.DB\b/,
+    /\benv\.PRICES_KV\b/,
+    /\benv\.PRICE_COORDINATOR\b/,
+    /\bcaches\.default\b/,
+    /\bprocess\.env\b/
+  ];
+
+  // Allowed cross-domain dependencies for each top-level folder under src/shared/
+  const allowedCrossDomains = {
+    market: new Set([]),
+    security: new Set([]),
+    icons: new Set([]),
+    history: new Set(['market']),
+    providers: new Set(['market', 'history']),
+    sparks: new Set(['market', 'history'])
+  };
+
+  const graph = new Map();
+
+  for (const absPath of files) {
+    const rel = path.relative(SHARED_DIR, absPath).replace(/\\/g, '/');
+    const domain = rel.split('/')[0];
+    const src = fs.readFileSync(absPath, 'utf8');
+    const imports = extractImports(src);
+    const edges = [];
+
+    for (const tok of forbiddenRuntimeTokens) {
+      assert.doesNotMatch(src, tok, `Shared module ${rel} must not reference runtime binding ${tok}`);
+    }
+
+    for (const spec of imports) {
+      for (const pat of forbiddenImportPatterns) {
+        assert.doesNotMatch(spec, pat, `Shared module ${rel} has forbidden import "${spec}"`);
+      }
+      if (spec.startsWith('.')) {
+        const resolved = path.resolve(path.dirname(absPath), spec);
+        assert.ok(
+          resolved.startsWith(SHARED_DIR + path.sep),
+          `Shared module ${rel} must not import outside src/shared/: "${spec}"`
+        );
+        const targetRel = path.relative(SHARED_DIR, resolved).replace(/\\/g, '/');
+        const targetDomain = targetRel.split('/')[0];
+        if (targetDomain !== domain) {
+          assert.ok(
+            allowedCrossDomains[domain]?.has(targetDomain),
+            `Disallowed cross-domain import in ${rel}: ${domain} -> ${targetDomain} (${spec})`
+          );
+          if (domain === 'providers' || domain === 'sparks') {
+            if (targetDomain === 'history') {
+              assert.equal(
+                targetRel,
+                'history/series.js',
+                `${rel} may only import history/series.js from history, got ${targetRel}`
+              );
+            }
+          }
+        }
+        edges.push(targetRel);
+      }
+    }
+    graph.set(rel, edges);
+  }
+
+  // Verify strictly acyclic import graph via 3-color DFS
+  const state = new Map(); // 0=unvisited, 1=visiting, 2=done
+  const dfs = (node, stack) => {
+    state.set(node, 1);
+    for (const next of graph.get(node) || []) {
+      const s = state.get(next) || 0;
+      if (s === 1) {
+        assert.fail(`Cycle detected in src/shared import graph: ${[...stack, next].join(' -> ')}`);
+      }
+      if (s === 0) dfs(next, [...stack, next]);
+    }
+    state.set(node, 2);
+  };
+  for (const node of graph.keys()) {
+    if ((state.get(node) || 0) === 0) dfs(node, [node]);
+  }
+
+  // Backward-compatible re-export barrels under src/modules/
+  for (const fn of [
+    'NERKHARA_MAP', 'BONBAST_MAP', 'parseBonbastPayload', 'preservePricePrecision',
+    'DOMESTIC_META', 'ALL_DOMESTIC_IDS', 'D1_HISTORY_ASSET_IDS', 'KV_SNAPSHOT_VERSION',
+    'SPARKS_SNAPSHOT_VERSION', 'downsampleSparkPoints', 'mergeRollingSparkPoints',
+    'normalizeHistorySourceTag', 'selectConsistentIntradaySeries', 'isArchiveAnchorCompatible',
+    'isLivePointCompatibleWithChart', 'buildHistoryMetadata', 'resolveCryptoIconByAssetId',
+    'filterIsolatedHistorySpikes', 'pruneStaleCryptoItems', 'setBoundedMapEntry'
+  ]) {
+    assert.ok(fn in compatMarketCore, `src/modules/market-core.js must re-export ${fn}`);
+  }
+  for (const fn of [
+    'SEC_HEADERS', 'PROD_CSP', 'buildHtmlCsp', 'extractInlineScriptBodies',
+    'hashPassword', 'verifyPassword', 'cleanData', 'validateTransactions', 'isSafePublicUrl'
+  ]) {
+    assert.ok(fn in compatSecurity, `src/modules/security.js must re-export ${fn}`);
+  }
+  assert.equal(typeof compatLocalIcons.buildLocalCryptoIconsMap, 'function');
+  assert.equal(typeof compatLocalIcons.LOCAL_CRYPTO_PNG_LIST, 'string');
+  assert.equal(typeof compatLocalIcons.LOCAL_FLAG_CODE_LIST, 'string');
+  assert.ok(compatLocalIcons.LOCAL_CRYPTO_EXTRA_MAP && typeof compatLocalIcons.LOCAL_CRYPTO_EXTRA_MAP === 'object');
+  assert.ok(Object.keys(compatLocalIcons.buildLocalCryptoIconsMap()).length > 100);
+});
+
+test('2. Domestic provider priority, admin override, paired usd/eur check, and fallback chain', async () => {
+  const nowSec = 1790000000;
+  const isoNow = new Date((nowSec - 60) * 1000).toISOString();
+
+  // Default priority: NerkhAra -> Bonbast -> IranMarket -> Nerkhsanj -> PersianToolbox
+  const mockFetchJson = async (url) => {
+    if (url.includes('nerkhara.com')) {
+      return {
+        stale: false,
+        generated_utc: isoNow,
+        items: [
+          { id: 'usd', unit: 'IRT', price: 91000, change_pct: 1.25, updated_utc: isoNow, method: 'median', sources: 4 },
+          { id: 'eur', unit: 'IRT', price: 99000, change_pct: 0.8, updated_utc: isoNow }
+        ]
+      };
+    }
+    if (url.includes('iran-market.github.io')) {
+      return {
+        data: {
+          generated_at: isoNow,
+          categories: {
+            currency: [
+              { symbol: 'USD_IRR_FREE', price: 92000, change_pct: 2.0, timestamp: isoNow },
+              { symbol: 'EUR_IRR_FREE', price: 100000, change_pct: 1.5, timestamp: isoNow },
+              { symbol: 'CAD_IRR_FREE', price: 66500, change_pct: 0.4, timestamp: isoNow }
+            ],
+            gold: [
+              { symbol: 'GOLD_24K_IRR', price: 8500000, change_pct: 0.9, timestamp: isoNow }
+            ]
+          }
+        }
+      };
+    }
+    if (url.includes('nerkh.jahankhahan.shop/data/live.json')) {
+      return {
+        date: '1405/06/20',
+        time: '12:00',
+        rates: { silver: 112000 },
+        change: { silver: 0.5 }
+      };
+    }
+    if (url.includes('persiantoolbox.ir')) {
+      return {
+        ok: true,
+        data: {
+          timestamp: isoNow,
+          gold: { pricePerGram: 65000000, change24h: 1.1 },
+          currencies: { IRR: { rate: 905000, change24h: 0.3 } }
+        }
+      };
+    }
+    throw new Error('HTTP 404');
+  };
+
+  const mockBonbast = async () => ({
+    dict: {
+      usd: { price: 91500, srcTs: nowSec - 30 },
+      eur: { price: 99500, srcTs: nowSec - 30 },
+      gbp: { price: 117000, srcTs: nowSec - 30 }
+    },
+    ts: nowSec - 30
+  });
+
+  const batch1 = await providers.fetchDomesticAndTetherBatch({
+    fetchJson: mockFetchJson,
+    fetchBonbast: mockBonbast,
+    getPrevCloses: async () => ({ gbp: [115000] }),
+    systemFeeds: market.DEFAULT_SYSTEM_FEEDS,
+    nowSec
+  });
+
+  const byId1 = Object.fromEntries(batch1.domesticRecords.map((r) => [r.id, r]));
+  assert.equal(byId1.usd.src, 'nerkhara');
+  assert.equal(byId1.eur.src, 'nerkhara');
+  assert.equal(byId1.gbp.src, 'bonbast');
+  assert.equal(byId1.cad.src, 'iran_market');
+  assert.equal(byId1.silver999.src, 'nerkhsanj');
+  assert.equal(byId1.gold18.src, 'persiantoolbox');
+  assert.equal(byId1.gold18.price, 6500000); // Rial / 10 -> Toman
+
+  // Admin priority override: move Bonbast ahead of NerkhAra
+  const customFeeds = market.DEFAULT_SYSTEM_FEEDS.map((f) => {
+    if (f.id === 'f_bonbast') return { ...f, priority: 1 };
+    if (f.id === 'f_nerkhara') return { ...f, priority: 2 };
+    return f;
+  });
+  const batch2 = await providers.fetchDomesticAndTetherBatch({
+    fetchJson: mockFetchJson,
+    fetchBonbast: mockBonbast,
+    systemFeeds: customFeeds,
+    nowSec
+  });
+  const byId2 = Object.fromEntries(batch2.domesticRecords.map((r) => [r.id, r]));
+  assert.equal(byId2.usd.src, 'bonbast');
+  assert.equal(byId2.eur.src, 'bonbast');
+
+  // Paired usd/eur guard: if NerkhAra only has usd (no eur), both usd and eur prefer Bonbast which has both
+  const pairedRes = providers.resolvePrimaryDomesticAssets({
+    naDict: { usd: { price: 91000, srcTs: nowSec } },
+    bbDict: { usd: { price: 91500, srcTs: nowSec }, eur: { price: 99500, srcTs: nowSec } },
+    imDict: {},
+    domesticFeedOrder: ['nerkhara', 'bonbast', 'iran_market']
+  });
+  const pairedById = Object.fromEntries(pairedRes.records.map((r) => [r.id, r]));
+  assert.equal(pairedById.usd.src, 'bonbast');
+  assert.equal(pairedById.eur.src, 'bonbast');
+});
+
+test('3. Tether 6-tier fallback order and crypto exchange priority/filtering', async () => {
+  // Tier 1: Wallex
+  const t1 = await providers.fetchTetherRate({
+    fetchJson: async (url) => {
+      if (url.includes('wallex.ir/v1/markets')) return { result: { symbols: { USDTTMN: { stats: { lastPrice: '92100.4', '24h_ch': '0.8' } } } } };
+      throw new Error('fail');
+    }
+  });
+  assert.equal(t1.source, 'wallex');
+  assert.equal(t1.record.price, 92100);
+
+  // Tier 2: NerkhAra when Wallex fails
+  const t2 = await providers.fetchTetherRate({
+    fetchJson: async () => { throw new Error('wallex down'); },
+    naDict: { usdt: { price: 92200, change_pct: 1.1, srcTs: 1790000000, method: 'volume-weighted', sources: 3 } }
+  });
+  assert.equal(t2.source, 'nerkhara');
+  assert.equal(t2.record.extra.priceType, 'volume-weighted');
+
+  // Tier 3: Nobitex via IranMarket
+  const t3 = await providers.fetchTetherRate({
+    fetchJson: async () => { throw new Error('wallex down'); },
+    imDict: { USDT_IRR: { price: 92300, change_pct: -0.4, srcTs: 1790000000 } }
+  });
+  assert.equal(t3.source, 'nobitex');
+
+  // Tier 4: Tetherland -> Tier 5: Bitpin -> Tier 6: Wallex depth mid
+  const t4 = await providers.fetchTetherRate({
+    fetchJson: async (url) => {
+      if (url.includes('tetherland.com')) return { data: { currencies: { USDT: { price: 92400, diff24d: 0.2 } } } };
+      throw new Error('fail');
+    }
+  });
+  assert.equal(t4.source, 'tetherland');
+
+  const t5 = await providers.fetchTetherRate({
+    fetchJson: async (url) => {
+      if (url.includes('bitpin.ir')) return { results: [{ code: 'USDT_IRT', price: 92500, price_info: { change: 0.5 } }] };
+      throw new Error('fail');
+    }
+  });
+  assert.equal(t5.source, 'bitpin');
+
+  const t6 = await providers.fetchTetherRate({
+    fetchJson: async (url) => {
+      if (url.includes('wallex.ir/v1/depth')) return { result: { bid: [{ price: 92000 }], ask: [{ price: 92200 }] } };
+      throw new Error('fail');
+    }
+  });
+  assert.equal(t6.source, 'wallex_depth_mid');
+  assert.equal(t6.record.price, 92100);
+  assert.equal(t6.record.extra.priceType, 'mid');
+
+  // Crypto exchange priority, filtering (stables/leveraged/non-crypto), and <15 rejection
+  const makeTickers = (count, prefix = 'COIN') =>
+    Array.from({ length: count }, (_, i) => ({
+      base: `${prefix}${i}`,
+      pair: `${prefix}${i}-USDT`,
+      last: 10 + i,
+      open: 9 + i,
+      vol: 100000 + i * 1000,
+      ts: 1790000000
+    }));
+
+  const calls = [];
+  const fakeSources = {
+    kucoin: {
+      async tickers() {
+        calls.push('kucoin');
+        // Too few valid rows after filtering out stables & leveraged tokens -> must fallback
+        return [
+          { base: 'USDC', pair: 'USDC-USDT', last: 1, open: 1, vol: 999999, ts: 1790000000 },
+          { base: 'BTC3L', pair: 'BTC3L-USDT', last: 2, open: 2, vol: 999999, ts: 1790000000 },
+          ...makeTickers(5, 'SMALL')
+        ];
+      }
+    },
+    okx: {
+      async tickers() {
+        calls.push('okx');
+        throw new Error('timeout');
+      }
+    },
+    gate: {
+      async tickers() {
+        calls.push('gate');
+        return [
+          { base: 'USDC', pair: 'USDC_USDT', last: 1, open: 1, vol: 999999, ts: null },
+          { base: 'ETH3S', pair: 'ETH3S_USDT', last: 5, open: 5, vol: 999999, ts: null },
+          ...makeTickers(20, 'TOK')
+        ];
+      }
+    },
+    binance: {
+      async tickers() {
+        calls.push('binance');
+        return makeTickers(20, 'BNB');
+      }
+    }
+  };
+
+  const cryptoRes = await providers.fetchCryptoTickersWithFallback({
+    sources: fakeSources,
+    systemFeeds: market.DEFAULT_SYSTEM_FEEDS,
+    cap: 50
+  });
+  assert.equal(cryptoRes.ok, true);
+  assert.equal(cryptoRes.source, 'gate');
+  assert.deepEqual(calls, ['kucoin', 'okx', 'gate']);
+  assert.equal(cryptoRes.rows.length, 20);
+  assert.equal(cryptoRes.rows.some((r) => r.base === 'USDC' || r.base === 'ETH3S'), false);
+});
+
+test('4. Feed parsing, Jalali time, prevCloses, and unchanged-price timestamp preservation', () => {
+  const nowSec = 1790000000;
+  const freshIso = new Date((nowSec - 120) * 1000).toISOString();
+  const staleIso = new Date((nowSec - 90 * 3600) * 1000).toISOString();
+
+  const na = providers.parseNerkharaLatest({
+    stale: false,
+    generated_utc: freshIso,
+    items: [
+      { id: 'usd', unit: 'IRT', price: 91000, updated_utc: freshIso },
+      { id: 'eur', unit: 'IRT', price: 99000, stale: true, updated_utc: freshIso },
+      { id: 'gbp', unit: 'IRT', price: 115000, updated_utc: staleIso },
+      { id: 'btc', unit: 'USD', price: 90000, updated_utc: freshIso }
+    ]
+  }, nowSec);
+  assert.ok(na.usd);
+  assert.equal(na.eur, undefined);
+  assert.equal(na.gbp, undefined);
+  assert.equal(na.btc, undefined);
+
+  // Jalali conversion & domesticTime
+  const [gy, gm, gd] = market.jalaliToGregorian(1403, 1, 1);
+  assert.deepEqual([gy, gm, gd], [2024, 3, 20]);
+  const dt = market.domesticTime({ date: '1403/01/01', time: '12:00' }, Date.UTC(2024, 2, 21));
+  assert.equal(dt, Math.floor((Date.UTC(2024, 2, 20, 12, 0) - 12600000) / 1000));
+
+  // Archive prevCloses extraction + resolveDomesticChange
+  const archiveText = `{"items":[{"key":"dollar","days":[["1403/01/01",88000],["1403/01/02",90000]]}]}`;
+  const prevMap = market.parseDomesticPrevClosesFromArchiveText(archiveText);
+  assert.deepEqual(prevMap.usd, [88000, 90000]);
+  assert.equal(market.resolveDomesticChange('usd', 91800, 0, prevMap, null), 2);
+  assert.equal(market.resolveDomesticChange('usd', 91800, -1.35, prevMap, null), -1.35);
+
+  // buildPriceItemRecord preserves original timestamp when price is unchanged and no sourceTimestamp is given
+  const oldItem = { price: 91000, change: 1.2, t: nowSec - 600, sourceTimestamp: nowSec - 600, receivedAt: nowSec - 590 };
+  const unchanged = market.buildPriceItemRecord({
+    oldItem,
+    price: 91000,
+    change: null,
+    src: 'wallex',
+    sourceTimestamp: null,
+    unit: 'IRT',
+    nowSec
+  });
+  assert.equal(unchanged.effectiveT, nowSec - 600);
+  assert.equal(unchanged.record.sourceTimestamp, nowSec - 600);
+  assert.equal(unchanged.record.receivedAt, nowSec - 590);
+  assert.equal(unchanged.record.checkedAt, nowSec);
+  assert.equal(unchanged.record.change, 1.2);
+});
+
+test('5. Bonbast 2-step handshake, cookie forwarding, scaling, reset/stale rejection, and Wallex parsing', async () => {
+  const nowSec = Math.floor(Date.UTC(2026, 6, 15, 12, 0, 0) / 1000);
+  let capturedCookie = '';
+  let capturedBody = '';
+
+  const bonbastRes = await providers.fetchBonbastData({
+    nowSec,
+    fetchImpl: async (url, init) => {
+      if (url === 'https://www.bonbast.com/') {
+        return new Response(`<script>$.post('/json', {param: "abc_token_123"});</script>`, {
+          status: 200,
+          headers: { 'set-cookie': 'st_bb=xyz789; Path=/; HttpOnly' }
+        });
+      }
+      if (url === 'https://www.bonbast.com/json') {
+        capturedCookie = init.headers.cookie || '';
+        capturedBody = String(init.body || '');
+        return new Response(JSON.stringify({
+          usd1: '91,500',
+          eur1: '99,200',
+          iqd1: '7,050', // per 100 IQD -> scaled /100
+          last_modified: 'Jul 15, 2026 11:45'
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      return new Response('', { status: 404 });
+    }
+  });
+
+  assert.equal(capturedCookie, 'st_bb=xyz789');
+  assert.equal(capturedBody, 'param=abc_token_123');
+  assert.equal(bonbastRes.dict.usd.price, 91500);
+  assert.equal(bonbastRes.dict.eur.price, 99200);
+  assert.equal(bonbastRes.dict.iqd.price, 70.5);
+
+  // Reset & >72h stale payloads rejected
+  assert.deepEqual(providers.parseBonbastPayload({ reset: true, usd1: '91000' }, nowSec).dict, {});
+  assert.deepEqual(providers.parseBonbastPayload({ usd1: '91000', last_modified: 'Jul 10, 2026 00:00' }, nowSec).dict, {});
+
+  // Graceful network error
+  const failedBonbast = await providers.fetchBonbastData({
+    nowSec,
+    fetchImpl: async () => { throw new Error('network error'); }
+  });
+  assert.deepEqual(failedBonbast, { dict: {}, ts: null });
+
+  // Wallex UDF parsing: deduplication + isolated single-tick spike removal
+  const wNow = 1790000000;
+  const wPts = providers.parseWallexUdfHistory({
+    s: 'ok',
+    t: [wNow - 3600, wNow - 2700, wNow - 1800, wNow - 1795, wNow - 900, wNow - 300],
+    c: [91000, 91100, 91200, 140000, 91300, 91400]
+  }, { range: '1D', nowSec: wNow });
+  assert.equal(wPts.some((p) => p[1] === 140000), false, 'Isolated Wallex spike must be filtered out');
+  assert.ok(wPts.length >= 4);
+
+  // Wallex error fallback returns []
+  const wErr = await providers.fetchWallexHistory({
+    symbol: 'USDTTMN',
+    range: '1D',
+    nowSec: wNow,
+    fetchJson: async () => { throw new Error('timeout'); }
+  });
+  assert.deepEqual(wErr, []);
+});
+
+test('6. Domestic 1H/1D source continuity, anchor compatibility, and multi-day source alignment', async () => {
+  const now = 1790000000;
+  const intradayTicks = [
+    [now - 3000, 91000, 'nerkhara'],
+    [now - 2400, 94500, 'bonbast'], // transient outage from different source
+    [now - 1800, 91200, 'nerkhara'],
+    [now - 600, 91400, 'nerkhara']
+  ];
+  const liveItem = { price: 91500, src: 'nerkhara', t: now - 120, sourceTimestamp: now - 120 };
+
+  const res1H = await history.resolveArchiveHistory({
+    id: 'usd',
+    range: '1H',
+    liveItem,
+    nowSec: now,
+    adapters: {
+      getIntradayPoints: async () => intradayTicks
+    }
+  });
+  assert.equal(res1H.chartSource, 'nerkhara');
+  assert.deepEqual(res1H.points.map((p) => p[1]), [91000, 91200, 91400, 91500]);
+
+  // 1D with compatible NerkhAra anchor vs incompatible IranMarket anchor
+  const dayStr = new Date((now - 86400) * 1000).toISOString().slice(0, 10);
+  const res1D = await history.resolveArchiveHistory({
+    id: 'usd',
+    range: '1D',
+    liveItem,
+    nowSec: now,
+    adapters: {
+      getIntradayPoints: async () => intradayTicks,
+      fetchNerkharaDaily: async () => ({ points: [[dayStr, 90700]] }),
+      fetchIranMarketDaily: async () => ({ meta: { unit: 'toman' }, data: [{ date: dayStr, open: 86000, close: 86500 }] })
+    }
+  });
+  assert.equal(res1D.chartSource, 'nerkhara');
+  assert.equal(res1D.points[0][1], 90700);
+  assert.equal(res1D.points.some((p) => p[1] === 86500 || p[1] === 94500), false);
+
+  // Multi-day (1W) prefers NerkhAra when live source is NerkhAra
+  const d1 = new Date((now - 5 * 86400) * 1000).toISOString().slice(0, 10);
+  const d2 = new Date((now - 3 * 86400) * 1000).toISOString().slice(0, 10);
+  const d3 = new Date((now - 1 * 86400) * 1000).toISOString().slice(0, 10);
+  const res1W = await history.resolveArchiveHistory({
+    id: 'usd',
+    range: '1W',
+    liveItem,
+    nowSec: now,
+    adapters: {
+      getRecentIntradayForMultiTail: async () => [],
+      fetchNerkharaDaily: async () => ({ points: [[d1, 90000], [d2, 90500], [d3, 91200]] }),
+      fetchIranMarketDaily: async () => ({ meta: { unit: 'toman' }, data: [{ date: d1, close: 87000 }, { date: d2, close: 87500 }] })
+    }
+  });
+  assert.equal(res1W.source, 'nerkhara');
+  assert.equal(res1W.chartSource, 'nerkhara');
+  assert.equal(res1W.points.at(-1)[1], 91500);
+});
+
+test('7. Exchange crypto history (1Y avoids OKX first + fallback race) & sparkline builder', async () => {
+  const now = 1790000000;
+  const order1Y = history.resolveExchangeHistoryOrder('1Y', 'okx');
+  assert.equal(order1Y[0], 'kucoin');
+  assert.ok(order1Y.indexOf('gate') < order1Y.indexOf('okx'));
+
+  const tried = [];
+  const exHit = await history.resolveExchangeCryptoHistory({
+    id: 'btc',
+    range: '1D',
+    liveItem: { sym: 'BTC', src: 'kucoin', pair: 'BTC-USDT', price: 95200, t: now - 30, sourceTimestamp: now - 30 },
+    nowSec: now,
+    liveRefTs: now - 30,
+    sources: {
+      kucoin: {
+        async klines() {
+          tried.push('kucoin');
+          throw new Error('rate limit');
+        }
+      },
+      okx: {
+        async klines() {
+          tried.push('okx');
+          return [
+            [now - 7200, 94500],
+            [now - 3600, 94800],
+            [now - 1800, 95000]
+          ];
+        }
+      },
+      gate: {
+        async klines() {
+          tried.push('gate');
+          throw new Error('down');
+        }
+      }
+    }
+  });
+  assert.equal(exHit.name, 'okx');
+  assert.equal(tried[0], 'kucoin');
+  // Because live src is kucoin while chart src is okx, live tail must NOT be blindly appended
+  assert.equal(exHit.points.at(-1)[1], 95000);
+
+  // buildSparksSnapshot: domestic cold-start archive backfill + USDT Wallex fallback + crypto backfill + epoch abort
+  const items = {
+    usd: { price: 91500, src: 'nerkhara', unit: 'IRT', t: now - 60, sourceTimestamp: now - 60 },
+    usdt: { price: 92000, src: 'wallex', unit: 'IRT', t: now - 60, sourceTimestamp: now - 60 },
+    btc: { crypto: 1, sym: 'BTC', pair: 'BTC-USDT', src: 'kucoin', unit: 'USDT', price: 95200, vol: 9e8, change: 3.2, t: now - 60, sourceTimestamp: now - 60 }
+  };
+  const cooldowns = new Map();
+  const built = await sparks.buildSparksSnapshot({
+    prevSnap: sparks.emptySparksSnapshot(),
+    items,
+    nowSec: now,
+    domesticSeriesMap: new Map(),
+    options: { sparseDomArchiveBackfill: true, maxCryptoBackfill: 4, cryptoConcurrency: 2 },
+    adapters: {
+      canAttemptBackfill: (k, t) => t >= (cooldowns.get(k) || 0),
+      onBackfillResult: (k, ok, t) => ok ? cooldowns.delete(k) : cooldowns.set(k, t + 600),
+      fetchDomestic1DArchive: async () => ({
+        points: [[now - 43200, 90800], [now - 60, 91500]],
+        source: 'd1_intraday',
+        chartSource: 'nerkhara'
+      }),
+      fetchUsdt1DWallex: async () => [[now - 7200, 91700], [now - 3600, 91900]],
+      fetchCrypto1HKlines: async () => ({
+        srcName: 'kucoin',
+        points: [[now - 7200, 94200], [now - 3600, 94900]]
+      })
+    }
+  });
+  assert.equal(built.changed, true);
+  assert.equal(built.aborted, false);
+  assert.equal(built.snapshot.sparks.usd.u, 'nerkhara');
+  assert.equal(built.snapshot.sparks.usdt.u, 'wallex');
+  assert.equal(built.snapshot.sparks.btc.u, 'kucoin');
+  assert.equal(built.snapshot.sparks.btc.p.at(-1)[1], 95200);
+
+  // Epoch abort prevents mutating snapshot
+  const aborted = await sparks.buildSparksSnapshot({
+    prevSnap: built.snapshot,
+    items,
+    nowSec: now + 60,
+    adapters: { shouldAbort: () => true }
+  });
+  assert.equal(aborted.aborted, true);
+  assert.equal(aborted.changed, false);
+});
+
+test('8. Icon catalog, resolver disambiguation, prefix stripping, and dynamic map fast-path/remote merge', async () => {
+  assert.ok(Object.keys(icons.LEGACY_COINCAP_ICONS).length >= 80);
+  assert.ok(Object.keys(icons.CURATED_CRYPTO_ICONS).length >= 30);
+  assert.ok(icons.REAL_X_CRYPTOS.has('xrp'));
+
+  const localMap = icons.buildLocalCryptoIconsMap();
+  assert.ok(Object.keys(localMap).length >= 1000, 'Expected >= 1000 bundled local icons');
+  assert.ok(localMap.btc.startsWith('/logos/crypto/'));
+
+  // Ambiguous symbol guard prevents wrong symbol fallback
+  const ambig = icons.resolveCryptoIconByAssetId(
+    { id: 'unknown-coin', sym: 'xyz', name: 'Unknown Coin' },
+    { localIcons: { xyz: '/logos/crypto/xyz.png' }, symbolCounts: { xyz: 2 }, realXCryptos: icons.REAL_X_CRYPTOS }
+  );
+  assert.equal(ambig, '');
+
+  // 1000-prefix stripping resolves underlying token
+  const stripped = icons.resolveCryptoIconByAssetId(
+    { id: '1000pepe', sym: '1000pepe' },
+    { localIcons: { pepe: '/logos/crypto/pepe.png' }, symbolCounts: { '1000pepe': 1 }, realXCryptos: icons.REAL_X_CRYPTOS }
+  );
+  assert.equal(stripped, '/logos/crypto/pepe.png');
+
+  // x-stock fallback applies to xtsla but NOT to real X crypto xrp
+  const xStock = icons.resolveCryptoIconByAssetId(
+    { id: 'xtsla', sym: 'xtsla' },
+    { localIcons: {}, realXCryptos: icons.REAL_X_CRYPTOS }
+  );
+  assert.equal(xStock, 'https://financialmodelingprep.com/image-stock/TSLA.png');
+  const realX = icons.resolveCryptoIconByAssetId(
+    { id: 'xrp', sym: 'xrp' },
+    { localIcons: {}, realXCryptos: icons.REAL_X_CRYPTOS }
+  );
+  assert.equal(realX, '');
+
+  // Local fast-path avoids remote calls when all active cryptos are locally covered
+  let remoteCalled = false;
+  const fast = await icons.buildDynamicCryptoIconsMap({
+    pricesItems: { btc: { crypto: 1, sym: 'BTC', name: 'Bitcoin' } },
+    localIcons: localMap,
+    fetchJson: async () => { remoteCalled = true; return null; }
+  });
+  assert.equal(fast.usedLocalFastPath, true);
+  assert.equal(remoteCalled, false);
+  assert.equal(fast.icons.btc, localMap.btc);
+
+  // Remote merge handles missing active crypto cleanly
+  const merged = await icons.buildDynamicCryptoIconsMap({
+    pricesItems: { brandnewtoken: { crypto: 1, sym: 'BNTNEW', name: 'Brand New Token' } },
+    localIcons: { btc: '/logos/crypto/btc.png' },
+    fetchJson: async (url) => {
+      if (url.includes('coinmarketcap')) {
+        return { data: { cryptoCurrencyList: [{ id: 99999, symbol: 'BNTNEW', slug: 'brandnewtoken', name: 'Brand New Token' }] } };
+      }
+      return [];
+    }
+  });
+  assert.equal(merged.usedLocalFastPath, false);
+  assert.equal(merged.icons.brandnewtoken, 'https://s2.coinmarketcap.com/static/img/coins/64x64/99999.png');
+});
+
+test('9. Worker & Preview adapter parity under identical mocked upstream payloads', async () => {
+  const nowSec = 1790000000;
+  const isoNow = new Date((nowSec - 30) * 1000).toISOString();
+
+  const mockedFetch = async (url) => {
+    if (url.includes('kucoin.com/api/v1/market/allTickers')) {
+      const ticker = Array.from({ length: 20 }, (_, i) => ({
+        symbol: i === 0 ? 'BTC-USDT' : `TOK${i}-USDT`,
+        last: String(i === 0 ? 95000 : 10 + i),
+        changeRate: '0.02',
+        volValue: String(500000 - i * 1000)
+      }));
+      return new Response(JSON.stringify({ data: { time: nowSec * 1000, ticker } }), { status: 200 });
+    }
+    if (url.includes('nerkhara.com/api/v1/latest.json')) {
+      return new Response(JSON.stringify({
+        stale: false,
+        generated_utc: isoNow,
+        items: [
+          { id: 'usd', unit: 'IRT', price: 91200, change_pct: 0.75, updated_utc: isoNow },
+          { id: 'eur', unit: 'IRT', price: 99100, change_pct: 0.55, updated_utc: isoNow }
+        ]
+      }), { status: 200 });
+    }
+    if (url.includes('wallex.ir/v1/markets')) {
+      return new Response(JSON.stringify({
+        result: { symbols: { USDTTMN: { stats: { lastPrice: '92050', '24h_ch': '0.4' } } } }
+      }), { status: 200 });
+    }
+    return new Response('{}', { status: 404 });
+  };
+
+  // Worker-configured adapters
+  const workerFetchJson = providers.createFetchJson({
+    fetchImpl: mockedFetch,
+    defaultHeaders: { accept: 'application/json', 'user-agent': 'Darayi/2.0 (cloudflare-worker)' },
+    defaultTimeoutSec: 5
+  });
+  const workerSources = providers.createExchangeSources({
+    fetchJson: workerFetchJson,
+    nowSec: () => nowSec,
+    binanceHosts: ['https://data-api.binance.vision/api/v3', 'https://api.binance.com/api/v3'],
+    breakOnBinance403: true
+  });
+
+  // Preview-configured adapters
+  const previewFetchJson = providers.createFetchJson({
+    fetchImpl: mockedFetch,
+    defaultHeaders: { accept: 'application/json', 'user-agent': 'Darayi/1.0 (personal portfolio app)' },
+    defaultTimeoutSec: 7
+  });
+  const previewSources = providers.createExchangeSources({
+    fetchJson: previewFetchJson,
+    nowSec: () => nowSec,
+    binanceHosts: ['https://data-api.binance.vision/api/v3'],
+    breakOnBinance403: false
+  });
+
+  const [wDom, pDom, wCry, pCry] = await Promise.all([
+    providers.fetchDomesticAndTetherBatch({
+      fetchJson: workerFetchJson,
+      fetchBonbast: async () => ({ dict: {}, ts: null }),
+      systemFeeds: market.DEFAULT_SYSTEM_FEEDS,
+      nowSec
+    }),
+    providers.fetchDomesticAndTetherBatch({
+      fetchJson: previewFetchJson,
+      fetchBonbast: async () => ({ dict: {}, ts: null }),
+      systemFeeds: market.DEFAULT_SYSTEM_FEEDS,
+      nowSec
+    }),
+    providers.fetchCryptoTickersWithFallback({ sources: workerSources, systemFeeds: market.DEFAULT_SYSTEM_FEEDS, cap: 50 }),
+    providers.fetchCryptoTickersWithFallback({ sources: previewSources, systemFeeds: market.DEFAULT_SYSTEM_FEEDS, cap: 50 })
+  ]);
+
+  assert.deepEqual(wDom.tetherResult, pDom.tetherResult);
+  assert.deepEqual(wDom.domesticRecords, pDom.domesticRecords);
+  assert.deepEqual(wCry, pCry);
+});
