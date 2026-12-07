@@ -1,0 +1,752 @@
+/* Portfolio Summary Card */
+.portfolio-summary {
+  background: var(--paper) !important;
+  color: var(--ink) !important;
+  border-radius: 22px !important;
+  padding: 18px 18px !important;
+  box-shadow: var(--shadow) !important;
+  border: 1px solid var(--line) !important;
+  position: relative;
+  overflow: visible !important;
+}
+.portfolio-summary:after {
+  display: none !important;
+}
+.portfolio-summary-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  position: relative;
+  z-index: 2;
+}
+.portfolio-summary .eyebrow {
+  color: var(--muted) !important;
+}
+.portfolio-unit-btn {
+  display: grid;
+  place-items: center;
+  width: 38px;
+  height: 38px;
+  padding: 0;
+  border-radius: 50%;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  color: var(--ink);
+  cursor: pointer;
+  transition: transform 0.16s ease, border-color 0.16s ease, background-color 0.16s ease, box-shadow 0.16s ease;
+  flex: none;
+}
+.portfolio-unit-btn:hover {
+  border-color: var(--primary);
+  background: var(--greenbg);
+  transform: scale(1.05);
+}
+.portfolio-unit-icon {
+  width: 20px;
+  height: 20px;
+  display: grid;
+  place-items: center;
+  flex: none;
+}
+.portfolio-summary .total {
+  font-size: clamp(24px, 5vw, 31px) !important;
+  font-weight: 900 !important;
+  color: var(--ink) !important;
+  margin: 6px 0 6px !important;
+}
+.portfolio-summary .summary-chip {
+  background: var(--bg) !important;
+  border: 1px solid var(--line) !important;
+  color: var(--ink) !important;
+  font-weight: 700 !important;
+}
+.portfolio-range-chart {
+  margin-top: 10px !important;
+  padding-top: 10px !important;
+  border-top: 1px solid var(--line) !important;
+}
+.portfolio-chart-top small,
+.portfolio-chart-axis {
+  color: var(--muted) !important;
+}
+.range-tabs button {
+  background: var(--bg) !important;
+  border: 1px solid var(--line) !important;
+  color: var(--muted) !important;
+}
+.range-tabs button.active {
+  background: var(--ink) !important;
+  border-color: var(--ink) !important;
+  color: var(--paper) !important;
+}
+.portfolio-history-chart {
+  height: 82px !important;
+  margin-top: 6px !important;
+}
+
+/* ------------------------------------------------------------- */
+/* MARKET STRIPS (DRAG TO SCROLL FOR WINNERS & LOSERS)           */
+/* ------------------------------------------------------------- */
+.market-strip {
+  display: flex !important;
+  flex-direction: row !important;
+  flex-wrap: nowrap !important;
+  gap: 12px !important;
+  overflow-x: auto !important;
+  overflow-y: hidden !important;
+  width: 100% !important;
+  min-width: 0 !important;
+  max-width: 100% !important;
+  padding: 4px 4px 14px !important;
+  touch-action: pan-x pan-y !important;
+  -webkit-overflow-scrolling: touch !important;
+  overscroll-behavior-x: contain !important;
+  scrollbar-width: none !important;
+  cursor: grab;
+}
+.market-strip::-webkit-scrollbar {
+  display: none !important;
+}
+.market-strip:active {
+  cursor: grabbing;
+}
+.market-strip .ticker {
+  flex: 0 0 175px !important;
+  flex-shrink: 0 !important;
+  min-width: 175px !important;
+  max-width: 175px !important;
+  touch-action: pan-x pan-y !important;
+}
+#winners .ticker::before {
+  background: var(--green) !important;
+}
+#losers .ticker::before {
+  background: var(--red) !important;
+}
+
+/* ------------------------------------------------------------- */
+/* LIQUID GLASS FLOATING NAVIGATION (3 BUTTONS + ELEVATED COIN)  */
+/* ------------------------------------------------------------- */
+/* Liquid Glass Floating Navigation Bar */
+.bottom-nav {
+  position: fixed !important;
+  z-index: 60 !important;
+  bottom: calc(14px + env(safe-area-inset-bottom)) !important;
+  left: 50% !important;
+  right: auto !important;
+  top: auto !important;
+  transform: translateX(-50%) translateZ(0) !important;
+  isolation: isolate;
+  width: auto !important;
+  min-width: 216px !important;
+  max-width: 236px !important;
+  height: 56px !important;
+  display: flex !important;
+  align-items: center !important;
+  justify-content: space-between !important;
+  gap: 16px !important;
+  padding: 0 16px !important;
+  background: rgba(255, 255, 255, 0.56) !important;
+  background-image: none !important;
+  backdrop-filter: blur(28px) saturate(210%) !important;
+  -webkit-backdrop-filter: blur(28px) saturate(210%) !important;
+  border: 1px solid rgba(255, 255, 255, 0.72) !important;
+  outline: 1px solid rgba(15, 23, 42, 0.08) !important;
+  border-radius: 999px !important;
+  box-shadow: 0 18px 42px -4px rgba(15, 23, 42, 0.14), 0 6px 14px rgba(15, 23, 42, 0.06), inset 0 1px 1px rgba(255, 255, 255, 0.85) !important;
+  box-sizing: border-box !important;
+  margin: 0 !important;
+  transition: transform 0.2s cubic-bezier(0.16, 1, 0.3, 1), opacity 0.2s ease !important;
+}
+body.modal-open .bottom-nav,
+body:has(.modal-backdrop.open) .bottom-nav {
+  display: none !important;
+}
+.bottom-nav::before {
+  display: none !important;
+}
+
+/* Tab buttons (Left & Right: Dashboard and Markets) - NO separate background, purely clean transparent icons */
+.bottom-nav .nav-tab {
+  border: none !important;
+  background: transparent !important;
+  background-color: transparent !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  color: var(--muted) !important;
+  border-radius: 50% !important;
+  display: grid !important;
+  place-items: center !important;
+  width: 42px !important;
+  height: 42px !important;
+  padding: 0 !important;
+  cursor: pointer !important;
+  transition: color 0.18s ease, transform 0.18s ease !important;
+  position: relative !important;
+  flex: none !important;
+  box-shadow: none !important;
+  outline: none !important;
+  -webkit-tap-highlight-color: transparent !important;
+}
+.bottom-nav .nav-tab:hover {
+  color: var(--ink) !important;
+  background: transparent !important;
+  border: none !important;
+  box-shadow: none !important;
+  transform: translateY(-1px) !important;
+}
+.bottom-nav .nav-tab:active,
+.bottom-nav .nav-tab:focus {
+  outline: none !important;
+}
+.bottom-nav .nav-tab.active {
+  color: #0f172a !important;
+  background: transparent !important;
+  background-color: transparent !important;
+  border: none !important;
+  box-shadow: none !important;
+  transform: none !important;
+}
+.bottom-nav .nav-tab.active::after {
+  content: '';
+  position: absolute;
+  bottom: 2px;
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: #0f172a;
+}
+.bottom-nav .nav-tab .nav-icon {
+  display: grid !important;
+  place-items: center !important;
+  width: 24px !important;
+  height: 24px !important;
+  line-height: 1 !important;
+}
+.bottom-nav .nav-tab .nav-icon svg {
+  width: 22px !important;
+  height: 22px !important;
+}
+
+/* Center Portfolio Tab - Translucent Frosted Glass */
+.bottom-nav .nav-tab-coin {
+  width: 50px !important;
+  height: 50px !important;
+  border-radius: 50% !important;
+  margin-top: -12px !important;
+  background: rgba(255, 255, 255, 0.92) !important;
+  background-color: rgba(255, 255, 255, 0.92) !important;
+  background-image: none !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  border: 1.5px solid rgba(203, 213, 225, 0.85) !important;
+  color: var(--muted) !important;
+  box-shadow: 0 10px 26px rgba(15, 23, 42, 0.14), inset 0 1px 1px rgba(255, 255, 255, 0.9) !important;
+  filter: none !important;
+  display: grid !important;
+  place-items: center !important;
+  cursor: pointer !important;
+  transition: border-color 0.18s ease, color 0.18s ease, box-shadow 0.18s ease, background 0.18s ease !important;
+  transform: none !important;
+  flex: none !important;
+  outline: none !important;
+  position: relative !important;
+  z-index: 2 !important;
+  -webkit-tap-highlight-color: transparent !important;
+}
+.bottom-nav .nav-tab-coin.active {
+  transform: translateY(-1px) !important;
+  color: #059669 !important;
+  background: rgba(242, 253, 248, 0.96) !important;
+  background-color: rgba(242, 253, 248, 0.96) !important;
+  background-image: none !important;
+  border: 1.5px solid rgba(16, 185, 129, 0.45) !important;
+  box-shadow: 0 6px 18px -3px rgba(16, 185, 129, 0.24), 0 2px 6px rgba(15, 23, 42, 0.06), inset 0 1.5px 2px rgba(255, 255, 255, 0.98), inset 0 -2px 5px rgba(16, 185, 129, 0.1) !important;
+}
+
+/* Explicitly NO green dot underneath middle button */
+.bottom-nav .nav-tab-coin::after,
+.bottom-nav .nav-tab-coin.active::after {
+  display: none !important;
+  content: none !important;
+  width: 0 !important;
+  height: 0 !important;
+  background: transparent !important;
+}
+
+.coin-isometric-btn {
+  display: grid;
+  place-items: center;
+  color: inherit !important;
+}
+.coin-isometric-btn img,
+.coin-isometric-btn .nav-coin-img {
+  width: 32px !important;
+  height: 32px !important;
+  max-width: 32px !important;
+  max-height: 32px !important;
+  object-fit: contain !important;
+  display: block !important;
+  filter: drop-shadow(0 2px 4px rgba(0, 0, 0, 0.12));
+}
+.coin-isometric-btn svg {
+  stroke: currentColor !important;
+  width: 24px !important;
+  height: 24px !important;
+}
+
+/* Transparent Icons Constitutions - Uniform identical size across all currencies & assets */
+.asset-icon {
+  width: 30px !important;
+  height: 30px !important;
+  min-width: 30px !important;
+  max-width: 30px !important;
+  min-height: 30px !important;
+  max-height: 30px !important;
+  border-radius: 50% !important;
+  display: grid !important;
+  place-items: center !important;
+  background: transparent !important;
+  background-color: transparent !important;
+  color: var(--iconcolor, #7357ff) !important;
+  font-size: 15px !important;
+  font-weight: 900 !important;
+  flex: none !important;
+  border: none !important;
+  box-shadow: none !important;
+  padding: 0 !important;
+  overflow: hidden !important;
+}
+.asset-icon-crypto,
+.asset-icon-flag,
+.asset-icon-metal {
+  background: transparent !important;
+  background-color: transparent !important;
+  border: none !important;
+  box-shadow: none !important;
+  padding: 0 !important;
+  overflow: hidden !important;
+}
+.crypto-logo-img,
+.country-flag-img {
+  width: 30px !important;
+  height: 30px !important;
+  max-width: 30px !important;
+  max-height: 30px !important;
+  min-width: 30px !important;
+  min-height: 30px !important;
+  border-radius: 50% !important;
+  display: block !important;
+  pointer-events: none !important;
+  object-fit: cover !important;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.12) !important;
+}
+.asset-metal-wrap {
+  width: 30px !important;
+  height: 30px !important;
+  max-width: 30px !important;
+  max-height: 30px !important;
+  display: grid !important;
+  place-items: center !important;
+  filter: drop-shadow(0 2px 4px rgba(0, 0, 0, 0.1));
+}
+.asset-metal-wrap svg {
+  width: 30px !important;
+  height: 30px !important;
+  max-width: 30px !important;
+  max-height: 30px !important;
+  display: block !important;
+}
+.asset-icon-badge {
+  width: 30px !important;
+  height: 30px !important;
+  min-width: 30px !important;
+  max-width: 30px !important;
+  min-height: 30px !important;
+  max-height: 30px !important;
+  border-radius: 50% !important;
+  display: grid !important;
+  place-items: center !important;
+  line-height: 1 !important;
+  overflow: hidden !important;
+  box-sizing: border-box !important;
+}
+
+/* Minimalist 2D Isometric Coin Brand Logo Styles - Restored with Stable Solid Background Box */
+.brand-mark {
+  display: grid !important;
+  place-items: center !important;
+  width: 38px !important;
+  height: 38px !important;
+  min-width: 38px !important;
+  max-width: 38px !important;
+  min-height: 38px !important;
+  max-height: 38px !important;
+  border-radius: 12px !important;
+  background: var(--paper) !important;
+  border: 1.5px solid var(--line) !important;
+  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.06) !important;
+  color: #0f172a !important;
+  font-size: 0 !important;
+  flex: none !important;
+  padding: 0 !important;
+  margin: 0 !important;
+  box-sizing: border-box !important;
+  transition: transform 0.16s ease, box-shadow 0.16s ease !important;
+}
+.brand-mark:hover {
+  transform: translateY(-1px) scale(1.04) !important;
+  box-shadow: 0 4px 12px rgba(15, 23, 42, 0.1) !important;
+}
+.brand-mark svg {
+  width: 24px !important;
+  height: 24px !important;
+  display: block !important;
+  stroke: currentColor !important;
+}
+.portfolio-coin-glow {
+  background: linear-gradient(145deg, #1e293b 0%, #0f172a 100%) !important;
+  border: 1px solid rgba(234, 179, 8, 0.35) !important;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.12), inset 0 1px 1.5px rgba(255, 255, 255, 0.2) !important;
+  filter: none !important;
+}
+
+/* Market Pulse Bar Infinite Loop Marquee */
+.market-pulse-bar {
+  overflow: hidden;
+  position: relative;
+  display: flex;
+  background: var(--paper);
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  padding: 10px 0;
+  margin-bottom: 12px;
+  mask-image: linear-gradient(to right, transparent 0%, black 7%, black 93%, transparent 100%);
+  -webkit-mask-image: linear-gradient(to right, transparent 0%, black 7%, black 93%, transparent 100%);
+}
+.market-pulse-track {
+  display: flex;
+  width: max-content;
+  will-change: transform;
+  animation: marketPulseMarquee 11s linear infinite;
+}
+@media (hover: hover) and (pointer: fine) {
+  .market-pulse-bar:hover .market-pulse-track {
+    animation-play-state: paused;
+  }
+}
+.market-pulse-group {
+  display: flex;
+  align-items: center;
+  gap: 38px;
+  padding-inline: 19px;
+  flex-shrink: 0;
+  contain: layout style;
+}
+.market-pulse-item {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  white-space: nowrap;
+  font-size: 11.5px;
+  font-weight: 800;
+}
+.market-pulse-item b {
+  display: inline-block;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+  flex: none;
+}
+.market-pulse-item .pulseTotalCount {
+  min-width: 34px;
+}
+.market-pulse-item .pulseUpCount,
+.market-pulse-item .pulseDownCount {
+  min-width: 48px;
+}
+.market-pulse-item .pulseAvgChange {
+  min-width: 58px;
+}
+@keyframes marketPulseMarquee {
+  0% { transform: translate3d(0, 0, 0); }
+  100% { transform: translate3d(50%, 0, 0); }
+}
+.market-converter-card {
+  background: var(--paper);
+  border: 1px solid var(--line);
+  border-radius: 18px;
+  padding: 10px 14px;
+  margin-bottom: 12px;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.03);
+}
+.market-converter-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 8px;
+}
+.converter-compact-body {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+@media (max-width: 620px) {
+  .converter-compact-body {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 6px;
+  }
+}
+.conv-input-group {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  padding: 3px 5px 3px 8px;
+  gap: 6px;
+  height: 42px;
+  box-sizing: border-box;
+}
+.conv-amount-input {
+  flex: 1;
+  border: 0 !important;
+  background: transparent !important;
+  color: var(--ink) !important;
+  font-size: 14px !important;
+  font-weight: 800 !important;
+  direction: ltr !important;
+  text-align: left !important;
+  padding: 0 4px !important;
+  outline: none !important;
+  min-width: 60px;
+}
+.conv-result-display {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  overflow: hidden;
+  padding: 0 4px;
+}
+.conv-val-text {
+  font-size: 13.5px;
+  font-weight: 900;
+  color: var(--primary);
+  direction: ltr;
+  unicode-bidi: isolate;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.conv-asset-btn {
+  display: inline-flex !important;
+  align-items: center !important;
+  gap: 7px !important;
+  background: var(--paper) !important;
+  border: 1px solid var(--line) !important;
+  border-radius: 11px !important;
+  height: 34px !important;
+  min-height: 34px !important;
+  max-height: 34px !important;
+  padding: 0 10px 0 6px !important;
+  cursor: pointer !important;
+  color: var(--ink) !important;
+  font-size: 11.5px !important;
+  font-weight: 800 !important;
+  white-space: nowrap !important;
+  transition: all 0.15s ease !important;
+  flex: none !important;
+  box-sizing: border-box !important;
+  overflow: hidden !important;
+}
+.conv-asset-btn:hover {
+  border-color: var(--primary) !important;
+  background: var(--greenbg) !important;
+}
+.conv-btn-icon {
+  width: 22px !important;
+  height: 22px !important;
+  min-width: 22px !important;
+  max-width: 22px !important;
+  min-height: 22px !important;
+  max-height: 22px !important;
+  display: grid !important;
+  place-items: center !important;
+  border-radius: 50% !important;
+  font-size: 11px !important;
+  flex: none !important;
+  overflow: hidden !important;
+  margin: 0 !important;
+  padding: 0 !important;
+}
+.conv-btn-icon .asset-icon {
+  width: 22px !important;
+  height: 22px !important;
+  min-width: 22px !important;
+  max-width: 22px !important;
+  min-height: 22px !important;
+  max-height: 22px !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  font-size: 11px !important;
+  line-height: 1 !important;
+  border-radius: 50% !important;
+  display: grid !important;
+  place-items: center !important;
+  overflow: hidden !important;
+}
+.conv-btn-icon .crypto-logo-img,
+.conv-btn-icon .country-flag-img,
+.conv-btn-icon .asset-metal-wrap,
+.conv-btn-icon img,
+.conv-btn-icon svg {
+  width: 22px !important;
+  height: 22px !important;
+  min-width: 22px !important;
+  max-width: 22px !important;
+  min-height: 22px !important;
+  max-height: 22px !important;
+  object-fit: contain !important;
+  filter: none !important;
+  box-shadow: none !important;
+  display: block !important;
+}
+.conv-chevron {
+  color: var(--muted) !important;
+  transition: transform 0.15s !important;
+  font-size: 10px !important;
+  line-height: 1 !important;
+}
+.converter-swap-btn {
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  margin: 0;
+  border-radius: 50%;
+  border: 1px solid var(--line);
+  background: var(--paper);
+  color: var(--ink);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  line-height: 0;
+  cursor: pointer;
+  flex: none;
+  transition: transform 0.2s ease, border-color 0.2s;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.04);
+}
+.converter-swap-btn:hover {
+  transform: rotate(180deg);
+  border-color: var(--primary);
+  color: var(--primary);
+}
+@media (max-width: 620px) {
+  .converter-swap-btn {
+    align-self: center;
+    margin: -2px auto;
+  }
+}
+.market-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 12px;
+  flex-wrap: wrap;
+}
+.market-sort-select,
+#marketSortSelect {
+  height: 32px !important;
+  border-radius: 9px !important;
+  border: 1px solid var(--line) !important;
+  background: var(--paper) !important;
+  color: var(--ink) !important;
+  padding: 0 10px !important;
+  font-size: 11px !important;
+  font-weight: 700 !important;
+  line-height: 1 !important;
+  cursor: pointer !important;
+  outline: none !important;
+}
+.market-sort-select option,
+#marketSortSelect option {
+  font-size: 11px !important;
+  font-weight: 600 !important;
+  background: var(--paper) !important;
+  color: var(--ink) !important;
+}
+.market-view-toggle {
+  display: flex;
+  border: 1px solid var(--line);
+  border-radius: 11px;
+  overflow: hidden;
+  background: var(--paper);
+}
+.market-view-btn {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  padding: 6px 10px;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+}
+.market-view-btn.active {
+  background: var(--greenbg);
+  color: var(--primary);
+}
+.market-list-mode {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.market-list-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1.3fr) 80px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+  padding: 11px 14px;
+  background: var(--paper);
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  cursor: pointer;
+  transition: transform 0.15s, border-color 0.15s;
+}
+.market-list-row:hover {
+  transform: translateY(-1px);
+  border-color: var(--primary);
+}
+@media (max-width: 500px) {
+  .market-list-row {
+    grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr) auto;
+  }
+  .market-list-row .list-spark { display: none; }
+}
+
+/* Admin Priority Reorder Buttons */
+.priority-btn {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--ink);
+  font-size: 11px;
+  font-weight: 900;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  padding: 0;
+  transition: all 0.12s ease;
+}
+.priority-btn:hover:not(:disabled) {
+  background: var(--greenbg);
+  color: var(--primary);
+  border-color: var(--primary);
+}
+.priority-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}

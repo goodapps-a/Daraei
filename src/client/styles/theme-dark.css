@@ -1,0 +1,292 @@
+/* ============================================================= */
+/* DARK MODE (MATTE CARBON CANVAS + CRISP CARDS + GLASS BUTTONS) */
+/* ============================================================= */
+:root[data-theme=dark] {
+  color-scheme: dark;
+  --bg: #0b0d11;
+  --paper: #141820;
+  --ink: #f4f6fa;
+  --muted: #8f9bb0;
+  --line: rgba(255, 255, 255, 0.085);
+  --lime: #10b981;
+  --primary: #10b981;
+  --green: #34d399;
+  --greenbg: rgba(16, 185, 129, 0.13);
+  --red: #fb7185;
+  --redbg: rgba(244, 63, 94, 0.14);
+  --shadow: 0 8px 24px rgba(0, 0, 0, 0.34);
+}
+:root[data-theme=dark] body {
+  background: #0b0d11 !important;
+  color: #f4f6fa !important;
+}
+:root[data-theme=dark] .market-card,
+:root[data-theme=dark] .ticker,
+:root[data-theme=dark] .chart-card,
+:root[data-theme=dark] .portfolio-summary,
+:root[data-theme=dark] .market-pulse-bar,
+:root[data-theme=dark] .market-converter-card,
+:root[data-theme=dark] .holding-card-responsive,
+:root[data-theme=dark] .settings-card,
+:root[data-theme=dark] .watch-alert,
+:root[data-theme=dark] .asset-row,
+:root[data-theme=dark] .market-list-row,
+:root[data-theme=dark] .detail-metric,
+:root[data-theme=dark] .admin-metric-card,
+:root[data-theme=dark] .admin-card-item,
+:root[data-theme=dark] .admin-table-wrap,
+:root[data-theme=dark] .empty {
+  background: #141820 !important;
+  border-color: rgba(255, 255, 255, 0.085) !important;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.28) !important;
+}
+:root[data-theme=dark] .market-card:hover,
+:root[data-theme=dark] .ticker:hover,
+:root[data-theme=dark] .holding-card-responsive:hover {
+  background: #181d27 !important;
+  border-color: rgba(255, 255, 255, 0.16) !important;
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.38) !important;
+}
+:root[data-theme=dark] .portfolio-summary .total {
+  color: #f4f6fa !important;
+}
+:root[data-theme=dark] .portfolio-summary .summary-chip {
+  background: #0d1016 !important;
+  border: 1px solid rgba(255, 255, 255, 0.085) !important;
+  color: #f4f6fa !important;
+}
+:root[data-theme=dark] .portfolio-range-chart {
+  border-top-color: rgba(255, 255, 255, 0.085) !important;
+}
+:root[data-theme=dark] .market-card .change.up {
+  border: 1px solid rgba(52, 211, 153, 0.2);
+}
+:root[data-theme=dark] .market-card .change.down {
+  border: 1px solid rgba(251, 113, 133, 0.2);
+}
+
+/* Glassmorphic Buttons & Floating Nav in Dark Mode (Zero Gradients, Pure Flat Frosted Glass) */
+:root[data-theme=dark] .icon-btn,
+:root[data-theme=dark] .icon-btn.primary,
+:root[data-theme=dark] .btn-soft,
+:root[data-theme=dark] .portfolio-unit-btn,
+:root[data-theme=dark] .converter-swap-btn,
+:root[data-theme=dark] .brand-mark,
+:root[data-theme=dark] .login-btn:not(.user-avatar-btn),
+:root[data-theme=dark] .login-btn.user-avatar-btn,
+:root[data-theme=dark] .small-btn,
+:root[data-theme=dark] .star-btn,
+:root[data-theme=dark] .close,
+:root[data-theme=dark] #homeTopbar.is-status-expanded .brand-status-pill {
+  background: rgba(255, 255, 255, 0.065) !important;
+  background-color: rgba(255, 255, 255, 0.065) !important;
+  background-image: none !important;
+  backdrop-filter: blur(18px) saturate(160%) !important;
+  -webkit-backdrop-filter: blur(18px) saturate(160%) !important;
+  border: 1px solid rgba(255, 255, 255, 0.12) !important;
+  color: #f4f6fa !important;
+  box-shadow: none !important;
+}
+:root[data-theme=dark] .icon-btn:hover,
+:root[data-theme=dark] .icon-btn.primary:hover,
+:root[data-theme=dark] .btn-soft:hover,
+:root[data-theme=dark] .portfolio-unit-btn:hover,
+:root[data-theme=dark] .converter-swap-btn:hover,
+:root[data-theme=dark] .brand-mark:hover,
+:root[data-theme=dark] .login-btn:not(.user-avatar-btn):hover,
+:root[data-theme=dark] .login-btn.user-avatar-btn:hover,
+:root[data-theme=dark] .small-btn:hover,
+:root[data-theme=dark] .close:hover {
+  background: rgba(255, 255, 255, 0.12) !important;
+  background-color: rgba(255, 255, 255, 0.12) !important;
+  background-image: none !important;
+  border-color: rgba(255, 255, 255, 0.22) !important;
+  box-shadow: none !important;
+}
+:root[data-theme=dark] .system-broadcast-banner {
+  background: rgba(255, 255, 255, 0.05) !important;
+  background-image: none !important;
+  border-color: rgba(255, 255, 255, 0.12) !important;
+}
+:root[data-theme=dark] .login-btn.user-avatar-btn svg {
+  fill: #f4f6fa !important;
+}
+:root[data-theme=dark] #homeTopbar.is-status-expanded .brand-status-pill.is-online {
+  border-color: rgba(52, 211, 153, 0.35) !important;
+}
+:root[data-theme=dark] #homeTopbar.is-status-expanded .brand-status-pill.is-offline {
+  border-color: rgba(251, 146, 60, 0.42) !important;
+}
+:root[data-theme=dark] .brand-status-pill.is-offline .server-status-state {
+  color: #fb923c !important;
+}
+:root[data-theme=dark] .bottom-nav {
+  background: rgba(20, 24, 32, 0.56) !important;
+  background-color: rgba(20, 24, 32, 0.56) !important;
+  background-image: none !important;
+  backdrop-filter: blur(28px) saturate(190%) !important;
+  -webkit-backdrop-filter: blur(28px) saturate(190%) !important;
+  isolation: isolate;
+  transform: translateX(-50%) translateZ(0) !important;
+  border: 1px solid rgba(255, 255, 255, 0.16) !important;
+  outline: none !important;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45) !important;
+}
+:root[data-theme=dark] .bottom-nav .nav-tab {
+  background: transparent !important;
+  background-image: none !important;
+  box-shadow: none !important;
+  color: #8f9bb0 !important;
+}
+:root[data-theme=dark] .bottom-nav .nav-tab:hover {
+  color: #f4f6fa !important;
+}
+:root[data-theme=dark] .bottom-nav .nav-tab.active {
+  color: #34d399 !important;
+}
+:root[data-theme=dark] .bottom-nav .nav-tab.active::after {
+  background: #34d399 !important;
+}
+:root[data-theme=dark] .bottom-nav .nav-tab-coin {
+  background: rgba(28, 34, 46, 0.92) !important;
+  background-color: rgba(28, 34, 46, 0.92) !important;
+  background-image: none !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  border: 1.5px solid rgba(255, 255, 255, 0.18) !important;
+  color: #94a3b8 !important;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45) !important;
+}
+:root[data-theme=dark] .bottom-nav .nav-tab-coin:hover {
+  background: rgba(34, 42, 56, 0.95) !important;
+  background-image: none !important;
+  color: #f4f6fa !important;
+  border-color: rgba(255, 255, 255, 0.28) !important;
+}
+:root[data-theme=dark] .market-sync-meta.is-offline .sync-meta-state {
+  color: #fb923c !important;
+}
+:root[data-theme=dark] .bottom-nav .nav-tab-coin.active {
+  background: rgba(16, 36, 31, 0.94) !important;
+  background-color: rgba(16, 36, 31, 0.94) !important;
+  background-image: none !important;
+  color: #34d399 !important;
+  border-color: #34d399 !important;
+  box-shadow: 0 0 9px rgba(16, 185, 129, 0.15), 0 4px 12px rgba(0, 0, 0, 0.38), 0 0 0 1px rgba(52, 211, 153, 0.22) !important;
+}
+
+/* Recessed Surfaces, Inputs, Tabs, Modals */
+:root[data-theme=dark] .search,
+:root[data-theme=dark] .conv-input-group,
+:root[data-theme=dark] .asset-picker,
+:root[data-theme=dark] .asset-picker-search,
+:root[data-theme=dark] .field input,
+:root[data-theme=dark] .field select,
+:root[data-theme=dark] .setting select,
+:root[data-theme=dark] .market-sort-select,
+:root[data-theme=dark] #marketSortSelect,
+:root[data-theme=dark] .modern-input-wrap input {
+  background: #0d1016 !important;
+  border-color: rgba(255, 255, 255, 0.1) !important;
+  color: #f4f6fa !important;
+}
+:root[data-theme=dark] .conv-asset-btn,
+:root[data-theme=dark] .filter,
+:root[data-theme=dark] .range-tabs button,
+:root[data-theme=dark] .market-view-toggle,
+:root[data-theme=dark] .asset-option,
+:root[data-theme=dark] .detail-range-tabs button,
+:root[data-theme=dark] .detail-hero,
+:root[data-theme=dark] .admin-tabs {
+  background: #0d1016 !important;
+  border-color: rgba(255, 255, 255, 0.09) !important;
+  color: #b7c2d4 !important;
+}
+:root[data-theme=dark] .filter.active,
+:root[data-theme=dark] .range-tabs button.active,
+:root[data-theme=dark] .detail-range-tabs button.active {
+  background: #10b981 !important;
+  border-color: #10b981 !important;
+  color: #ffffff !important;
+  box-shadow: 0 2px 10px rgba(16, 185, 129, 0.24) !important;
+}
+:root[data-theme=dark] .asset-option[aria-checked=true] {
+  background: rgba(16, 185, 129, 0.12) !important;
+  border-color: rgba(52, 211, 153, 0.4) !important;
+}
+:root[data-theme=dark] .modal {
+  background: #141820 !important;
+  border: 1px solid rgba(255, 255, 255, 0.1) !important;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.72) !important;
+}
+:root[data-theme=dark] .modal-backdrop {
+  background: rgba(4, 6, 10, 0.76) !important;
+  backdrop-filter: blur(10px) !important;
+}
+:root[data-theme=dark] .chart-tooltip {
+  background: #191f2a !important;
+  border-color: rgba(255, 255, 255, 0.14) !important;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5) !important;
+}
+:root[data-theme=dark] .chart-glow-dot,
+:root[data-theme=dark] #portfolioHistoryChart .chart-glow-dot {
+  border-color: #141820;
+}
+:root[data-theme=dark] .btn-lime,
+:root[data-theme=dark] .btn-navy,
+:root[data-theme=dark] .btn-dark,
+:root[data-theme=dark] .btn-primary,
+:root[data-theme=dark] button.btn-lime,
+:root[data-theme=dark] button.btn-navy,
+:root[data-theme=dark] button.btn-dark,
+:root[data-theme=dark] [data-open-buy="1"],
+:root[data-theme=dark] #aSubmit,
+:root[data-theme=dark] #gSubmit,
+:root[data-theme=dark] #fGo,
+:root[data-theme=dark] #oGo,
+:root[data-theme=dark] #nGo,
+:root[data-theme=dark] #featSave,
+:root[data-theme=dark] #saveBuy,
+:root[data-theme=dark] #saveAlert,
+:root[data-theme=dark] #buySubmit,
+:root[data-theme=dark] #alertSubmit,
+:root[data-theme=dark] #adminAddUserBtn,
+:root[data-theme=dark] #submitNewUser,
+:root[data-theme=dark] #saveBroadcastBtn,
+:root[data-theme=dark] #admSaveSettingsBtn,
+:root[data-theme=dark] #goToAdminFromProfile {
+  background: #10b981 !important;
+  background-color: #10b981 !important;
+  background-image: none !important;
+  color: #ffffff !important;
+  border: 1px solid rgba(52, 211, 153, 0.4) !important;
+  box-shadow: 0 4px 16px rgba(16, 185, 129, 0.24) !important;
+  font-weight: 800 !important;
+}
+:root[data-theme=dark] .btn-lime:hover,
+:root[data-theme=dark] .btn-navy:hover,
+:root[data-theme=dark] .btn-dark:hover,
+:root[data-theme=dark] .btn-primary:hover {
+  background: #34d399 !important;
+  background-color: #34d399 !important;
+  color: #062118 !important;
+  box-shadow: 0 6px 20px rgba(16, 185, 129, 0.34) !important;
+}
+:root[data-theme=dark] .toast {
+  background: #1b2230 !important;
+  color: #f4f6fa !important;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.6);
+}
+#editFeatured, #themeBtn {
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  padding: 0 !important;
+  line-height: 0 !important;
+}
+.conv-asset-btn > span:not(.conv-btn-icon) {
+  max-width: 115px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}

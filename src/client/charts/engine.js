@@ -1,0 +1,372 @@
+// @module charts/engine — Sparkline SVG caching, source canonicalization, gap segmentation, SVG curve generation, interactive chart painting
+const sparkSvgCache = new Map();
+const sparkSvgMeta = new Map();
+let sparkSvgSeq = 0;
+function instantiateSparkSvg(svgTemplate) {
+  if (!svgTemplate) return '';
+  return svgTemplate.replace(/__SGID__/g, 'sg_' + (++sparkSvgSeq));
+}
+function normalizeClientSourceTag(src) {
+  const s = String(src || '').trim().toLowerCase();
+  if (!s) return '';
+  if (s === 'iran-market' || s === 'iranmarket' || s === 'f_nerkh') return 'iran_market';
+  if (s === 'f_nerkhara') return 'nerkhara';
+  if (s === 'f_bonbast') return 'bonbast';
+  if (s === 'wallex_cache') return 'wallex';
+  if (
+    s === 'd1_intraday' || s === 'memory_intraday' || s === 'archive' ||
+    s === 'rolling' || s === 'unknown' || s === 'legacy' ||
+    s === 'server-sparks-snapshot' || s === 'live' || s === 'cache' || s === 'stale_snapshot'
+  ) return '';
+  return s;
+}
+function resolveChartCanonicalSource(meta = null) {
+  if (!meta || typeof meta !== 'object') return '';
+  return normalizeClientSourceTag(meta.chartSource)
+    || normalizeClientSourceTag(meta.u)
+    || normalizeClientSourceTag(meta.upstreamSource)
+    || normalizeClientSourceTag(meta.source);
+}
+function isDomesticMarketAsset(a, meta = null) {
+  if (a?.id === 'usdt') return false;
+  if (meta && typeof meta.isDomestic === 'boolean') return meta.isDomestic;
+  if (meta && (meta.currency === 'IRT' || meta.source === 'd1_intraday' || meta.source === 'iran_market' || meta.source === 'nerkhara' || meta.source === 'nerkhsanj')) {
+    return true;
+  }
+  return Boolean(a && a.cat !== 'crypto');
+}
+function renderSparkFromPoints(id, rawPts, usedRange = '1D', deferDom = false, sparkMeta = null) {
+  if (!id) return '';
+  const curA = asset(id);
+  const cachedMeta = sparkMeta || histories.get(id + ':' + usedRange)?.meta || null;
+  const p = withCurrent(rawPts, curA, usedRange, cachedMeta);
+  if (p.length < 2) return '';
+  const sparkPct = p[0][1] > 0
+    ? ((p.at(-1)[1] - p[0][1]) / p[0][1]) * 100
+    : (Number.isFinite(curA?.change) ? curA.change : 0);
+  const isUp = sparkPct >= 0;
+  const svg = chartSVG(p, isUp ? '#10b981' : '#f43f5e', true, true, usedRange, isDomesticMarketAsset(curA, cachedMeta));
+  sparkSvgCache.set(id, svg);
+  sparkSvgMeta.set(id, { at: Date.now(), range: usedRange, chartSource: resolveChartCanonicalSource(cachedMeta) || null });
+  if (!deferDom) {
+    document.querySelectorAll('[data-spark="' + id + '"]').forEach(el => {
+      el.innerHTML = instantiateSparkSvg(svg);
+      el.dataset.sparkState = 'ready';
+    });
+  }
+  return svg;
+}
+function spark(a){
+  if (!a || !a.id) {
+    return `<span data-spark="" aria-hidden="true"></span>`;
+  }
+  const label = 'نمودار ۲۴ ساعت';
+  let svgTpl = sparkSvgCache.get(a.id) || '';
+  if (!svgTpl && serverSparksMap && serverSparksMap[a.id] && Array.isArray(serverSparksMap[a.id].p) && serverSparksMap[a.id].p.length >= 2) {
+    const entry = serverSparksMap[a.id];
+    const isDom = entry.s === 'd1_intraday' || (a.id !== 'usdt' && a.cat !== 'crypto');
+    svgTpl = renderSparkFromPoints(a.id, entry.p, entry.r || '1D', true, {
+      source: entry.s || 'server-sparks-snapshot',
+      chartSource: entry.u || null,
+      isDomestic: isDom,
+      isPrecomputedSpark: true
+    });
+  }
+  if (svgTpl) {
+    return `<span data-spark="${escapeHtml(a.id)}" data-spark-state="ready" aria-label="${escapeHtml(label)}">${instantiateSparkSvg(svgTpl)}</span>`;
+  }
+  const hasAnySparks = Boolean(serverSparksMap && Object.keys(serverSparksMap).length > 0);
+  const stateTag = (!serverSparksLoadedOnce || sparksJob || !hasAnySparks || serverSparksUnavailable) ? 'loading' : 'unavailable';
+  return `<span data-spark="${escapeHtml(a.id)}" data-spark-state="${stateTag}" aria-label="${escapeHtml(label)}"></span>`;
+}
+function lineChart(values,color='#d7ff61',fill=true){return chartSVG(values.map((v,i)=>[i,v]),color,fill)}
+function normalizeChartPoints(rawPoints) {
+  if (!Array.isArray(rawPoints) || !rawPoints.length) return [];
+  const cleaned = [];
+  for (let i = 0; i < rawPoints.length; i++) {
+    const pt = rawPoints[i];
+    if (!Array.isArray(pt) || pt.length < 2) continue;
+    const ts = Number(pt[0]);
+    const val = Number(pt[1]);
+    if (Number.isFinite(ts) && Number.isFinite(val) && val > 0) {
+      cleaned.push([ts, val]);
+    }
+  }
+  if (!cleaned.length) return [];
+  cleaned.sort((a, b) => a[0] - b[0]);
+  const deduped = [cleaned[0]];
+  for (let i = 1; i < cleaned.length; i++) {
+    if (cleaned[i][0] === deduped[deduped.length - 1][0]) {
+      deduped[deduped.length - 1] = cleaned[i];
+    } else {
+      deduped.push(cleaned[i]);
+    }
+  }
+  return deduped;
+}
+function chartGeometry(points) {
+  const pts = normalizeChartPoints(points);
+  if (!pts.length) return [];
+  const vals = pts.map(p => p[1]), min = Math.min(...vals), max = Math.max(...vals), span = max - min || (min * 0.01 || 1), t0 = pts[0][0], t1 = pts.at(-1)[0];
+  return pts.map(p => [8 + ((p[0] - t0) / (t1 - t0 || 1)) * 624, 168 - ((p[1] - min) / span) * 140]);
+}
+function getClientGapThresholdSec(range='1D',isDomestic=false){
+  if(range==='1H')return isDomestic?7200:1800;
+  if(range==='1D')return isDomestic?90000:21600;
+  if(range==='3D')return isDomestic?216000:43200;
+  if(range==='1W')return isDomestic?345600:86400;
+  if(range==='1M')return isDomestic?604800:432000;
+  if(range==='1Y')return isDomestic?1814400:1296000;
+  if(range==='ALL')return 2592000;
+  return isDomestic?216000:43200;
+}
+function splitClientChartGapSegments(points,range='1D',isDomestic=false){
+  if(!Array.isArray(points)||!points.length)return [];
+  const maxGap=getClientGapThresholdSec(range,isDomestic);
+  const segs=[];
+  let cur=[[points[0],0]];
+  for(let i=1;i<points.length;i++){
+    if((points[i][0]-points[i-1][0])>maxGap){
+      segs.push(cur);
+      cur=[[points[i],i]];
+    }else{
+      cur.push([points[i],i]);
+    }
+  }
+  if(cur.length)segs.push(cur);
+  return segs;
+}
+function smoothPath(p){if(p.length<2)return '';let d=`M${p[0][0]},${p[0][1]}`;for(let i=1;i<p.length;i++){d+=` L${p[i][0]},${p[i][1]}`}return d}
+function chartSVG(points,color,fill=true,sparkMode=false,range='1D',isDomestic=false,splitTs=null){
+  points=normalizeChartPoints(points);
+  if(points.length<2)return '';
+  if(sparkMode){
+    const vals=points.map(p=>p[1]),min=Math.min(...vals),max=Math.max(...vals),span=max-min||(min*0.01||1),t0=points[0][0],t1=points.at(-1)[0];
+    const sp=points.map(p=>[4+((p[0]-t0)/(t1-t0||1))*115,41-((p[1]-min)/span)*34]);
+    const strokeD=smoothPath(sp);
+    const areaPath=fill&&strokeD?`<path d="${strokeD} L${sp[sp.length-1][0]},47 L${sp[0][0]},47 Z" fill="url(#__SGID__)"/>`:'';
+    const last=sp[sp.length-1],gid='__SGID__';
+    return `<svg style="direction:ltr;overflow:visible" viewBox="0 0 128 48" preserveAspectRatio="xMidYMid meet" role="img" aria-label="نمودار روند قیمت"><defs><linearGradient id="${gid}" x1="0" x2="0" y1="0" y2="1"><stop stop-color="${color}" stop-opacity=".34"/><stop offset="1" stop-color="${color}" stop-opacity="0"/></linearGradient></defs>${areaPath}${strokeD?`<path d="${strokeD}" fill="none" stroke="${color}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>`:''}<circle class="spark-dot-halo" cx="${last[0]}" cy="${last[1]}" r="5.2" fill="${color}"/><circle class="spark-dot-core" cx="${last[0]}" cy="${last[1]}" r="2.5" fill="${color}" stroke="var(--paper, #ffffff)" stroke-width="0.9"/></svg>`;
+  }
+  const rawSegs=splitClientChartGapSegments(points,range,isDomestic);
+  const p=chartGeometry(points),gid='chart-'+uid();
+  const hasPreSplit=Number.isFinite(splitTs)&&splitTs>points[0][0]&&splitTs<points[points.length-1][0];
+  if(!hasPreSplit){
+    const geomSegs=rawSegs.map(seg=>seg.map(([,idx])=>p[idx]));
+    const areaPaths=fill?geomSegs.filter(seg=>seg.length>=2).map(seg=>{const d=smoothPath(seg);return `<path d="${d} L${seg[seg.length-1][0]},180 L${seg[0][0]},180 Z" fill="url(#${gid})"/>`;}).join(''):'';
+    const strokeD=geomSegs.filter(seg=>seg.length>=2).map(smoothPath).join(' ');
+    const singleDots=geomSegs.filter(seg=>seg.length===1).map(seg=>`<circle cx="${seg[0][0]}" cy="${seg[0][1]}" r="3" fill="${color}" stroke="var(--paper, #ffffff)" stroke-width="1.2"/>`).join('');
+    return `<svg style="direction:ltr" viewBox="0 0 640 180" preserveAspectRatio="none" role="img" aria-label="تاریخچه واقعی قیمت؛ زمان از چپ به راست"><defs><linearGradient id="${gid}" x1="0" x2="0" y1="0" y2="1"><stop stop-color="${color}" stop-opacity=".28"/><stop offset="1" stop-color="${color}" stop-opacity="0"/></linearGradient></defs>${areaPaths}${strokeD?`<path d="${strokeD}" fill="none" stroke="${color}" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" vector-effect="non-scaling-stroke"/>`:''}${singleDots}<g class="crosshair" visibility="hidden"><line y1="0" y2="180" stroke="${color}" stroke-dasharray="3 4" vector-effect="non-scaling-stroke"/></g></svg>`;
+  }
+  const preColor='#94a3b8';
+  const preSegs=[],postSegs=[];
+  let splitMarkerCoord=null;
+  for(const seg of rawSegs){
+    const pre=[],post=[];
+    for(let k=0;k<seg.length;k++){
+      const [pt,idx]=seg[k];
+      const ts=pt[0];
+      const coord=p[idx];
+      if(ts<splitTs){
+        pre.push(coord);
+        if(k+1<seg.length){
+          const nextTs=seg[k+1][0][0];
+          const nextCoord=p[seg[k+1][1]];
+          if(nextTs===splitTs){
+            pre.push(nextCoord);
+            splitMarkerCoord=nextCoord;
+          }else if(nextTs>splitTs){
+            const ratio=(splitTs-ts)/(nextTs-ts||1);
+            const mid=[coord[0]+(nextCoord[0]-coord[0])*ratio,coord[1]+(nextCoord[1]-coord[1])*ratio];
+            pre.push(mid);
+            post.push(mid);
+            splitMarkerCoord=mid;
+          }
+        }
+      }else{
+        if(ts===splitTs&&!splitMarkerCoord)splitMarkerCoord=coord;
+        post.push(coord);
+      }
+    }
+    if(pre.length)preSegs.push(pre);
+    if(post.length)postSegs.push(post);
+  }
+  const preAreas=fill?preSegs.filter(s=>s.length>=2).map(s=>`<path d="${smoothPath(s)} L${s[s.length-1][0]},180 L${s[0][0]},180 Z" fill="url(#${gid}-pre)"/>`).join(''):'';
+  const preStrokeD=preSegs.filter(s=>s.length>=2).map(smoothPath).join(' ');
+  const postAreas=fill?postSegs.filter(s=>s.length>=2).map(s=>`<path d="${smoothPath(s)} L${s[s.length-1][0]},180 L${s[0][0]},180 Z" fill="url(#${gid})"/>`).join(''):'';
+  const postStrokeD=postSegs.filter(s=>s.length>=2).map(smoothPath).join(' ');
+  const singlePreDots=preSegs.filter(s=>s.length===1).map(s=>`<circle cx="${s[0][0]}" cy="${s[0][1]}" r="2.6" fill="${preColor}" stroke="var(--paper, #ffffff)" stroke-width="1"/>`).join('');
+  const singlePostDots=postSegs.filter(s=>s.length===1).map(s=>`<circle cx="${s[0][0]}" cy="${s[0][1]}" r="3" fill="${color}" stroke="var(--paper, #ffffff)" stroke-width="1.2"/>`).join('');
+  const splitDot=splitMarkerCoord?`<circle cx="${splitMarkerCoord[0]}" cy="${splitMarkerCoord[1]}" r="3.2" fill="${color}" stroke="${preColor}" stroke-width="1.4" vector-effect="non-scaling-stroke"/>`:'';
+  return `<svg style="direction:ltr" viewBox="0 0 640 180" preserveAspectRatio="none" role="img" aria-label="تاریخچه واقعی قیمت؛ بخش خاکستری پیش از خرید و بخش رنگی دوره نگهداری"><defs><linearGradient id="${gid}-pre" x1="0" x2="0" y1="0" y2="1"><stop stop-color="${preColor}" stop-opacity=".18"/><stop offset="1" stop-color="${preColor}" stop-opacity="0"/></linearGradient><linearGradient id="${gid}" x1="0" x2="0" y1="0" y2="1"><stop stop-color="${color}" stop-opacity=".28"/><stop offset="1" stop-color="${color}" stop-opacity="0"/></linearGradient></defs>${preAreas}${preStrokeD?`<path data-chart-phase="pre" d="${preStrokeD}" fill="none" stroke="${preColor}" stroke-width="2" stroke-opacity="0.85" stroke-linecap="round" stroke-linejoin="round" vector-effect="non-scaling-stroke"/>`:''}${postAreas}${postStrokeD?`<path data-chart-phase="post" d="${postStrokeD}" fill="none" stroke="${color}" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" vector-effect="non-scaling-stroke"/>`:''}${singlePreDots}${singlePostDots}${splitDot}<g class="crosshair" visibility="hidden"><line y1="0" y2="180" stroke="${color}" stroke-dasharray="3 4" vector-effect="non-scaling-stroke"/></g></svg>`;
+}
+function paintChart(box, points, color, formatter, opts = {}) {
+  points = normalizeChartPoints(points);
+  box.style.position = 'relative';
+  box.style.direction = 'ltr';
+  if (points.length < 2) {
+    box.innerHTML = '';
+    return;
+  }
+
+  let tip = box.querySelector(':scope > .chart-tooltip');
+  let glowDot = box.querySelector(':scope > .chart-glow-dot');
+  const existingSvg = box.querySelector(':scope > svg');
+  const splitTs = Number.isFinite(opts.splitTs) && opts.splitTs > 0 ? opts.splitTs : null;
+  const svgMarkup = chartSVG(points, color, true, false, opts.range || '1D', !!opts.isDomestic, splitTs);
+
+  if (existingSvg && tip && glowDot) {
+    const tmp = document.createElement('div');
+    tmp.innerHTML = svgMarkup;
+    const nextSvg = tmp.firstElementChild;
+    if (nextSvg) existingSvg.replaceWith(nextSvg);
+  } else {
+    box.innerHTML = svgMarkup;
+    tip = document.createElement('div');
+    tip.className = 'chart-tooltip';
+    tip.hidden = true;
+    box.appendChild(tip);
+
+    glowDot = document.createElement('span');
+    glowDot.className = 'chart-glow-dot is-idle';
+    box.appendChild(glowDot);
+  }
+
+  glowDot.style.setProperty('--dot-color', color);
+  glowDot.style.setProperty('--dot-halo', color === '#d84b55' || color === '#fb7185' || color === '#f43f5e' ? 'rgba(244,63,94,0.24)' : 'rgba(16,185,129,0.24)');
+
+  const geom = chartGeometry(points), svg = box.querySelector('svg'), cross = box.querySelector('.crosshair');
+  box.tabIndex = 0;
+
+  const isModalChart = box.id === 'detailChart';
+  const modalLives = isModalChart
+    ? [...document.querySelectorAll('#modalBody [data-detail-live], #modalBody .detail-price')].map(el => ({ el, orig: el.innerHTML }))
+    : [];
+  const portLiveEl = (box.id === 'portfolioHistoryChart') ? document.querySelector('#portfolioValue') : ((box.id === 'homeChart') ? document.querySelector('#homeValue') : null);
+  const origPortText = portLiveEl ? portLiveEl.innerHTML : '';
+
+  const positionDot = (gx, gy, active) => {
+    glowDot.style.left = ((gx / 640) * 100) + '%';
+    glowDot.style.top = ((gy / 180) * 100) + '%';
+    glowDot.classList.toggle('is-idle', !active);
+    glowDot.classList.toggle('is-active', !!active);
+  };
+
+  const showAtX = (rawX, interactive = true) => {
+    if (!geom.length) return;
+    const minX = geom[0][0], maxX = geom[geom.length - 1][0];
+    const clampedX = Math.max(minX, Math.min(maxX, rawX));
+
+    // اتصال دقیق به نزدیک‌ترین نقطه واقعی ثبت‌شده (بدون هیچ‌گونه درون‌یابی خطی یا ساخت قیمت/ساعت فرضی بین دو نقطه)
+    let bestIdx = 0;
+    let bestDist = Infinity;
+    for (let k = 0; k < geom.length; k++) {
+      const dist = Math.abs(geom[k][0] - clampedX);
+      if (dist <= bestDist) {
+        bestDist = dist;
+        bestIdx = k;
+      }
+    }
+
+    const pt = points[bestIdx];
+    const g = geom[bestIdx];
+    const curX = g[0];
+    const curY = g[1];
+    const curVal = pt[1];
+    const curTime = pt[0];
+
+    positionDot(curX, curY, interactive);
+    if (!interactive) return;
+
+    const isDailyPoint = !!opts.isDaily && bestIdx < points.length - 1;
+    const { time, date } = formatChartTooltipDateTime(curTime, isDailyPoint);
+    const isPrePurchase = Boolean(splitTs && curTime < splitTs);
+
+    const maxDataDec = countDecimals(curVal);
+    let allowedDecimals = 0;
+    if (curVal >= 1000) {
+      allowedDecimals = 0;
+    } else if (curVal >= 1) {
+      allowedDecimals = maxDataDec > 0 ? Math.min(4, maxDataDec) : 2;
+    } else {
+      allowedDecimals = Math.min(6, Math.max(2, maxDataDec));
+    }
+
+    const factor = Math.pow(10, allowedDecimals);
+    const valFormatted = Math.round(curVal * factor) / factor;
+    const priceStr = formatter(valFormatted, allowedDecimals);
+
+    tip.innerHTML = '<span class="tip-time">' + escapeHtml(time) + '</span><span class="tip-date">' + escapeHtml(date + (isPrePurchase ? ' · پیش از خرید' : '')) + '</span>';
+    tip.hidden = false;
+
+    const rect = svg.getBoundingClientRect();
+    const w = rect.width || 340;
+    const h = rect.height || box.clientHeight || 120;
+    const pxX = (curX / 640) * w;
+    const dotPxY = (curY / 180) * h;
+    const halfTip = 39;
+    const tipH = tip.offsetHeight || 40;
+    tip.style.left = Math.max(halfTip, Math.min(w - halfTip, pxX)) + 'px';
+    tip.style.top = (dotPxY - tipH - 16) + 'px';
+
+    cross.setAttribute('visibility', 'visible');
+    const line = cross.querySelector('line');
+    if (line) {
+      line.setAttribute('x1', curX);
+      line.setAttribute('x2', curX);
+    }
+
+    for (const m of modalLives) m.el.innerHTML = priceStr;
+    if (portLiveEl) portLiveEl.innerHTML = priceStr;
+  };
+
+  let scrubbing = false;
+  const moveClientX = (clientX) => {
+    box.dataset.activeUntil = String(Date.now() + 4000);
+    const rect = svg.getBoundingClientRect();
+    const x = ((clientX - rect.left) / (rect.width || 1)) * 640;
+    showAtX(x, true);
+  };
+
+  const endScrub = () => {
+    scrubbing = false;
+    box.dataset.activeUntil = '0';
+    tip.hidden = true;
+    cross.setAttribute('visibility', 'hidden');
+    const last = geom[geom.length - 1];
+    positionDot(last[0], last[1], false);
+    for (const m of modalLives) m.el.innerHTML = m.orig;
+    if (portLiveEl && origPortText) portLiveEl.innerHTML = origPortText;
+  };
+
+  box.onpointerdown = e => {
+    scrubbing = true;
+    moveClientX(e.clientX);
+    try { box.setPointerCapture(e.pointerId); } catch {}
+  };
+  box.onpointermove = e => {
+    if (!scrubbing && e.pointerType === 'touch') return;
+    moveClientX(e.clientX);
+  };
+  box.onpointerup = endScrub;
+  box.onpointercancel = endScrub;
+  box.onpointerleave = e => {
+    if (!scrubbing || e.pointerType === 'mouse') endScrub();
+  };
+  box.ontouchstart = e => {
+    if (!e.touches?.length) return;
+    scrubbing = true;
+    moveClientX(e.touches[0].clientX);
+  };
+  box.ontouchmove = e => {
+    if (!e.touches?.length) return;
+    if (e.cancelable) e.preventDefault();
+    scrubbing = true;
+    moveClientX(e.touches[0].clientX);
+  };
+  box.ontouchend = endScrub;
+  box.ontouchcancel = endScrub;
+
+  const last = geom[geom.length - 1];
+  positionDot(last[0], last[1], false);
+}

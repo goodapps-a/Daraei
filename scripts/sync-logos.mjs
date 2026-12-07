@@ -423,9 +423,12 @@ async function main() {
     `}\n`;
   writeIfChanged(path.join(rootDir, 'src', 'shared', 'icons', 'local-icons.js'), localIconsJs, 'src/shared/icons/local-icons.js');
 
+  const catalogJsPath = path.join(rootDir, 'src', 'client', 'icons', 'catalog.js');
   const indexHtmlPath = path.join(rootDir, 'src', 'index.html');
-  if (fs.existsSync(indexHtmlPath)) {
-    const html = fs.readFileSync(indexHtmlPath, 'utf8');
+  const localIconsTargetPath = fs.existsSync(catalogJsPath) ? catalogJsPath : indexHtmlPath;
+  const localIconsTargetLabel = path.relative(rootDir, localIconsTargetPath).replace(/\\/g, '/');
+  if (fs.existsSync(localIconsTargetPath)) {
+    const srcText = fs.readFileSync(localIconsTargetPath, 'utf8');
     const block =
       `/* @LOCAL_ICONS_START */\n` +
       `const LOCAL_CRYPTO_PNG_LIST = ${JSON.stringify(pngs.join(','))};\n` +
@@ -433,13 +436,13 @@ async function main() {
       `const LOCAL_FLAG_CODES = new Set(${JSON.stringify(flagCodes)});\n` +
       `const LOCAL_FLAG_SVGS = ${JSON.stringify(flagSvgs)};\n` +
       `/* @LOCAL_ICONS_END */`;
-    const updatedHtml = html.replace(/\/\* @LOCAL_ICONS_START \*\/[\s\S]*?\/\* @LOCAL_ICONS_END \*\//, block);
-    if (updatedHtml === html) {
-      console.log('[unchanged] src/index.html (@LOCAL_ICONS block already up to date)');
+    const updatedSrc = srcText.replace(/\/\* @LOCAL_ICONS_START \*\/[\s\S]*?\/\* @LOCAL_ICONS_END \*\//, block);
+    if (updatedSrc === srcText) {
+      console.log(`[unchanged] ${localIconsTargetLabel} (@LOCAL_ICONS block already up to date)`);
     } else if (WRITE_HTML) {
-      writeIfChanged(indexHtmlPath, updatedHtml, 'src/index.html');
+      writeIfChanged(localIconsTargetPath, updatedSrc, localIconsTargetLabel);
     } else {
-      console.log('[skipped] src/index.html differs from synced logos (pass --write-html to explicitly update src/index.html)');
+      console.log(`[skipped] ${localIconsTargetLabel} differs from synced logos (pass --write-html to explicitly update ${localIconsTargetLabel})`);
     }
   }
 

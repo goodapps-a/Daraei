@@ -1,0 +1,887 @@
+/* Responsive, Well-Proportioned Modals */
+.modal-backdrop {
+  align-items: center !important;
+  justify-content: center !important;
+  padding: 16px calc(14px + env(safe-area-inset-right, 0px)) calc(16px + env(safe-area-inset-bottom, 0px)) calc(14px + env(safe-area-inset-left, 0px)) !important;
+  overflow-y: auto !important;
+}
+.modal {
+  width: min(100%, 490px) !important;
+  max-width: 490px !important;
+  max-height: min(88dvh, 740px) !important;
+  border-radius: 24px !important;
+  padding: 22px 20px !important;
+  margin: auto !important;
+  box-sizing: border-box !important;
+}
+.modal-head {
+  display: flex !important;
+  justify-content: space-between !important;
+  align-items: center !important;
+  margin-bottom: 14px !important;
+}
+.modal-head h2 {
+  font-size: 17px !important;
+  font-weight: 800 !important;
+  margin: 0 !important;
+}
+.asset-picker {
+  border: 1px solid var(--line) !important;
+  border-radius: 14px !important;
+  background: var(--bg) !important;
+  padding: 8px !important;
+}
+.asset-picker-search {
+  width: 100% !important;
+  height: 38px !important;
+  border-radius: 10px !important;
+  font-size: 12px !important;
+  padding: 0 10px !important;
+  margin-bottom: 6px !important;
+}
+.asset-picker-list {
+  max-height: 180px !important;
+  overflow-y: auto !important;
+  display: grid !important;
+  gap: 4px !important;
+}
+
+/* Proportionate, Sleek Asset Options across Pickers (Buy, Alert, Calculator, Featured) */
+.asset-option {
+  display: flex !important;
+  align-items: center !important;
+  gap: 9px !important;
+  padding: 6px 10px !important;
+  border-radius: 11px !important;
+  min-height: 38px !important;
+  width: 100% !important;
+  box-sizing: border-box !important;
+}
+.asset-option[hidden],
+.asset-option.is-hidden {
+  display: none !important;
+}
+.asset-option .asset-icon,
+.asset-picker .asset-option .asset-icon,
+#convPickerList .asset-option .asset-icon,
+#assetPickerList .asset-option .asset-icon,
+#featList .asset-option .asset-icon {
+  width: 24px !important;
+  height: 24px !important;
+  min-width: 24px !important;
+  max-width: 24px !important;
+  min-height: 24px !important;
+  max-height: 24px !important;
+  border-radius: 50% !important;
+  flex: none !important;
+  display: grid !important;
+  place-items: center !important;
+  font-size: 9px !important;
+  line-height: 1 !important;
+  padding: 0 !important;
+  margin: 0 !important;
+  box-shadow: none !important;
+  overflow: hidden !important;
+}
+.asset-option .crypto-logo-img,
+.asset-option .country-flag-img,
+.asset-option .asset-metal-wrap,
+.asset-option .asset-metal-wrap svg,
+.asset-option .asset-icon-badge,
+.asset-option img,
+.asset-option svg,
+#convPickerList .asset-option img,
+#convPickerList .asset-option svg {
+  width: 24px !important;
+  height: 24px !important;
+  min-width: 24px !important;
+  max-width: 24px !important;
+  min-height: 24px !important;
+  max-height: 24px !important;
+  border-radius: 50% !important;
+  object-fit: cover !important;
+  display: block !important;
+  box-shadow: none !important;
+  filter: none !important;
+}
+.asset-option .option-copy {
+  flex: 1 !important;
+  min-width: 0 !important;
+  text-align: right !important;
+}
+.asset-option strong {
+  font-size: 12px !important;
+  font-weight: 800 !important;
+  line-height: 1.3 !important;
+  white-space: nowrap !important;
+  overflow: hidden !important;
+  text-overflow: ellipsis !important;
+}
+.asset-option small {
+  font-size: 9.5px !important;
+  color: var(--muted) !important;
+  line-height: 1.2 !important;
+}
+.asset-option .radio-dot {
+  width: 17px !important;
+  height: 17px !important;
+  min-width: 17px !important;
+  border: 1.5px solid var(--muted) !important;
+  border-radius: 50% !important;
+  display: grid !important;
+  place-items: center !important;
+  flex: none !important;
+}
+.asset-option[aria-checked=true] .radio-dot {
+  border-color: var(--primary) !important;
+}
+.asset-option[aria-checked=true] .radio-dot:after {
+  content: "" !important;
+  width: 7px !important;
+  height: 7px !important;
+  border-radius: 50% !important;
+  background: var(--primary) !important;
+}
+.asset-option .check-box {
+  width: 17px !important;
+  height: 17px !important;
+  min-width: 17px !important;
+  border: 1.5px solid var(--muted) !important;
+  border-radius: 5px !important;
+  flex: none !important;
+}
+.asset-option[aria-checked=true] .check-box {
+  background: var(--primary) !important;
+  border-color: var(--primary) !important;
+}
+
+.form-grid {
+  display: grid !important;
+  grid-template-columns: 1fr 1fr !important;
+  gap: 12px !important;
+}
+
+/* Mobile Fixed-Screen Optimization (Zero-Scroll Modal Fit) */
+@media (max-width: 649px) {
+  .modal-backdrop {
+    padding: 10px calc(10px + env(safe-area-inset-right, 0px)) calc(12px + env(safe-area-inset-bottom, 0px)) calc(10px + env(safe-area-inset-left, 0px)) !important;
+    align-items: center !important;
+    justify-content: center !important;
+  }
+  
+  /* Asset Detail Modal Container: Zero scroll, fits screen perfectly */
+  .modal:has(.detail-hero),
+  .modal:has(#detailChart) {
+    padding: 12px 14px 14px !important;
+    max-height: 95dvh !important;
+    overflow-y: hidden !important;
+    width: min(100%, 420px) !important;
+  }
+  .modal:has(.detail-hero) .modal-head,
+  .modal:has(#detailChart) .modal-head {
+    margin-bottom: 6px !important;
+  }
+  .modal:has(.detail-hero) .modal-head h2,
+  .modal:has(#detailChart) .modal-head h2 {
+    font-size: 15px !important;
+  }
+  .modal:has(.detail-hero) .close,
+  .modal:has(#detailChart) .close {
+    width: 32px !important;
+    height: 32px !important;
+    font-size: 18px !important;
+  }
+  .detail-hero {
+    padding: 8px 10px !important;
+    margin-bottom: 6px !important;
+    border-radius: 14px !important;
+  }
+  .detail-hero > div:first-child {
+    gap: 8px !important;
+  }
+  .detail-hero .eyebrow {
+    font-size: 9px !important;
+    margin-bottom: 0 !important;
+  }
+  .detail-price {
+    font-size: 19px !important;
+    line-height: 1.2 !important;
+    margin-top: 1px !important;
+  }
+  .detail-hero .change {
+    font-size: 9.5px !important;
+    padding: 2px 6px !important;
+    border-radius: 6px !important;
+  }
+  .detail-chart {
+    height: 124px !important;
+    min-height: 124px !important;
+    max-height: 124px !important;
+    margin: 4px 0 2px !important;
+  }
+  .detail-chart-caption {
+    font-size: 8.5px !important;
+    margin-top: 1px !important;
+  }
+  #detailNote {
+    display: none !important;
+  }
+  .detail-source-meta {
+    margin-top: 5px !important;
+    padding: 5px 8px !important;
+    gap: 4px 8px !important;
+    border-radius: 10px !important;
+  }
+  .detail-meta-item small {
+    font-size: 8px !important;
+  }
+  .detail-meta-item b {
+    font-size: 9.5px !important;
+  }
+  .detail-range-tabs {
+    margin: 5px 0 0 !important;
+    gap: 3px !important;
+  }
+  .detail-range-tabs button {
+    padding: 3px 6px !important;
+    font-size: 9px !important;
+    border-radius: 6px !important;
+  }
+  .asset-detail-grid {
+    gap: 4px !important;
+    margin-top: 4px !important;
+  }
+  .detail-metric {
+    padding: 5px 8px !important;
+    border-radius: 10px !important;
+  }
+  .detail-metric small {
+    font-size: 8.5px !important;
+  }
+  .detail-metric b {
+    font-size: 11.5px !important;
+    margin-top: 1px !important;
+  }
+  .modal:has(.detail-hero) .page-actions,
+  .modal:has(#detailChart) .page-actions {
+    margin-top: 8px !important;
+    gap: 6px !important;
+  }
+  .modal:has(.detail-hero) .page-actions .btn,
+  .modal:has(#detailChart) .page-actions .btn {
+    min-height: 36px !important;
+    height: 36px !important;
+    font-size: 11.5px !important;
+    border-radius: 10px !important;
+    padding: 0 8px !important;
+  }
+
+  /* Mobile Modal: Add Buy & Edit Buy (Balanced proportions, generous asset list height, aligned fields) */
+  .modal:has(#buyForm) {
+    padding: 16px 14px 14px !important;
+    max-height: min(90dvh, 760px) !important;
+    overflow-y: auto !important;
+    width: min(100%, 430px) !important;
+  }
+  .modal:has(#alertForm) {
+    padding: 12px 14px 14px !important;
+    max-height: 94dvh !important;
+    width: min(100%, 420px) !important;
+  }
+  #buyForm .form-grid {
+    grid-template-columns: 1fr 1fr !important;
+    gap: 8px 10px !important;
+    align-items: start !important;
+  }
+  #buyForm .field.full,
+  #buyForm:not(:has(.edit-asset-badge)) .field.full {
+    grid-column: 1 / -1 !important;
+  }
+  #buyForm .asset-picker {
+    padding: 6px 8px !important;
+    border-radius: 14px !important;
+  }
+  #buyForm .asset-picker-search {
+    height: 36px !important;
+    font-size: 11.5px !important;
+    margin-bottom: 5px !important;
+    padding: 0 10px !important;
+    border-radius: 10px !important;
+  }
+  #buyForm #assetPickerList {
+    max-height: 155px !important;
+    gap: 4px !important;
+  }
+  #buyForm .asset-option {
+    padding: 6px 9px !important;
+    border-radius: 10px !important;
+  }
+  #buyForm .field {
+    display: flex !important;
+    flex-direction: column !important;
+    min-width: 0 !important;
+  }
+  #buyForm .field-label-row {
+    display: flex !important;
+    align-items: center !important;
+    justify-content: space-between !important;
+    height: 20px !important;
+    min-height: 20px !important;
+    margin-bottom: 4px !important;
+  }
+  #buyForm .field-label-row label {
+    font-size: 11px !important;
+    font-weight: 800 !important;
+    color: var(--ink) !important;
+    line-height: 1 !important;
+    margin: 0 !important;
+  }
+  #buyForm .field-label-row .link-btn {
+    font-size: 10px !important;
+    font-weight: 800 !important;
+    padding: 0 !important;
+    color: #0f2744 !important;
+    line-height: 1 !important;
+    text-decoration: none !important;
+  }
+  :root[data-theme=dark] #buyForm .field-label-row .link-btn {
+    color: #38bdf8 !important;
+  }
+  #buyForm .form-input,
+  #buyForm .form-select,
+  #buyForm .shamsi-date-wrap select {
+    height: 38px !important;
+    min-height: 38px !important;
+    max-height: 38px !important;
+    border-radius: 10px !important;
+    font-size: 12px !important;
+    border: 1px solid var(--line) !important;
+    background: var(--bg) !important;
+    color: var(--ink) !important;
+    box-sizing: border-box !important;
+    padding: 0 8px !important;
+  }
+  #buyForm .shamsi-date-wrap {
+    display: flex !important;
+    gap: 3px !important;
+    width: 100% !important;
+    height: 38px !important;
+    min-width: 0 !important;
+  }
+  #buyForm .date-select-day { flex: 1 !important; min-width: 0 !important; padding: 0 2px !important; text-align: center !important; }
+  #buyForm .date-select-month { flex: 1.5 !important; min-width: 0 !important; padding: 0 2px !important; text-align: center !important; }
+  #buyForm .date-select-year { flex: 1.3 !important; min-width: 0 !important; padding: 0 2px !important; text-align: center !important; }
+
+  #buyForm .input-with-button {
+    position: relative !important;
+    width: 100% !important;
+    height: 38px !important;
+  }
+  #buyForm .input-with-button input {
+    padding-left: 56px !important;
+  }
+  #buyForm .inner-cur-btn {
+    position: absolute !important;
+    left: 4px !important;
+    top: 50% !important;
+    transform: translateY(-50%) !important;
+    height: 26px !important;
+    font-size: 10px !important;
+    font-weight: 800 !important;
+    padding: 0 6px !important;
+    border-radius: 7px !important;
+    background: var(--paper) !important;
+    border: 1px solid var(--line) !important;
+    color: var(--ink) !important;
+  }
+  #buyForm .field-helper-row {
+    height: 16px !important;
+    min-height: 16px !important;
+    margin-top: 3px !important;
+    display: flex !important;
+    align-items: center !important;
+  }
+  #buyForm .field-helper-text {
+    font-size: 9.5px !important;
+    color: var(--muted) !important;
+    line-height: 1 !important;
+    white-space: nowrap !important;
+    overflow: hidden !important;
+    text-overflow: ellipsis !important;
+  }
+  .edit-asset-badge {
+    grid-column: 1 / -1 !important;
+    padding: 6px 10px !important;
+    margin-bottom: 4px !important;
+    border-radius: 11px !important;
+    gap: 8px !important;
+  }
+  .edit-asset-badge .asset-icon {
+    width: 26px !important;
+    height: 26px !important;
+    min-width: 26px !important;
+    max-width: 26px !important;
+    min-height: 26px !important;
+    max-height: 26px !important;
+  }
+  .edit-asset-badge .asset-icon img,
+  .edit-asset-badge .asset-icon svg {
+    width: 26px !important;
+    height: 26px !important;
+  }
+  .edit-asset-badge strong {
+    font-size: 12.5px !important;
+  }
+  .edit-asset-badge span {
+    font-size: 9.5px !important;
+  }
+  #alertForm .field label {
+    font-size: 10px !important;
+    font-weight: 700 !important;
+  }
+  #alertForm .field input,
+  #alertForm .field select {
+    height: 32px !important;
+    font-size: 12px !important;
+    border-radius: 8px !important;
+    padding: 0 8px !important;
+  }
+  #buyForm .form-actions {
+    margin-top: 10px !important;
+    gap: 8px !important;
+  }
+  #buyForm .form-actions .btn {
+    min-height: 38px !important;
+    height: 38px !important;
+    font-size: 12px !important;
+    border-radius: 10px !important;
+  }
+  #alertForm .form-actions {
+    margin-top: 8px !important;
+    gap: 6px !important;
+  }
+  #alertForm .form-actions .btn {
+    min-height: 36px !important;
+    height: 36px !important;
+    font-size: 11.5px !important;
+    border-radius: 10px !important;
+  }
+  #alertForm .table-note {
+    font-size: 8.5px !important;
+    margin: 4px 0 !important;
+    line-height: 1.3 !important;
+  }
+  #assetSearch {
+    height: 34px !important;
+    margin-bottom: 5px !important;
+    font-size: 11.5px !important;
+  }
+}
+
+/* Featured Assets Selection Modal: Proportionate, flex-column, pinned buttons */
+.modal:has(#featList),
+.modal:has(#featuredManageList) {
+  display: flex !important;
+  flex-direction: column !important;
+  max-height: min(88dvh, 560px) !important;
+  padding: 14px 16px !important;
+  box-sizing: border-box !important;
+  overflow: hidden !important;
+}
+.modal:has(#featList) .modal-head,
+.modal:has(#featuredManageList) .modal-head {
+  flex: none !important;
+  margin-bottom: 8px !important;
+}
+.modal:has(#featList) #modalBody,
+.modal:has(#featuredManageList) #modalBody {
+  flex: 1 1 auto !important;
+  min-height: 0 !important;
+  display: flex !important;
+  flex-direction: column !important;
+  overflow: hidden !important;
+}
+.modal:has(#featList) .asset-picker {
+  flex: 1 1 auto !important;
+  min-height: 0 !important;
+  display: flex !important;
+  flex-direction: column !important;
+}
+.modal:has(#featList) .asset-picker-search {
+  flex: none !important;
+  margin-bottom: 6px !important;
+  height: 36px !important;
+}
+#featList {
+  flex: 1 1 auto !important;
+  min-height: 120px !important;
+  max-height: none !important;
+  overflow-y: auto !important;
+  display: grid !important;
+  align-content: start !important;
+  gap: 4px !important;
+  padding: 2px 1px !important;
+}
+#featuredManageList {
+  flex: 1 1 auto !important;
+  min-height: 120px !important;
+  max-height: none !important;
+  overflow-y: auto !important;
+}
+.modal:has(#featList) .feat-view-row {
+  flex: none !important;
+}
+#featList .asset-option {
+  padding: 7px 10px !important;
+  min-height: 38px !important;
+  border-radius: 11px !important;
+}
+#featList .asset-option strong {
+  font-size: 12px !important;
+}
+#featList .asset-option small {
+  font-size: 9.5px !important;
+}
+.modal:has(#featList) .form-actions,
+.modal:has(#featuredManageList) .form-actions {
+  flex: none !important;
+  margin-top: 10px !important;
+  padding-top: 4px !important;
+}
+.detail-actions {
+  display: flex !important;
+  flex-wrap: wrap !important;
+  gap: 8px !important;
+}
+.detail-actions .btn {
+  min-height: 40px;
+}
+#detailWatch.detail-watch-active {
+  background: rgba(245, 158, 11, 0.14) !important;
+  color: #b45309 !important;
+  border: 1px solid rgba(245, 158, 11, 0.36) !important;
+}
+:root[data-theme=dark] #detailWatch.detail-watch-active {
+  background: rgba(251, 191, 36, 0.16) !important;
+  color: #fbbf24 !important;
+  border-color: rgba(251, 191, 36, 0.34) !important;
+}
+.watch-card-remove {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  width: 26px;
+  height: 26px;
+  border-radius: 99px;
+  border: 1px solid var(--line);
+  background: var(--paper);
+  color: #f59e0b;
+  font-size: 14px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  z-index: 2;
+}
+.watch-card-remove.off {
+  color: var(--muted);
+}
+
+@media (min-width: 650px) {
+  .modal:has(#featList),
+  .modal:has(#featuredManageList) {
+    width: 500px !important;
+    max-width: 500px !important;
+    max-height: 580px !important;
+    padding: 20px 22px !important;
+  }
+  #featList,
+  #featuredManageList {
+    max-height: none !important;
+  }
+
+  /* Desktop Buy Modal (both new and edit): Balanced, spacious, elegant proportions */
+  .modal:has(#buyForm) {
+    width: 530px !important;
+    max-width: 530px !important;
+    max-height: min(88dvh, 720px) !important;
+    padding: 24px 26px !important;
+    border-radius: 24px !important;
+  }
+  #buyForm #assetPickerList {
+    max-height: 220px !important;
+  }
+  #buyForm .field-label-row {
+    height: 22px !important;
+    min-height: 22px !important;
+    margin-bottom: 5px !important;
+  }
+  #buyForm .field-label-row label {
+    font-size: 12px !important;
+  }
+  #buyForm .field-label-row .link-btn {
+    font-size: 11px !important;
+  }
+  #buyForm .form-input,
+  #buyForm .form-select,
+  #buyForm .shamsi-date-wrap select {
+    height: 42px !important;
+    min-height: 42px !important;
+    max-height: 42px !important;
+    font-size: 13.5px !important;
+    border-radius: 12px !important;
+    padding: 0 10px !important;
+  }
+  #buyForm .shamsi-date-wrap {
+    height: 42px !important;
+  }
+  #buyForm .input-with-button {
+    height: 42px !important;
+  }
+  #buyForm .inner-cur-btn {
+    height: 28px !important;
+    font-size: 11px !important;
+    padding: 0 8px !important;
+  }
+  #buyForm .field-helper-row {
+    height: 18px !important;
+    min-height: 18px !important;
+  }
+  #buyForm .field-helper-text {
+    font-size: 10.5px !important;
+  }
+  #buyForm:has(.edit-asset-badge) .edit-asset-badge {
+    padding: 10px 14px !important;
+    border-radius: 14px !important;
+    margin-bottom: 16px !important;
+    background: var(--bg) !important;
+    border: 1px solid var(--line) !important;
+  }
+  #buyForm:has(.edit-asset-badge) .edit-asset-badge .asset-icon {
+    width: 30px !important;
+    height: 30px !important;
+    min-width: 30px !important;
+    max-width: 30px !important;
+  }
+  #buyForm:has(.edit-asset-badge) .edit-asset-badge strong {
+    font-size: 14px !important;
+  }
+  #buyForm:has(.edit-asset-badge) .form-grid {
+    grid-template-columns: 1fr 1fr !important;
+    gap: 16px 16px !important;
+  }
+  #buyForm:has(.edit-asset-badge) .input-with-button input {
+    padding-left: 64px !important;
+  }
+  #buyForm:has(.edit-asset-badge) .form-actions {
+    margin-top: 22px !important;
+    gap: 10px !important;
+  }
+  #buyForm:has(.edit-asset-badge) .form-actions .btn {
+    height: 42px !important;
+    font-size: 13px !important;
+    border-radius: 12px !important;
+  }
+}
+
+@media (max-width: 520px) {
+  .modal:not(:has(.detail-hero)):not(:has(#detailChart)):not(:has(#buyForm)):not(:has(#featList)):not(:has(#featuredManageList)) {
+    padding: 14px 12px !important;
+    max-height: 92dvh !important;
+    border-radius: 20px !important;
+  }
+  #alertForm .form-grid {
+    grid-template-columns: 1fr !important;
+    gap: 7px !important;
+  }
+  #alertForm .field.full {
+    grid-column: auto !important;
+  }
+}
+.field {
+  display: grid !important;
+  gap: 5px !important;
+  min-width: 0 !important;
+}
+.field label {
+  font-size: 11.5px !important;
+  font-weight: 700 !important;
+  color: var(--ink) !important;
+}
+.field input,
+.field select {
+  height: 42px !important;
+  border-radius: 12px !important;
+  font-size: 13px !important;
+  padding: 0 11px !important;
+}
+.input-with-button {
+  position: relative !important;
+  width: 100% !important;
+}
+.input-with-button input {
+  padding-left: 64px !important;
+  padding-right: 12px !important;
+  direction: ltr !important;
+  text-align: right !important;
+}
+.inner-cur-btn {
+  position: absolute !important;
+  left: 6px !important;
+  top: 50% !important;
+  transform: translateY(-50%) !important;
+  height: 28px !important;
+  padding: 0 9px !important;
+  font-size: 11px !important;
+  border-radius: 8px !important;
+}
+.form-actions {
+  display: flex !important;
+  gap: 8px !important;
+  margin-top: 16px !important;
+}
+.form-actions > * {
+  flex: 1 !important;
+}
+
+/* Modern Auth UI styles */
+.auth-box {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.auth-email-chip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 12px;
+  border-radius: 13px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+}
+.auth-email-chip span {
+  font-size: 12.5px;
+  font-weight: 800;
+  color: var(--ink);
+  direction: ltr;
+  unicode-bidi: isolate;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.auth-email-chip button {
+  flex: none;
+  border: 0;
+  background: transparent;
+  color: var(--primary);
+  font-size: 11px;
+  font-weight: 800;
+  padding: 2px 4px;
+  cursor: pointer;
+}
+.auth-segmented {
+  display: flex;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  padding: 3px;
+  gap: 3px;
+  margin-bottom: 4px;
+}
+.auth-tab-btn {
+  flex: 1;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 800;
+  padding: 8px 12px;
+  border-radius: 11px;
+  cursor: pointer;
+  transition: all 0.16s ease;
+}
+.auth-tab-btn.active {
+  background: var(--paper);
+  color: var(--ink);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.08);
+}
+.modern-input-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+.modern-input-wrap input {
+  width: 100%;
+  height: 44px;
+  padding: 0 12px;
+  border: 1px solid var(--line);
+  border-radius: 13px;
+  background: var(--bg);
+  color: var(--ink);
+  font-size: 13px;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+.modern-input-wrap input:focus {
+  border-color: var(--primary);
+  background: var(--paper);
+  box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.15);
+  outline: none;
+}
+.auth-profile-card {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 14px;
+  border-radius: 16px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+}
+.auth-avatar {
+  width: 50px;
+  height: 50px;
+  border-radius: 16px;
+  background: #0f2744 !important;
+  color: #ffffff !important;
+  font-size: 21px;
+  font-weight: 900;
+  display: grid;
+  place-items: center;
+  flex: none;
+  box-shadow: 0 4px 14px rgba(15, 39, 68, 0.25) !important;
+}
+:root[data-theme=dark] .auth-avatar {
+  background: #1e293b !important;
+  color: #f8fafc !important;
+  border: 1px solid #334155 !important;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.4) !important;
+}
+
+/* Clickable holding & alert cards */
+.holding.clickable {
+  cursor: pointer !important;
+  transition: transform 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease !important;
+}
+.holding.clickable:hover {
+  border-color: var(--primary) !important;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.05) !important;
+}
+.holding.clickable:active {
+  transform: scale(0.99);
+}
+
+/* System Broadcast Banner */
+.system-broadcast-banner {
+  background: linear-gradient(135deg, rgba(15, 39, 68, 0.08), rgba(15, 39, 68, 0.03));
+  border: 1px solid rgba(15, 39, 68, 0.2);
+  border-radius: 14px;
+  padding: 10px 14px;
+  margin-bottom: 12px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--ink);
+}

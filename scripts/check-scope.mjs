@@ -5,6 +5,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as esbuild from 'esbuild';
 import { extractInlineScriptBodies } from '../src/shared/security/index.js';
+import { assembleFrontendHtml } from '../src/client/assemble.js';
+import { CLIENT_APP_MARKER, CLIENT_SPLASH_MARKER } from '../src/client/manifest.js';
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(SCRIPT_DIR, '..');
@@ -201,7 +203,11 @@ export function checkFileScope(filePath, options = {}) {
   const base = path.basename(absPath);
 
   if (/\.html?$/i.test(absPath)) {
-    const extracted = extractInlineScriptsWithLines(content);
+    const resolvedHtml =
+      (content.includes(CLIENT_APP_MARKER) || content.includes(CLIENT_SPLASH_MARKER))
+        ? assembleFrontendHtml(path.resolve(path.dirname(absPath), '..'))
+        : content;
+    const extracted = extractInlineScriptsWithLines(resolvedHtml);
     const scripts = extracted.map((s) => ({
       name: `${base}#script-${s.index}`,
       body: s.body,

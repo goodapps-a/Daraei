@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
 import { DatabaseSync } from 'node:sqlite';
+import { assembleFrontendHtml } from './src/client/assemble.js';
 import {
   cleanData,
   validateTransactions,
@@ -1535,7 +1536,7 @@ test('migrations/002_admin_roles.sql is idempotent and 003_legacy_columns.sql + 
 });
 
 test('src/index.html has 6 inline scripts covered by hash-based CSP, narrow connect-src, single escapeHtml, and zero inline event handlers', () => {
-  const html = fs.readFileSync(new URL('./src/index.html', import.meta.url), 'utf8');
+  const html = assembleFrontendHtml();
   const bodies = extractInlineScriptBodies(html);
   assert.equal(bodies.length, 6, `Expected 6 inline <script> blocks in src/index.html, got ${bodies.length}`);
 
@@ -1797,7 +1798,7 @@ test('parseBonbastPayload & refreshPrices enforce NerkhAra -> Bonbast -> IranMar
 
 test('CoinSplash v3 supports white background in light mode and black background in dark mode', () => {
   const splashJs = fs.readFileSync(new URL('./public/coin-splash.js', import.meta.url), 'utf8');
-  const html = fs.readFileSync(new URL('./src/index.html', import.meta.url), 'utf8');
+  const html = assembleFrontendHtml();
 
   for (const source of [splashJs, html]) {
     assert.ok(source.includes("dark?'#000':'#fff'") || (source.includes('#000') && source.includes('#fff')), 'Dark mode black (#000) and light mode white (#fff) backgrounds should be present');
@@ -2072,7 +2073,7 @@ test('wrangler.toml sets keep_vars = true and dark mode viewport styling + SW v1
   const wrangler = fs.readFileSync(new URL('./wrangler.toml', import.meta.url), 'utf8');
   assert.match(wrangler, /^\s*keep_vars\s*=\s*true\b/m);
 
-  const html = fs.readFileSync(new URL('./src/index.html', import.meta.url), 'utf8');
+  const html = assembleFrontendHtml();
   assert.ok(html.includes('<meta name="color-scheme" id="colorSchemeMeta" content="light dark">'));
   assert.ok(html.includes(':root[data-theme=dark],html[data-theme=dark]'));
   assert.ok(html.includes('document.body.style.backgroundColor'));
@@ -2422,7 +2423,7 @@ test('history endpoint races fallback exchanges in parallel and UI prioritizes d
     globalThis.fetch = origFetch;
   }
 
-  const html = fs.readFileSync(new URL('./src/index.html', import.meta.url), 'utf8');
+  const html = assembleFrontendHtml();
   assert.ok(html.includes('let detailChartInFlight = 0;'));
   assert.ok(html.includes('function hydrateLateCryptoIcons()'));
   assert.ok(html.includes('darayi-crypto-icons-v6'));
@@ -2479,7 +2480,7 @@ test('local bundled crypto logos & flags skip external icon CDN calls when cover
     globalThis.fetch = origFetch;
   }
 
-  const html = fs.readFileSync(new URL('./src/index.html', import.meta.url), 'utf8');
+  const html = assembleFrontendHtml();
   assert.ok(html.includes('LOCAL_CRYPTO_PNG_LIST = "'), 'Expected populated LOCAL_CRYPTO_PNG_LIST in src/index.html');
   assert.ok(html.includes('LOCAL_FLAG_CODES = new Set(["'), 'Expected populated LOCAL_FLAG_CODES in src/index.html');
   assert.ok(html.includes('function renderSparkFromPoints(id, rawPts, usedRange'), 'Expected unified sparkline renderer');
@@ -2977,7 +2978,7 @@ test('crypto icon mapping resolves by unique asset id/slug first and blocks wron
   assert.equal(resolveCryptoIconByAssetId({ id: 'unique-asset', sym: 'UNIQ', name: 'Unique Asset' }, maps), 'https://cdn.example/uniq.png');
 
   // 4. Verify src/index.html client getCryptoIcon & detail source metadata element are wired cleanly
-  const html = fs.readFileSync(new URL('./src/index.html', import.meta.url), 'utf8');
+  const html = assembleFrontendHtml();
   assert.ok(html.includes('function getClientCryptoSymbolCounts()'));
   assert.ok(html.includes('id="detailSourceMeta"'));
   assert.ok(html.includes('منبع قیمت'));
@@ -3133,7 +3134,7 @@ test('All local crypto logos, 38 fiat SVG flags, and PWA manifest maskable paths
   assert.ok(fs.existsSync(new URL('./public/icons/icon-maskable-512.png', import.meta.url)));
 
   // Verify index.html keeps exact 6 inline <script> blocks and zero inline on*= handlers
-  const html = fs.readFileSync(new URL('./src/index.html', import.meta.url), 'utf8');
+  const html = assembleFrontendHtml();
   const scriptMatches = html.match(/<script\b[^>]*>/gi) || [];
   assert.equal(scriptMatches.length, 6, `Expected 6 <script> tags in src/index.html for CSP parity, got ${scriptMatches.length}`);
   assert.equal(/\bon(?:error|submit|click|load|change|input)\s*=\s*["']/.test(html), false, 'Inline on*= attribute violates strict CSP');
@@ -3282,7 +3283,7 @@ test('Admin API feed priority changes persist across isolates, control upstream 
 });
 
 test('Portfolio gray pre-purchase chart split, clean converter naming, centered #editFeatured icon, and scroll preload are properly wired', () => {
-  const html = fs.readFileSync(new URL('./src/index.html', import.meta.url), 'utf8');
+  const html = assembleFrontendHtml();
 
   // 1. Centered 3-dot SVG icon for #editFeatured
   assert.match(html, /<button class="icon-btn" id="editFeatured"[^>]*><svg[^>]*viewBox="0 0 24 24"/);
@@ -3374,7 +3375,7 @@ test('IQD fractional history precision, chartGeometry vertical scaling on 177-17
   ]);
 
   // 3. Evaluate actual chart functions from src/index.html for IQD 177 & 178 (0.56% move)
-  const html = fs.readFileSync(new URL('./src/index.html', import.meta.url), 'utf8');
+  const html = assembleFrontendHtml();
   assert.doesNotMatch(html, /paintChart\(box,\s*pts,\s*chartColor,\s*valFormatter,\s*\{\s*isDaily:\s*res\.isDaily,\s*range:\s*res\.apiRange \|\| range,\s*isDomestic:\s*false/);
   assert.ok(html.includes('paintChart(box,pts,chartColor,(n,dec)=>quote(a,n,dec),{isDaily:isDailyTooltip,range,isDomestic});'));
 
@@ -3447,14 +3448,14 @@ test('IQD fractional history precision, chartGeometry vertical scaling on 177-17
 });
 
 test('Logo system: cached symbol counts, lazy-by-default 30x30 icons, progressive pickers, SWR cache headers, and <=50KB crypto logos', () => {
-  const html = fs.readFileSync(new URL('./src/index.html', import.meta.url), 'utf8');
+  const html = assembleFrontendHtml();
   const headersTxt = fs.readFileSync(new URL('./public/_headers', import.meta.url), 'utf8');
-  const serverTxt = fs.readFileSync(new URL('./server.ts', import.meta.url), 'utf8');
+  const serverTxt = fs.readFileSync(new URL('./src/preview/routes/static.ts', import.meta.url), 'utf8');
 
   // 1. /logos/* headers use stale-while-revalidate (no immutable on mutable filenames)
   assert.match(headersTxt, /\/logos\/\*\r?\n\s+Cache-Control:\s*public,\s*max-age=86400,\s*stale-while-revalidate=604800/);
   assert.doesNotMatch(headersTxt, /\/logos\/\*\r?\n[^\n]*immutable/);
-  assert.equal(serverTxt.includes("app.use('/logos'") && serverTxt.includes('immutable: true'), false);
+  assert.equal(serverTxt.includes("'/logos'") && serverTxt.includes('immutable: true'), false);
   assert.ok(serverTxt.includes('public, max-age=86400, stale-while-revalidate=604800'));
 
   // 2. All files in public/logos/crypto are <= 50KB and have valid magic bytes matching extension
@@ -3697,7 +3698,7 @@ test('security audit regressions: suspended user cannot bypass lock via password
 });
 
 test('chart & UI audit regressions: overnight gap bridges, domestic 1D cache-skew grace, BiDi isolation, portfolio empty CTA, and admin feeds search focus preservation', () => {
-  const html = fs.readFileSync(new URL('./src/index.html', import.meta.url), 'utf8');
+  const html = assembleFrontendHtml();
 
   // Extract chart functions and validateDomesticArchivePoints
   const chartStart = html.indexOf('function normalizeChartPoints(');
@@ -3774,7 +3775,7 @@ test('chart & UI audit regressions: overnight gap bridges, domestic 1D cache-ske
 });
 
 test('all fiat currency flags resolve strictly from local public/logos/flags/*.svg with offline LOCAL_FLAG_SVGS recovery and clean unknown fallback', () => {
-  const html = fs.readFileSync(new URL('./src/index.html', import.meta.url), 'utf8');
+  const html = assembleFrontendHtml();
   const wrangler = fs.readFileSync(new URL('./wrangler.toml', import.meta.url), 'utf8');
 
   // 1. wrangler.toml intercepts /logos/flags/* in Worker first and client has zero external circle-flags CDN dependency
@@ -4376,7 +4377,7 @@ test('Android /auth/app-callback, /.well-known/assetlinks.json, D1-primary rate 
 // ============================================================================
 
 function createClientHarness({ workerEnv, storage = new Map(), network = { offline: false, failPut: false }, cookies = new Map() }) {
-  const html = fs.readFileSync(new URL('./src/index.html', import.meta.url), 'utf8');
+  const html = assembleFrontendHtml();
 
   const sliceBetween = (startMarker, endMarker) => {
     const s = html.indexOf(startMarker);
@@ -5082,7 +5083,7 @@ test('Scenario 4: مدیریت واچ‌لیست modal saves custom selection, o
   const env = { DB, APP_URL: 'https://darayi.example', AUTH_SECRET: 'test-auth-secret-key-minimum-32-chars!!' };
 
   // Verify CSS fix prevents #featSave footer clipping inside .modal:has(#featList)
-  const html = fs.readFileSync(new URL('./src/index.html', import.meta.url), 'utf8');
+  const html = assembleFrontendHtml();
   assert.ok(html.includes('.modal:has(#featList) #modalBody'), 'Modal body must use flex column + min-height:0');
   assert.ok(html.includes('.modal:has(#featList) .asset-picker'), 'Asset picker wrapper must use flex:1 + min-height:0');
 
@@ -5518,11 +5519,12 @@ test('Server-only price architecture (4, 6 & 7): empty snapshot transparency, st
     const apiPricesBlock = workerPublicSrc.slice(apiPricesIdx, apiPricesEnd);
     assert.equal(/refreshPrices\s*\(/.test(apiPricesBlock), false, 'GET /api/prices in worker public routes must never call refreshPrices()');
 
-    const serverSrc = fs.readFileSync(new URL('./server.ts', import.meta.url), 'utf8');
+    const serverSrc = fs.readFileSync(new URL('./src/preview/routes/public.ts', import.meta.url), 'utf8');
     const srvPricesIdx = serverSrc.indexOf("app.get('/api/prices'");
-    const srvPricesEnd = serverSrc.indexOf('let cachedRatesArchiveText', srvPricesIdx);
+    const srvPricesEnd = serverSrc.indexOf("app.get('/api/sparks'", srvPricesIdx);
+    assert.ok(srvPricesIdx >= 0 && srvPricesEnd > srvPricesIdx, 'GET /api/prices route must exist in src/preview/routes/public.ts');
     const srvPricesBlock = serverSrc.slice(srvPricesIdx, srvPricesEnd);
-    assert.equal(/updateAllPrices\s*\(/.test(srvPricesBlock), false, 'GET /api/prices in server.ts must never call updateAllPrices()');
+    assert.equal(/updateAllPrices\s*\(/.test(srvPricesBlock), false, 'GET /api/prices in Preview public routes must never call updateAllPrices()');
   } finally {
     globalThis.fetch = origFetch;
   }
@@ -5755,14 +5757,15 @@ test('Server-only precomputed sparklines: Cron populates DO/KV/D1, GET /api/spar
     const apiSparksBlock = workerPublicSrc.slice(apiSparksIdx, apiIconsIdx);
     assert.equal(/refreshPrices|buildAndPersistServerSparks|klines|wallexHistory/.test(apiSparksBlock), false, 'GET /api/sparks must never fetch upstreams');
 
-    const serverSrc = fs.readFileSync(new URL('./server.ts', import.meta.url), 'utf8');
+    const serverSrc = fs.readFileSync(new URL('./src/preview/routes/public.ts', import.meta.url), 'utf8');
     const srvHistIdx = serverSrc.indexOf("app.get('/api/history'");
-    const srvHistEnd = serverSrc.indexOf("app.get('/api/sparks'", 0) > -1 ? serverSrc.indexOf('// 1. Crypto & Tether history', srvHistIdx) : srvHistIdx + 2000;
+    const srvHistEnd = serverSrc.indexOf('// 1. Crypto & Tether history', srvHistIdx);
+    assert.ok(srvHistIdx >= 0 && srvHistEnd > srvHistIdx, 'GET /api/history route must exist in src/preview/routes/public.ts');
     const srvHistHead = serverSrc.slice(srvHistIdx, srvHistEnd);
-    assert.equal(/updateAllPrices\s*\(/.test(srvHistHead), false, 'GET /api/history in server.ts must never invoke updateAllPrices()');
-    assert.ok(serverSrc.includes("app.get('/api/sparks'"), 'server.ts must expose read-only /api/sparks');
+    assert.equal(/updateAllPrices\s*\(/.test(srvHistHead), false, 'GET /api/history in Preview public routes must never invoke updateAllPrices()');
+    assert.ok(serverSrc.includes("app.get('/api/sparks'"), 'Preview public routes must expose read-only /api/sparks');
 
-    const htmlSrc = fs.readFileSync(new URL('./src/index.html', import.meta.url), 'utf8');
+    const htmlSrc = assembleFrontendHtml();
     assert.ok(htmlSrc.includes('async function loadSparks('), 'src/index.html must preload /api/sparks upfront');
     assert.ok(htmlSrc.includes("nextSparksSnapId!==lastSparksSnapshotId"), 'src/index.html must refresh sparks only when server sparksSnapshotId changes');
   } finally {
@@ -6028,11 +6031,12 @@ test('domestic 1H/1D charts and /api/sparks eliminate cross-source zigzag across
     assert.equal(usdtBody.source, 'wallex');
     assert.equal(usdtBody.points.some((p) => p[1] === 95200), false, 'USDT Wallex candles must not stitch mismatched nerkhara spot price');
 
-    // Verify server.ts mirrors source-consistent intraday/archive/sparks logic
-    const serverSrc = fs.readFileSync(new URL('./server.ts', import.meta.url), 'utf8');
-    assert.ok(serverSrc.includes('selectConsistentIntradaySeries'), 'server.ts must use selectConsistentIntradaySeries');
-    assert.ok(serverSrc.includes('isArchiveAnchorCompatible'), 'server.ts must use isArchiveAnchorCompatible');
-    assert.ok(serverSrc.includes('recordDomesticTick(id, effectiveT, price, src)'), 'server.ts must persist source tags on domestic ticks');
+    // Verify Preview market modules mirror source-consistent intraday/archive/sparks logic
+    const previewHistorySrc = fs.readFileSync(new URL('./src/preview/market/history.ts', import.meta.url), 'utf8');
+    const previewRefreshSrc = fs.readFileSync(new URL('./src/preview/market/refresh.ts', import.meta.url), 'utf8');
+    assert.ok(previewHistorySrc.includes('selectConsistentIntradaySeries'), 'Preview history module must use selectConsistentIntradaySeries');
+    assert.ok(previewHistorySrc.includes('isArchiveAnchorCompatible'), 'Preview history module must use isArchiveAnchorCompatible');
+    assert.ok(previewRefreshSrc.includes('recordDomesticTick(ctx, id, effectiveT, price, src)'), 'Preview refresh module must persist source tags on domestic ticks');
   } finally {
     globalThis.fetch = origFetch;
   }
@@ -6067,7 +6071,7 @@ test('market-core & client VM: preservePricePrecision handles micro-cap prices, 
   assert.equal(modeARes.canonicalSource, '', 'Mode A rejected live point must not mislabel canonicalSource');
 
   // 5. Evaluate client withCurrent(), normalizeClientSourceTag(), resolveChartCanonicalSource(), renderDetailSourceMeta context in node:vm
-  const html = fs.readFileSync(new URL('./src/index.html', import.meta.url), 'utf8');
+  const html = assembleFrontendHtml();
   const chartStart = html.indexOf('function normalizeClientSourceTag(');
   const chartEnd = html.indexOf('function spark(a){');
   const clientRangesStart = html.indexOf('const CLIENT_RANGES=');
@@ -6239,7 +6243,7 @@ test('Worker & client sparkline immediate display: cold-start domestic sparse ba
     // Verify client index.html spark() + applyServerSparks() + loadSparks() + loadPrices() in VM:
     // even if 1 asset was clicked before loadSparks arrived (sparkSvgCache.size === 1),
     // loadPrices() still triggers loadSparks() & populates remaining cards (eur, silver999, babydoge) without clicking!
-    const html = fs.readFileSync(new URL('./src/index.html', import.meta.url), 'utf8');
+    const html = assembleFrontendHtml();
     assert.equal(html.includes('sparkSvgCache.size===0'), false, 'loadPrices must NOT skip applyServerSparks/loadSparks just because 1 card was clicked');
 
     const srcHelperStart = html.indexOf('const sparkSvgCache = new Map();');
@@ -6362,11 +6366,12 @@ test('Worker & client sparkline immediate display: cold-start domestic sparse ba
     const directMarkup = vm.runInContext('spark(asset("babydoge"))', clientCtx);
     assert.ok(directMarkup.includes('<svg') && directMarkup.includes('data-spark-state="ready"'));
 
-    // Mirror parity in server.ts
-    const serverSrc = fs.readFileSync(new URL('./server.ts', import.meta.url), 'utf8');
-    assert.ok(serverSrc.includes('isLivePointCompatibleWithChart'), 'server.ts must use isLivePointCompatibleWithChart');
-    assert.ok(serverSrc.includes('sparseDomArchiveBackfill'), 'server.ts must include domestic cold-start archive backfill for sparks');
-    assert.ok(serverSrc.includes('chartSource:'), 'server.ts /api/history must pass chartSource to buildHistoryMetadata');
+    // Mirror parity in Preview modules
+    const previewPublicSrc = fs.readFileSync(new URL('./src/preview/routes/public.ts', import.meta.url), 'utf8');
+    const previewSparksSrc = fs.readFileSync(new URL('./src/preview/market/sparks.ts', import.meta.url), 'utf8');
+    assert.ok(previewPublicSrc.includes('isLivePointCompatibleWithChart'), 'Preview public routes must use isLivePointCompatibleWithChart');
+    assert.ok(previewSparksSrc.includes('sparseDomArchiveBackfill'), 'Preview sparks module must include domestic cold-start archive backfill for sparks');
+    assert.ok(previewPublicSrc.includes('chartSource:'), 'Preview /api/history must pass chartSource to buildHistoryMetadata');
   } finally {
     globalThis.fetch = origFetch;
   }
@@ -6374,7 +6379,7 @@ test('Worker & client sparkline immediate display: cold-start domestic sparse ba
 
 test('detail modal drawDetail is completely isolated from sparkSvgCache, partial /api/sparks retries cleanly, and wallex_cache enforces source parity', async () => {
   __resetWorkerStateForTests();
-  const html = fs.readFileSync(new URL('./src/index.html', import.meta.url), 'utf8');
+  const html = assembleFrontendHtml();
   const now = Math.floor(Date.now() / 1000);
 
   // 1. VM check: opening & drawing detail modal (1D) MUST NOT touch sparkSvgCache, sparkSvgMeta, or [data-spark]

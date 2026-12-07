@@ -13,7 +13,10 @@
     "test:scope": "node --test tests/check-scope.test.js",
     "test:shared": "node --test tests/shared-core.test.js",
     "test:worker": "node --test tests/worker-modules.test.js",
-    "verify:build": "npm run build && npm run test:build && npm run test:scope && npm run test:shared && npm run test:worker",
+    "test:preview": "tsx --test tests/preview-modules.test.ts",
+    "test:client": "node --test tests/client-modules.test.js",
+    "verify:build": "npm run build && npm run test:build && npm run test:scope && npm run test:shared && npm run test:worker && npm run test:preview && npm run test:client",
+    "verify": "npm run clean && npm test && npm run verify:build && npm run lint",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit"
   },

@@ -1,0 +1,447 @@
+/* ============================================================= */
+/* MASTER UI STYLING & 5 PALETTES                                */
+/* ============================================================= */
+
+/* Top Style Switcher Bar */
+.style-switcher-bar {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 8px 12px;
+  background: var(--paper);
+  border-bottom: 1px solid var(--line);
+  position: sticky;
+  top: 0;
+  z-index: 45;
+}
+.style-switcher-title {
+  font-size: 11px;
+  font-weight: 800;
+  color: var(--muted);
+}
+.style-switcher-nums {
+  display: flex;
+  gap: 6px;
+}
+.style-num {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--ink);
+  font-size: 12px;
+  font-weight: 900;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+.style-num:hover {
+  border-color: var(--primary);
+  transform: translateY(-1px);
+}
+.style-num.active {
+  background: var(--primary) !important;
+  color: #ffffff !important;
+  border-color: var(--primary) !important;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.2);
+}
+
+/* Typography for Prices: English numerals & subtle unbolded unit */
+.p-num {
+  font-family: 'Vazirmatn', -apple-system, BlinkMacSystemFont, sans-serif !important;
+  font-variant-numeric: tabular-nums;
+  direction: ltr !important;
+  font-weight: 800;
+  display: inline-block;
+}
+.p-unit {
+  font-size: 11px !important;
+  font-weight: 500 !important;
+  color: var(--muted) !important;
+  margin-inline-start: 4px !important;
+  display: inline-block !important;
+  vertical-align: baseline !important;
+  opacity: 0.85;
+  letter-spacing: normal !important;
+}
+
+.market-card .price .p-unit,
+#featuredGrid .market-card .price .p-unit,
+.holding-price-main .p-unit,
+.ticker-price .p-unit,
+.detail-price .p-unit,
+.hero-value .p-unit {
+  font-size: 11px !important;
+  font-weight: 500 !important;
+}
+
+/* Compact Timestamp (● به‌روز · امروز، ۱۶:۵۹) — Admin Only */
+.source, .card-bottom .source, .market-card .source {
+  font-size: 9.5px !important;
+  font-weight: 500 !important;
+  color: var(--muted) !important;
+  opacity: 0.78 !important;
+  margin-top: 8px !important;
+  padding-top: 6px !important;
+  border-top: 1px dashed var(--line) !important;
+}
+
+/* Enlarged Square Market Cards & Bottom-Aligned Chart + % */
+.market-card {
+  display: flex !important;
+  flex-direction: column !important;
+  padding: 15px 14px 13px !important;
+  aspect-ratio: 1 / 1;
+  min-height: 168px !important;
+}
+.market-card .card-top {
+  gap: 10px !important;
+  min-height: 44px !important;
+}
+.market-card .asset-icon {
+  width: 40px !important;
+  height: 40px !important;
+}
+.market-card .asset-name,
+#featuredGrid .market-card .asset-name {
+  font-size: clamp(13px, 3.4vw, 15px) !important;
+  font-weight: 900 !important;
+  line-height: 1.35 !important;
+}
+.market-card .asset-symbol,
+#featuredGrid .market-card .asset-symbol {
+  font-size: 10.5px !important;
+}
+.market-card .price,
+#featuredGrid .market-card .price {
+  font-size: clamp(20px, 5.2vw, 27px) !important;
+  font-weight: 900 !important;
+  margin-top: auto !important;
+  margin-bottom: auto !important;
+  padding: 6px 0 !important;
+}
+.market-card .price .p-unit,
+#featuredGrid .market-card .price .p-unit {
+  font-size: 11.5px !important;
+}
+@media (max-width: 380px) {
+  .market-card .price,
+  #featuredGrid .market-card .price {
+    font-size: 20px !important;
+  }
+}
+.market-card .card-bottom {
+  margin-top: 4px !important;
+  padding-top: 4px !important;
+  display: flex !important;
+  justify-content: space-between !important;
+  align-items: center !important;
+  gap: 8px !important;
+}
+.market-card .change {
+  padding: 5px 8px !important;
+  border-radius: 9px !important;
+  font-size: 11px !important;
+}
+.market-card .spark {
+  width: 70px !important;
+  height: 28px !important;
+}
+@media (min-width: 1000px) {
+  .market-card {
+    padding: 18px 18px 16px !important;
+    aspect-ratio: 1 / 1;
+    min-height: 205px !important;
+  }
+  .market-card .asset-icon {
+    width: 42px !important;
+    height: 42px !important;
+  }
+  .market-card .spark {
+    width: 104px !important;
+    height: 34px !important;
+  }
+  .market-card .price,
+  #featuredGrid .market-card .price {
+    font-size: 27px !important;
+  }
+}
+
+/* Expandable Brand Connection Status Dot (smaller adaptive text, orange offline, subtle blink, never touches left buttons) */
+#homeTopbar {
+  position: relative;
+  min-height: 44px;
+  gap: 8px;
+}
+#homeTopbar .brand {
+  min-width: 0;
+  flex: 1 1 auto;
+  gap: 8px;
+}
+.brand-live-slot {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+  height: 36px;
+}
+#homeTopbar .brand-title {
+  display: inline-block;
+  font-size: 16px;
+  font-weight: 900;
+  line-height: 1.2;
+  white-space: nowrap;
+  overflow: hidden;
+  flex: 0 0 auto;
+  max-width: 108px;
+  margin-inline-end: 6px;
+  opacity: 1;
+  transform: translateX(0) scale(1);
+  transform-origin: right center;
+  transition:
+    max-width .5s cubic-bezier(.22, 1, .36, 1),
+    margin-inline-end .5s cubic-bezier(.22, 1, .36, 1),
+    opacity .32s cubic-bezier(.4, 0, .2, 1),
+    transform .44s cubic-bezier(.22, 1, .36, 1);
+  will-change: max-width, opacity, transform;
+}
+#homeTopbar.is-status-expanded .brand-title {
+  max-width: 0;
+  margin-inline-end: 0;
+  opacity: 0;
+  transform: translateX(8px) scale(0.92);
+  pointer-events: none;
+}
+#homeTopbar .top-actions {
+  flex: none;
+}
+@keyframes homeDotBreathe {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.45; transform: scale(0.86); }
+}
+.brand-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0;
+  height: 26px;
+  padding: 0 6px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  font-size: 9.5px;
+  font-weight: 700;
+  white-space: nowrap;
+  overflow: hidden;
+  max-width: 22px;
+  flex: 0 1 auto;
+  cursor: pointer;
+  transition:
+    max-width .5s cubic-bezier(.22, 1, .36, 1),
+    padding .46s cubic-bezier(.22, 1, .36, 1),
+    gap .38s cubic-bezier(.22, 1, .36, 1),
+    background-color .38s ease,
+    border-color .38s ease,
+    box-shadow .38s ease;
+  will-change: max-width, padding;
+}
+.brand-status-pill:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+}
+.server-status-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #94a3b8;
+  flex: none;
+  transition: background-color .3s ease, box-shadow .3s ease, transform .3s ease;
+}
+#homeServerStatus .server-status-dot {
+  animation: homeDotBreathe 2.8s ease-in-out infinite;
+}
+.brand-status-pill.is-online .server-status-dot {
+  background: var(--green);
+  box-shadow: 0 0 0 2.5px var(--greenbg);
+}
+.brand-status-pill.is-offline .server-status-dot {
+  background: #f97316;
+  box-shadow: 0 0 0 2.5px rgba(249, 115, 22, 0.22);
+}
+.brand-status-detail {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 0;
+  opacity: 0;
+  overflow: hidden;
+  transform: translateX(6px);
+  transition:
+    max-width .48s cubic-bezier(.22, 1, .36, 1),
+    opacity .3s ease,
+    transform .44s cubic-bezier(.22, 1, .36, 1);
+}
+.server-status-state {
+  color: var(--ink);
+  font-weight: 800;
+}
+.brand-status-pill.is-online .server-status-state {
+  color: var(--green);
+}
+.brand-status-pill.is-offline .server-status-state {
+  color: #ea580c;
+}
+.server-status-sep {
+  opacity: 0.45;
+}
+.server-status-time {
+  color: var(--muted);
+  font-weight: 700;
+}
+#homeTopbar.is-status-expanded .brand-status-pill {
+  max-width: var(--pill-max-w, 162px);
+  padding: 0 8px 0 9px;
+  gap: 6px;
+  background: var(--paper);
+  border-color: var(--line);
+  box-shadow: 0 4px 12px rgba(15, 23, 42, 0.08);
+}
+#homeTopbar.is-status-expanded .brand-status-pill.is-online {
+  border-color: rgba(16, 185, 129, 0.32);
+}
+#homeTopbar.is-status-expanded .brand-status-pill.is-offline {
+  border-color: rgba(249, 115, 22, 0.36);
+}
+#homeTopbar.is-status-expanded .brand-status-pill.is-refreshing {
+  border-color: rgba(16, 185, 129, 0.42);
+}
+.brand-status-pill.is-refreshing .server-status-dot {
+  background: var(--green);
+  box-shadow: 0 0 0 3px var(--greenbg);
+  animation: homeDotBreathe 0.7s ease-in-out infinite !important;
+}
+.brand-status-pill.is-refreshing .server-status-state {
+  color: var(--green);
+}
+#homeTopbar.is-status-expanded .brand-status-detail {
+  max-width: var(--pill-detail-max-w, 136px);
+  opacity: 1;
+  transform: translateX(0);
+  transition:
+    max-width .5s cubic-bezier(.22, 1, .36, 1),
+    opacity .34s ease .08s,
+    transform .44s cubic-bezier(.22, 1, .36, 1) .04s;
+}
+
+/* Market Topbar Sync Status (two-line stacked indicator beside refresh button) */
+.market-sync-meta {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: flex-end;
+  justify-content: center;
+  gap: 1.5px;
+  line-height: 1.25;
+  white-space: nowrap;
+  margin-inline-end: 2px;
+  letter-spacing: 0;
+  text-align: right;
+}
+.market-sync-meta:empty {
+  display: none;
+}
+.market-sync-meta .sync-meta-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 10.5px;
+  font-weight: 800;
+  color: var(--muted);
+}
+.market-sync-meta .sync-meta-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  flex: none;
+}
+.market-sync-meta.is-online .sync-meta-state {
+  color: var(--green);
+}
+.market-sync-meta.is-offline .sync-meta-state {
+  color: #ea580c;
+}
+.market-sync-meta .sync-meta-time {
+  font-size: 9.5px;
+  font-weight: 600;
+  color: var(--muted);
+  opacity: 0.85;
+}
+.market-sync-meta .sync-meta-time:empty {
+  display: none;
+}
+
+/* Refresh Button Motion-Graphic Animation */
+.refresh-motion-btn {
+  position: relative;
+  overflow: hidden;
+  transition: transform 0.16s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.2s ease !important;
+}
+.refresh-motion-btn:active {
+  transform: scale(0.92);
+}
+.refresh-motion-btn.is-spinning:disabled {
+  opacity: 0.96 !important;
+  cursor: progress;
+}
+.refresh-motion-icon {
+  display: block;
+  transform-origin: center;
+  will-change: transform;
+}
+@keyframes refreshMotionCycle {
+  0% {
+    transform: rotate(0deg) scale(1);
+  }
+  13% {
+    transform: rotate(-36deg) scale(0.84);
+  }
+  48% {
+    transform: rotate(415deg) scale(1.13);
+  }
+  74% {
+    transform: rotate(746deg) scale(0.95);
+  }
+  88% {
+    transform: rotate(713deg) scale(1.04);
+  }
+  100% {
+    transform: rotate(720deg) scale(1);
+  }
+}
+@keyframes refreshRingPulse {
+  0% {
+    opacity: 0.55;
+    transform: scale(0.35);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.45);
+  }
+}
+.refresh-motion-btn.is-spinning .refresh-motion-icon {
+  animation: refreshMotionCycle 1.05s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+.refresh-motion-btn.is-spinning::after {
+  content: '';
+  position: absolute;
+  inset: 4px;
+  border-radius: 50%;
+  border: 1.5px solid currentColor;
+  pointer-events: none;
+  opacity: 0;
+  animation: refreshRingPulse 0.75s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}

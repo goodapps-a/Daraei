@@ -4,6 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as esbuild from 'esbuild';
 import { extractInlineScriptBodies } from '../src/shared/security/index.js';
+import { assembleFrontendHtml, validateFrontendManifest } from '../src/client/assemble.js';
 
 /**
  * Load all valid fiat SVG flags from public/logos/flags/*.svg in deterministic sorted order.
@@ -120,8 +121,9 @@ export async function buildProject({
     throw new Error(`Missing Worker entry point: ${workerJsPath}`);
   }
 
-  log('Reading src/index.html and bundling src/worker.js with esbuild...');
-  const htmlContent = fs.readFileSync(indexHtmlPath, 'utf8');
+  log('Validating src/client manifest, assembling src/index.html, and bundling src/worker.js with esbuild...');
+  validateFrontendManifest(rootDir);
+  const htmlContent = assembleFrontendHtml(rootDir);
 
   const splashJsPath = path.join(publicDir, 'coin-splash.js');
   const facePngPath = path.join(publicDir, 'coin-face.png');
