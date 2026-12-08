@@ -648,6 +648,42 @@ test('ui-e2e: interactive Vanilla JS frontend journeys execute end-to-end in hea
     const lightTheme = await cdp.eval(() => document.documentElement.dataset.theme);
     assert.equal(lightTheme, 'light', 'Theme toggle must switch back to light');
 
+    // 6.5 Stage 1 smart polling check in real browser: quick tab resume triggers 0 /api/prices calls, manual refresh button stays responsive
+    const stage1Check = await cdp.eval(async () => {
+      const origFetch = window.fetch.bind(window);
+      let priceFetches = 0;
+      window.fetch = (input: RequestInfo | URL, init?: RequestInit) => {
+        const u = typeof input === 'string' ? input : (input instanceof Request ? input.url : String(input));
+        if (u.includes('/api/prices')) priceFetches++;
+        return origFetch(input, init);
+      };
+      try {
+        // Dispatch visibilitychange while snapshot is fresh -> must NOT fetch /api/prices
+        document.dispatchEvent(new Event('visibilitychange'));
+        await new Promise((r) => setTimeout(r, 150));
+        const fetchesAfterResume = priceFetches;
+
+        // Navigate to Market and click real #refreshBtn to confirm manual refresh button remains interactive
+        (document.querySelector('button[data-page="market"]') as HTMLElement | null)?.click();
+        const refreshBtn = document.getElementById('refreshBtn') as HTMLButtonElement | null;
+        const hadRefreshBtn = Boolean(refreshBtn);
+        refreshBtn?.click();
+        await new Promise((r) => setTimeout(r, 1200));
+        const buttonReenabled = Boolean(refreshBtn && !refreshBtn.disabled);
+        (document.querySelector('button[data-page="home"]') as HTMLElement | null)?.click();
+        return {
+          fetchesAfterResume,
+          hadRefreshBtn,
+          buttonReenabled
+        };
+      } finally {
+        window.fetch = origFetch;
+      }
+    });
+    assert.equal(stage1Check.fetchesAfterResume, 0, 'Returning to tab while snapshot is fresh must trigger 0 /api/prices fetches');
+    assert.equal(stage1Check.hadRefreshBtn, true, 'Manual #refreshBtn must exist on Market page');
+    assert.equal(stage1Check.buttonReenabled, true, 'Manual #refreshBtn must complete refresh cycle and re-enable cleanly');
+
     // 7. Mobile viewport layout check (390x844)
     await cdp.send('Emulation.setDeviceMetricsOverride', {
       width: 390,
@@ -662,6 +698,174 @@ test('ui-e2e: interactive Vanilla JS frontend journeys execute end-to-end in hea
     assert.deepEqual(pageErrors, [], `Unexpected browser runtime exceptions: ${JSON.stringify(pageErrors)}`);
     assert.deepEqual(consoleErrors, [], `Unexpected browser console.error logs: ${JSON.stringify(consoleErrors)}`);
     assert.deepEqual(failedRequests, [], `Unexpected failed same-origin requests: ${JSON.stringify(failedRequests)}`);
+  } finally {
+    await cdp.close();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('ui-e2e (Stage 5): admin overview and API feeds tabs honestly display REST sync and inactive Nobitex WebSocket controls', async () => {
+  const browserBin = findHeadlessBrowserBinary();
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'darayi-ui-stage5-'));
+  const nowSec = Math.floor(Date.now() / 1000);
+  const { items, sparks } = buildSeedMarketData(nowSec);
+
+  const instance = await createPreviewApp({
+    rootDir: ROOT_DIR,
+    dataDir,
+    env: { ADMIN_SECRET: 'Stage5UiAdminSecret#2026' },
+    loadDiskCaches: false
+  });
+  instance.ctx.cachedPrices = {
+    version: KV_SNAPSHOT_VERSION,
+    snapshotId: `ui_s5_${nowSec}`,
+    snapshotSeq: 1,
+    updatedAt: nowSec,
+    checkedAt: nowSec,
+    items,
+    feeds: { nerkhara: { ok: true, pingMs: 90, at: nowSec }, kucoin: { ok: true, pingMs: 80, at: nowSec } }
+  };
+  instance.ctx.cachedSparks = {
+    version: SPARKS_SNAPSHOT_VERSION,
+    snapshotId: `ui_s5_sparks_${nowSec}`,
+    snapshotSeq: 1,
+    updatedAt: nowSec,
+    checkedAt: nowSec,
+    sparks
+  };
+
+  const server = await new Promise<import('node:http').Server>((resolve) => {
+    const srv = instance.app.listen(0, '127.0.0.1', () => resolve(srv));
+  });
+  const { port } = server.address() as AddressInfo;
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  const cdp = await MiniCdpClient.launch(browserBin);
+  const pageErrors: string[] = [];
+  const consoleErrors: string[] = [];
+  cdp.on('Runtime.exceptionThrown', (params) => {
+    pageErrors.push(params?.exceptionDetails?.exception?.description || params?.exceptionDetails?.text || 'Runtime error');
+  });
+  cdp.on('Runtime.consoleAPICalled', (params) => {
+    if (params?.type === 'error') {
+      consoleErrors.push((params.args || []).map((a: any) => a.value ?? a.description ?? '').join(' '));
+    }
+  });
+
+  try {
+    await cdp.send('Page.addScriptToEvaluateOnNewDocument', {
+      source: 'try { sessionStorage.setItem("darayi_splashed", "1"); } catch (e) {}'
+    });
+    await cdp.navigate(`${baseUrl}/`);
+    await cdp.waitFor(
+      `() => document.querySelectorAll('#featuredGrid article').length >= 9`,
+      10000,
+      'Home loaded'
+    );
+
+    // Wait for authConfig bootstrap so Claim Admin UI is available, then authenticate via real UI modal
+    await cdp.waitFor(
+      `() => Boolean(window.authConfig && window.authConfig.canClaimPrimaryAdmin)`,
+      10000,
+      'authConfig loaded with canClaimPrimaryAdmin'
+    );
+    await cdp.eval(() => {
+      (document.getElementById('loginBtn') as HTMLButtonElement | null)?.click();
+    });
+    await cdp.waitFor(
+      `() => Boolean(document.getElementById('goClaimAdmin'))`,
+      10000,
+      'Claim admin button visible in auth modal'
+    );
+    await cdp.eval(() => {
+      (document.getElementById('goClaimAdmin') as HTMLButtonElement | null)?.click();
+    });
+    await cdp.waitFor(
+      `() => Boolean(document.getElementById('aSecret'))`,
+      10000,
+      'Claim admin form rendered'
+    );
+    await cdp.eval(() => {
+      (document.getElementById('aName') as HTMLInputElement).value = 'مدیر تست';
+      (document.getElementById('aEmail') as HTMLInputElement).value = 'ui-stage5-admin@darayi.test';
+      (document.getElementById('aPass') as HTMLInputElement).value = 'Stage5Password#123';
+      (document.getElementById('aSecret') as HTMLInputElement).value = 'Stage5UiAdminSecret#2026';
+      (document.getElementById('aSubmit') as HTMLButtonElement | null)?.click();
+    });
+
+    // Wait for claim-admin to auto-navigate to Admin Overview and hydrate live feeds table
+    await cdp.waitFor(
+      `() => {
+        const adminActive = document.getElementById('admin')?.classList.contains('active');
+        const body = document.getElementById('adminFeedsTableBody')?.textContent || '';
+        return Boolean(adminActive) && body.includes('KuCoin Tickers API') && body.includes('Nobitex USDT/IRT WebSocket');
+      }`,
+      10000,
+      'Admin Overview live feeds table hydrated'
+    );
+
+    const overviewDom = await cdp.eval(() => {
+      const kpiText = document.querySelector('#adminTabContent .admin-metrics-grid')?.textContent || '';
+      const rows = [...document.querySelectorAll('#adminFeedsTableBody tr')];
+      const nobitexRow = rows.find((r) => (r.textContent || '').includes('Nobitex USDT/IRT WebSocket'));
+      const kucoinRow = rows.find((r) => (r.textContent || '').includes('KuCoin Tickers API'));
+      return {
+        hasFakeBinanceWs: kpiText.includes('وب‌سوکت بایننس') || kpiText.includes('Stream Active (1s)'),
+        syncModeText: document.getElementById('kpiSyncMode')?.textContent?.trim() || '',
+        nobitexText: nobitexRow?.textContent || '',
+        nobitexPillClass: nobitexRow?.querySelector('.status-pill')?.className || '',
+        kucoinPillClass: kucoinRow?.querySelector('.status-pill')?.className || '',
+        overflowX: document.documentElement.scrollWidth > window.innerWidth
+      };
+    });
+
+    assert.equal(overviewDom.hasFakeBinanceWs, false, 'Admin Overview must NOT render fake Binance WebSocket KPI');
+    assert.equal(overviewDom.syncModeText, 'اسنپ‌شات REST');
+    assert.ok(overviewDom.nobitexPillClass.includes('inactive'), `Expected Nobitex WS pill to have inactive class, got: ${overviewDom.nobitexPillClass}`);
+    assert.ok(overviewDom.nobitexText.includes('بدون اتصال WebSocket'), 'Expected honest unsupported WebSocket text on Nobitex row');
+    assert.equal(overviewDom.nobitexText.includes('آنلاین و فعال'), false, 'Nobitex WS row must NOT claim آنلاین و فعال');
+    assert.ok(overviewDom.kucoinPillClass.includes('active'), 'Active REST feeds must still display active pill');
+    assert.equal(overviewDom.overflowX, false);
+
+    // Switch to api_feeds tab and inspect Nobitex WS controls
+    await cdp.eval(() => {
+      const btn = document.querySelector('#adminTabs [data-admin-tab="api_feeds"]') as HTMLElement | null;
+      btn?.click();
+    });
+    await cdp.waitFor(
+      `() => (document.getElementById('adminTabContent')?.textContent || '').includes('Nobitex USDT/IRT WebSocket') && !!document.querySelector('[data-feed-toggle="f_nobitex_ws"]')`,
+      10000,
+      'Admin api_feeds tab loaded'
+    );
+
+    const feedsTabDom = await cdp.eval(() => {
+      const toggleBtn = document.querySelector('[data-feed-toggle="f_nobitex_ws"]') as HTMLButtonElement | null;
+      const testBtn = document.querySelector('[data-feed-test="f_nobitex_ws"]') as HTMLButtonElement | null;
+      const pingCell = document.querySelector('[data-ping-cell="f_nobitex_ws"]')?.textContent?.trim() || '';
+      const kucoinToggle = document.querySelector('[data-feed-toggle="f_kucoin"]') as HTMLButtonElement | null;
+      const kucoinTest = document.querySelector('[data-feed-test="f_kucoin"]') as HTMLButtonElement | null;
+      return {
+        toggleDisabled: Boolean(toggleBtn?.disabled),
+        toggleOn: Boolean(toggleBtn?.classList.contains('on')),
+        testDisabled: Boolean(testBtn?.disabled),
+        pingCell,
+        kucoinToggleOn: Boolean(kucoinToggle?.classList.contains('on')),
+        kucoinTestDisabled: Boolean(kucoinTest?.disabled),
+        hasInternalSocketText: (document.getElementById('adminTabContent')?.textContent || '').includes('Internal / Socket')
+      };
+    });
+
+    assert.equal(feedsTabDom.toggleDisabled, true, 'Nobitex WS toggle switch must be disabled');
+    assert.equal(feedsTabDom.toggleOn, false, 'Nobitex WS toggle switch must NOT be ON');
+    assert.equal(feedsTabDom.testDisabled, true, 'Nobitex WS ping test button must be disabled');
+    assert.equal(feedsTabDom.pingCell, '—', 'Nobitex WS ping cell must show — instead of fake 24 ms');
+    assert.equal(feedsTabDom.kucoinToggleOn, true, 'KuCoin REST feed must remain active');
+    assert.equal(feedsTabDom.kucoinTestDisabled, false, 'KuCoin REST ping test button must remain enabled');
+    assert.equal(feedsTabDom.hasInternalSocketText, false);
+
+    assert.deepEqual(pageErrors, []);
+    assert.deepEqual(consoleErrors, []);
   } finally {
     await cdp.close();
     await new Promise<void>((resolve) => server.close(() => resolve()));

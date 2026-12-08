@@ -9,6 +9,38 @@ async function renderAdmin() {
   });
   setupDragToScroll();
 
+  const getFeedStatusMeta = (f) => {
+    const url = String(f?.url || '').trim().toLowerCase();
+    const proto = String(f?.protocol || f?.type || '').trim().toLowerCase();
+    const unsupported = f?.supported === false || f?.id === 'f_nobitex_ws' || proto === 'websocket' || url.startsWith('wss://') || url.startsWith('ws://');
+    const isActive = !unsupported && (f?.active === true || f?.status === 'active');
+    if (unsupported) {
+      return {
+        unsupported: true,
+        isActive: false,
+        pillClass: 'inactive',
+        label: 'غیرفعال (بدون اتصال WebSocket)',
+        shortLabel: 'بدون اتصال WS'
+      };
+    }
+    if (!isActive) {
+      return {
+        unsupported: false,
+        isActive: false,
+        pillClass: 'inactive',
+        label: 'غیرفعال',
+        shortLabel: 'غیرفعال'
+      };
+    }
+    return {
+      unsupported: false,
+      isActive: true,
+      pillClass: 'active',
+      label: 'آنلاین و فعال',
+      shortLabel: 'آنلاین'
+    };
+  };
+
   if (activeAdminTab === 'overview') {
     // Immediate rich render with local cache/state so screen is never blank
     const localHoldingsCount = state.holdings.length;
@@ -43,9 +75,9 @@ async function renderAdmin() {
           <span class="sub">طلا، ارز و رمزارزها</span>
         </div>
         <div class="admin-metric-card">
-          <small>وب‌سوکت بایننس</small>
-          <b>متصل</b>
-          <span class="sub" style="color:var(--green)">Stream Active (1s)</span>
+          <small>مکانیزم بروزرسانی نرخ‌ها</small>
+          <b id="kpiSyncMode">اسنپ‌شات REST</b>
+          <span class="sub" id="kpiSyncSub" style="color:var(--muted)">بروزرسانی ۵ دقیقه‌ای سرور · بدون WS</span>
         </div>
       </div>
 
@@ -80,55 +112,14 @@ async function renderAdmin() {
             </tr>
           </thead>
           <tbody id="adminFeedsTableBody">
-            <tr><td><strong>KuCoin Tickers API</strong></td><td><span class="role-badge user">crypto</span></td><td style="direction:ltr;text-align:right">48 ms</td><td>100%</td><td><span class="status-pill active">آنلاین و فعال</span></td></tr>
-            <tr><td><strong>OKX Market Feed</strong></td><td><span class="role-badge user">crypto</span></td><td style="direction:ltr;text-align:right">62 ms</td><td>99.8%</td><td><span class="status-pill active">آنلاین و فعال</span></td></tr>
-            <tr><td><strong>Gate.io Engine</strong></td><td><span class="role-badge user">crypto</span></td><td style="direction:ltr;text-align:right">55 ms</td><td>100%</td><td><span class="status-pill active">آنلاین و فعال</span></td></tr>
-            <tr><td><strong>Binance Public REST API</strong></td><td><span class="role-badge user">crypto</span></td><td style="direction:ltr;text-align:right">44 ms</td><td>99.9%</td><td><span class="status-pill active">آنلاین و فعال</span></td></tr>
-            <tr><td><strong>TGJU / Nerkhsanj Rate</strong></td><td><span class="role-badge user">domestic</span></td><td style="direction:ltr;text-align:right">38 ms</td><td>99.4%</td><td><span class="status-pill active">آنلاین و فعال</span></td></tr>
-            <tr><td><strong>Nobitex Domestic Bridge</strong></td><td><span class="role-badge user">tether</span></td><td style="direction:ltr;text-align:right">32 ms</td><td>100%</td><td><span class="status-pill active">آنلاین و فعال</span></td></tr>
+            <tr><td colspan="5" style="text-align:center;color:var(--muted);padding:16px">در حال دریافت وضعیت واقعی فیدهای سیستم از سرور…</td></tr>
           </tbody>
         </table>
       </div>
 
       <div class="admin-mobile-cards mobile-only-cards" id="adminFeedsMobileCards">
-        <div class="admin-card-item">
-          <div class="admin-card-item-header">
-            <div>
-              <strong style="font-size:13px;color:var(--ink);display:block">KuCoin Tickers API</strong>
-              <span class="role-badge user" style="margin-top:2px">crypto</span>
-            </div>
-            <span class="status-pill active">آنلاین</span>
-          </div>
-          <div class="admin-card-item-footer" style="padding-top:6px">
-            <span class="muted" style="font-size:11px">تأخیر: <strong style="direction:ltr;color:var(--ink)">48 ms</strong></span>
-            <span class="muted" style="font-size:11px">پایداری: <strong style="color:var(--ink)">100%</strong></span>
-          </div>
-        </div>
-        <div class="admin-card-item">
-          <div class="admin-card-item-header">
-            <div>
-              <strong style="font-size:13px;color:var(--ink);display:block">Binance Public REST API</strong>
-              <span class="role-badge user" style="margin-top:2px">crypto</span>
-            </div>
-            <span class="status-pill active">آنلاین</span>
-          </div>
-          <div class="admin-card-item-footer" style="padding-top:6px">
-            <span class="muted" style="font-size:11px">تأخیر: <strong style="direction:ltr;color:var(--ink)">44 ms</strong></span>
-            <span class="muted" style="font-size:11px">پایداری: <strong style="color:var(--ink)">99.9%</strong></span>
-          </div>
-        </div>
-        <div class="admin-card-item">
-          <div class="admin-card-item-header">
-            <div>
-              <strong style="font-size:13px;color:var(--ink);display:block">Nobitex Domestic Bridge</strong>
-              <span class="role-badge user" style="margin-top:2px">tether</span>
-            </div>
-            <span class="status-pill active">آنلاین</span>
-          </div>
-          <div class="admin-card-item-footer" style="padding-top:6px">
-            <span class="muted" style="font-size:11px">تأخیر: <strong style="direction:ltr;color:var(--ink)">32 ms</strong></span>
-            <span class="muted" style="font-size:11px">پایداری: <strong style="color:var(--ink)">100%</strong></span>
-          </div>
+        <div class="admin-card-item" style="text-align:center;color:var(--muted);font-size:12px">
+          در حال دریافت وضعیت واقعی فیدهای سیستم از سرور…
         </div>
       </div>
     `;
@@ -216,32 +207,42 @@ async function renderAdmin() {
       };
       if (Array.isArray(data?.feeds)) {
         if ($('#adminFeedsTableBody')) {
-          $('#adminFeedsTableBody').innerHTML = data.feeds.map(f => `
-            <tr>
-              <td><strong>${escapeHtml(f.name)}</strong></td>
+          $('#adminFeedsTableBody').innerHTML = data.feeds.map(f => {
+            const stMeta = getFeedStatusMeta(f);
+            const relText = stMeta.unsupported ? 'غیرفعال' : (f.reliability || '100%');
+            return `
+            <tr style="${stMeta.isActive ? '' : 'opacity:0.68'}">
+              <td>
+                <strong>${escapeHtml(f.name)}</strong>
+                ${stMeta.unsupported && f.statusReason ? `<small style="display:block;font-size:10px;color:var(--muted);margin-top:2px;white-space:normal">${escapeHtml(f.statusReason)}</small>` : ''}
+              </td>
               <td><span class="role-badge user">${escapeHtml(f.protocol || f.type || 'api')}</span></td>
               <td style="direction:ltr;text-align:right">${formatFeedPing(f)}</td>
-              <td>${escapeHtml(f.reliability || '100%')}</td>
-              <td><span class="status-pill active">آنلاین و فعال</span></td>
+              <td>${escapeHtml(relText)}</td>
+              <td><span class="status-pill ${stMeta.pillClass}">${escapeHtml(stMeta.label)}</span></td>
             </tr>
-          `).join('');
+          `;}).join('');
         }
         if ($('#adminFeedsMobileCards')) {
-          $('#adminFeedsMobileCards').innerHTML = data.feeds.map(f => `
-            <div class="admin-card-item">
+          $('#adminFeedsMobileCards').innerHTML = data.feeds.map(f => {
+            const stMeta = getFeedStatusMeta(f);
+            const relText = stMeta.unsupported ? 'غیرفعال' : (f.reliability || '100%');
+            return `
+            <div class="admin-card-item" style="${stMeta.isActive ? '' : 'opacity:0.72;background:var(--bg)'}">
               <div class="admin-card-item-header">
                 <div>
                   <strong style="font-size:13px;color:var(--ink);display:block">${escapeHtml(f.name)}</strong>
                   <span class="role-badge user" style="margin-top:2px">${escapeHtml(f.protocol || f.type || 'api')}</span>
+                  ${stMeta.unsupported && f.statusReason ? `<small style="display:block;font-size:10px;color:var(--muted);margin-top:4px;line-height:1.5">${escapeHtml(f.statusReason)}</small>` : ''}
                 </div>
-                <span class="status-pill active">آنلاین</span>
+                <span class="status-pill ${stMeta.pillClass}">${escapeHtml(stMeta.shortLabel)}</span>
               </div>
               <div class="admin-card-item-footer" style="padding-top:6px">
                 <span class="muted" style="font-size:11px">تأخیر: <strong style="direction:ltr;color:var(--ink)">${formatFeedPing(f)}</strong></span>
-                <span class="muted" style="font-size:11px">پایداری: <strong style="color:var(--ink)">${escapeHtml(f.reliability || '100%')}</strong></span>
+                <span class="muted" style="font-size:11px">پایداری: <strong style="color:var(--ink)">${escapeHtml(relText)}</strong></span>
               </div>
             </div>
-          `).join('');
+          `;}).join('');
         }
       }
     } catch {}
@@ -256,7 +257,7 @@ async function renderAdmin() {
       };
       const renderApiFeeds = async (prefetchedFeeds = null) => {
         const feeds = Array.isArray(prefetchedFeeds) ? prefetchedFeeds : ((await api('/api/admin/feeds')).feeds || []);
-        const activeCount = feeds.filter(f => f.active).length;
+        const activeCount = feeds.filter(f => getFeedStatusMeta(f).isActive).length;
 
         container.innerHTML = `
           <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;gap:10px;flex-wrap:wrap">
@@ -289,10 +290,11 @@ async function renderAdmin() {
               </thead>
               <tbody>
                 ${feeds.map((f, idx) => {
-                  const isActive = f.active === true || f.status === 'active';
+                  const stMeta = getFeedStatusMeta(f);
+                  const isActive = stMeta.isActive;
                   const proto = f.protocol || f.type || 'api';
                   return `
-                  <tr style="${isActive ? '' : 'opacity:0.55;background:var(--bg)'}">
+                  <tr style="${isActive ? '' : 'opacity:0.62;background:var(--bg)'}">
                     <td style="text-align:center">
                       <div style="display:flex;align-items:center;justify-content:center;gap:3px">
                         <span style="font-weight:900;font-size:13px;width:18px">${f.priority}</span>
@@ -305,16 +307,18 @@ async function renderAdmin() {
                     <td>
                       <strong style="font-size:12.5px">${escapeHtml(f.name)}</strong>
                       ${f.custom ? '<span class="status-pill active" style="font-size:9.5px;margin-inline-start:4px">سفارشی</span>' : ''}
+                      ${stMeta.unsupported ? `<span class="status-pill inactive" style="font-size:9.5px;margin-inline-start:4px">${escapeHtml(stMeta.shortLabel)}</span>` : ''}
+                      ${stMeta.unsupported && f.statusReason ? `<small style="display:block;font-size:10px;color:var(--muted);margin-top:2px;white-space:normal">${escapeHtml(f.statusReason)}</small>` : ''}
                     </td>
                     <td><span class="role-badge ${proto === 'crypto' ? 'user' : 'admin'}">${escapeHtml(proto)}</span></td>
-                    <td style="direction:ltr;text-align:right;font-size:11px;color:var(--muted);max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(f.url || 'Internal / Socket')}</td>
-                    <td data-ping-cell="${escapeHtml(f.id)}" style="direction:ltr;text-align:right;font-weight:800">${formatFeedPing(f)}</td>
+                    <td style="direction:ltr;text-align:right;font-size:11px;color:var(--muted);max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(f.url || '—')}</td>
+                    <td data-ping-cell="${escapeHtml(f.id)}" style="direction:ltr;text-align:right;font-weight:800">${stMeta.unsupported ? '—' : formatFeedPing(f)}</td>
                     <td style="text-align:center">
-                      <button class="switch ${isActive ? 'on' : ''}" data-feed-toggle="${escapeHtml(f.id)}" type="button" title="${isActive ? 'غیرفعال‌سازی' : 'فعال‌سازی'}"></button>
+                      <button class="switch ${isActive ? 'on' : ''}" data-feed-toggle="${escapeHtml(f.id)}" type="button" ${stMeta.unsupported ? 'disabled aria-disabled="true" style="opacity:0.45;cursor:not-allowed"' : ''} title="${stMeta.unsupported ? 'اتصال WebSocket در سیستم پیاده‌سازی نشده است' : (isActive ? 'غیرفعال‌سازی' : 'فعال‌سازی')}"></button>
                     </td>
                     <td style="text-align:center">
                       <div style="display:flex;align-items:center;justify-content:center;gap:4px">
-                        <button class="btn btn-soft" data-feed-test="${escapeHtml(f.id)}" type="button" style="height:30px;padding:0 8px;font-size:10.5px;border-radius:8px" title="تست تأخیر">تست پینگ</button>
+                        <button class="btn btn-soft" data-feed-test="${escapeHtml(f.id)}" type="button" ${stMeta.unsupported ? 'disabled style="height:30px;padding:0 8px;font-size:10.5px;border-radius:8px;opacity:0.5;cursor:not-allowed"' : 'style="height:30px;padding:0 8px;font-size:10.5px;border-radius:8px"'} title="${stMeta.unsupported ? 'اتصال WebSocket وجود ندارد' : 'تست تأخیر'}">تست پینگ</button>
                         <button class="btn btn-danger" data-feed-delete="${escapeHtml(f.id)}" type="button" style="height:30px;padding:0 8px;font-size:10.5px;border-radius:8px" title="حذف این API">حذف</button>
                       </div>
                     </td>
@@ -327,10 +331,11 @@ async function renderAdmin() {
           <!-- Mobile Responsive Cards (Phone viewport) -->
           <div class="admin-mobile-cards mobile-only-cards">
             ${feeds.map((f, idx) => {
-              const isActive = f.active === true || f.status === 'active';
+              const stMeta = getFeedStatusMeta(f);
+              const isActive = stMeta.isActive;
               const proto = f.protocol || f.type || 'api';
               return `
-              <div class="admin-card-item" style="${isActive ? '' : 'opacity:0.6;background:var(--bg)'}">
+              <div class="admin-card-item" style="${isActive ? '' : 'opacity:0.66;background:var(--bg)'}">
                 <div class="admin-card-item-header">
                   <div style="display:flex;align-items:center;gap:8px;flex:1;min-width:0">
                     <div class="admin-feed-priority-box">
@@ -346,21 +351,22 @@ async function renderAdmin() {
                         <span class="role-badge ${proto === 'crypto' ? 'user' : 'admin'}">${escapeHtml(proto)}</span>
                         ${f.custom ? '<span class="status-pill active" style="font-size:9.5px">سفارشی</span>' : ''}
                       </div>
-                      <div style="font-size:10.5px;color:var(--muted);direction:ltr;text-align:right;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;margin-top:2px">${escapeHtml(f.url || 'Internal / Socket')}</div>
+                      <div style="font-size:10.5px;color:var(--muted);direction:ltr;text-align:right;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;margin-top:2px">${escapeHtml(f.url || '—')}</div>
+                      ${stMeta.unsupported && f.statusReason ? `<div style="font-size:10px;color:var(--muted);line-height:1.5;margin-top:3px">${escapeHtml(f.statusReason)}</div>` : ''}
                     </div>
                   </div>
                   <div style="display:flex;flex-direction:column;align-items:center;gap:3px;flex:none">
-                    <button class="switch ${isActive ? 'on' : ''}" data-feed-toggle="${escapeHtml(f.id)}" type="button" title="${isActive ? 'غیرفعال‌سازی' : 'فعال‌سازی'}"></button>
-                    <span style="font-size:9.5px;font-weight:700;color:${isActive ? 'var(--green)' : 'var(--muted)'}">${isActive ? 'فعال' : 'غیرفعال'}</span>
+                    <button class="switch ${isActive ? 'on' : ''}" data-feed-toggle="${escapeHtml(f.id)}" type="button" ${stMeta.unsupported ? 'disabled aria-disabled="true" style="opacity:0.45;cursor:not-allowed"' : ''} title="${stMeta.unsupported ? 'اتصال WebSocket در سیستم پیاده‌سازی نشده است' : (isActive ? 'غیرفعال‌سازی' : 'فعال‌سازی')}"></button>
+                    <span style="font-size:9.5px;font-weight:700;color:${isActive ? 'var(--green)' : 'var(--muted)'}">${escapeHtml(stMeta.shortLabel)}</span>
                   </div>
                 </div>
                 <div class="admin-card-item-footer">
                   <div style="display:flex;align-items:center;gap:6px">
                     <span class="muted" style="font-size:11px">تأخیر:</span>
-                    <strong data-ping-cell="${escapeHtml(f.id)}" style="direction:ltr;font-size:12px;color:var(--ink)">${formatFeedPing(f)}</strong>
+                    <strong data-ping-cell="${escapeHtml(f.id)}" style="direction:ltr;font-size:12px;color:var(--ink)">${stMeta.unsupported ? '—' : formatFeedPing(f)}</strong>
                   </div>
                   <div style="display:flex;align-items:center;gap:6px">
-                    <button class="btn btn-soft" data-feed-test="${escapeHtml(f.id)}" type="button" style="height:32px;padding:0 12px;font-size:11px;border-radius:9px">تست پینگ</button>
+                    <button class="btn btn-soft" data-feed-test="${escapeHtml(f.id)}" type="button" ${stMeta.unsupported ? 'disabled style="height:32px;padding:0 12px;font-size:11px;border-radius:9px;opacity:0.5;cursor:not-allowed"' : 'style="height:32px;padding:0 12px;font-size:11px;border-radius:9px"'} title="${stMeta.unsupported ? 'اتصال WebSocket وجود ندارد' : 'تست تأخیر'}">تست پینگ</button>
                     <button class="btn btn-danger" data-feed-delete="${escapeHtml(f.id)}" type="button" style="height:32px;padding:0 12px;font-size:11px;border-radius:9px">حذف</button>
                   </div>
                 </div>
@@ -397,6 +403,7 @@ async function renderAdmin() {
 
         container.querySelectorAll('[data-feed-toggle]').forEach(b => {
           b.onclick = async () => {
+            if (b.disabled) return;
             try {
               const res = await api(`/api/admin/feeds/${encodeURIComponent(b.dataset.feedToggle)}/toggle`, { method: 'POST' });
               toast('وضعیت فعال‌بودن فید به‌روز شد');
@@ -409,12 +416,16 @@ async function renderAdmin() {
 
         container.querySelectorAll('[data-feed-test]').forEach(b => {
           b.onclick = async () => {
+            if (b.disabled) return;
             const id = b.dataset.feedTest;
             const cells = container.querySelectorAll(`[data-ping-cell="${CSS.escape(id)}"]`);
             cells.forEach(c => c.textContent = '…');
             try {
               const res = await api(`/api/admin/feeds/${encodeURIComponent(id)}/test`, { method: 'POST' });
-              if (res.pingMs != null && Number(res.pingMs) > 0) {
+              if (res.unsupported) {
+                cells.forEach(c => { c.textContent = '—'; });
+                toast(res.error || 'اتصال WebSocket در سیستم پیاده‌سازی نشده است');
+              } else if (res.pingMs != null && Number(res.pingMs) > 0) {
                 cells.forEach(c => { c.textContent = `${res.pingMs} ms`; });
                 toast(res.ok ? `پینگ با موفقیت انجام شد (${res.pingMs} میلی‌ثانیه)` : `پاسخ خطا از سرور (${res.httpStatus || 0} · ${res.pingMs} ms)`);
               } else if (res.timerLimited) {

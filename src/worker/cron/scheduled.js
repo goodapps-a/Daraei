@@ -16,6 +16,8 @@ import {
 } from '../market/snapshots.js';
 import { refreshPrices } from '../market/refresh.js';
 import { buildAndPersistServerSparks } from '../market/sparks.js';
+import { buildAndPersistServerHistoryBundle } from '../market/history.js';
+import { rollupAndPrunePriceHistory } from '../market/history-rollup.js';
 
 export async function runCron(env, opts = {}) {
   const t = nowS();
@@ -70,6 +72,18 @@ export async function runCron(env, opts = {}) {
     }
   } catch {}
   const sent = updatedCount > 0 ? await checkAlerts(env, items) : 0;
+  // ۵. آماده‌سازی زمان‌بندی‌شده تمام بازه‌های نمودار دلار و تتر در حافظه مشترک (بدون نیاز به محاسبه در درخواست کاربر)
+  let historyBundle = null;
+  if (currentPrices && Object.keys(currentPrices.items || {}).length) {
+    try {
+      historyBundle = await buildAndPersistServerHistoryBundle(env, currentPrices, t, {
+        ...opts,
+        updatedIds: refreshed?.updated || []
+      });
+    } catch (e) {
+      console.error('buildAndPersistServerHistoryBundle error:', e?.message);
+    }
+  }
   const currentSparks = getIsolateSparksSnapshot();
   return {
     sent,
@@ -79,18 +93,22 @@ export async function runCron(env, opts = {}) {
     sparksSnapshotId: sparksSnap?.snapshotId || currentSparks?.snapshotId || null,
     sparksCount: sparksSnap
       ? Object.keys(sparksSnap.sparks || {}).length
-      : Object.keys(currentSparks?.sparks || {}).length
+      : Object.keys(currentSparks?.sparks || {}).length,
+    historyBundleId: historyBundle?.bundleId || null,
+    historyBundleSeq: historyBundle?.bundleSeq || 0
   };
 }
 
 export async function refreshMeta(env) {
   if (env && env.DB) {
-    try {
-      await ensureDatabaseMigrations(env);
-    } catch {}
+    let migOk = isSchemaMigrationsEnsured();
+    if (!migOk) {
+      try {
+        const migRes = await ensureDatabaseMigrations(env);
+        migOk = Boolean(migRes?.ok && isSchemaMigrationsEnsured());
+      } catch {}
+    }
     const t = nowS();
-    const keepDays = Math.max(3, Math.min(14, Number(env.PRICE_HISTORY_DAYS) || 7));
-    const cutoffTs = t - keepDays * 86400;
     const cleanups = [
       () => env.DB.prepare('DELETE FROM sessions WHERE expires_at < ?').bind(t).run(),
       () => env.DB.prepare('DELETE FROM otp_codes WHERE expires_at < ?').bind(t).run(),
@@ -114,30 +132,11 @@ export async function refreshMeta(env) {
           } catch {}
         }
       },
-      () => env.DB.prepare("DELETE FROM kv WHERE k LIKE 'h:%' AND updated_at < ?").bind(t - 86400).run(),
-      async () => {
-        try {
-          await env.DB
-            .prepare('DELETE FROM price_history_v2 WHERE rowid IN (SELECT rowid FROM price_history_v2 WHERE t < ? LIMIT 5000)')
-            .bind(cutoffTs)
-            .run();
-        } catch (err) {
-          if (!/no such column:\s*rowid/i.test(String(err?.message || ''))) throw err;
-          // سازگاری با جداول قدیمی که با WITHOUT ROWID ساخته شده‌اند (با استفاده از ایندکس idx_ph2_t و حذف با PK)
-          const oldRows = await env.DB
-            .prepare('SELECT asset_id, t FROM price_history_v2 WHERE t < ? ORDER BY t ASC LIMIT 500')
-            .bind(cutoffTs)
-            .all();
-          const list = oldRows?.results || [];
-          for (let i = 0; i < list.length; i += 100) {
-            const chunk = list.slice(i, i + 100);
-            await env.DB.batch(
-              chunk.map((r) => env.DB.prepare('DELETE FROM price_history_v2 WHERE asset_id=? AND t=?').bind(r.asset_id, r.t))
-            );
-          }
-        }
-      }
+      () => env.DB.prepare("DELETE FROM kv WHERE k LIKE 'h:%' AND updated_at < ?").bind(t - 86400).run()
     ];
+    if (migOk) {
+      cleanups.push(() => rollupAndPrunePriceHistory(env, { nowSec: t }));
+    }
     for (const runCleanup of cleanups) {
       try {
         await runCleanup();

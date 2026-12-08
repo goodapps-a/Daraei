@@ -13,6 +13,7 @@ import { resetUserDataState, ageUserDataCacheForTests } from './worker/services/
 import { resetSessionState } from './worker/auth/session.js';
 import { resetSettingsState } from './worker/services/settings.js';
 import { resetMigrationState } from './worker/db/migrations.js';
+import { resetSparksBuilderState } from './worker/market/sparks.js';
 
 export { PriceCoordinator } from './worker/coordinator/price-coordinator.js';
 export {
@@ -29,8 +30,10 @@ export {
 } from './worker/market/snapshots.js';
 export { CRYPTO_ICONS } from './worker/services/icons.js';
 export { refreshPrices, domesticTime } from './worker/market/refresh.js';
-export { history } from './worker/market/history.js';
-export { buildAndPersistServerSparks } from './worker/market/sparks.js';
+export { history, buildAndPersistServerHistoryBundle, HISTORY_BUNDLE_KEY } from './worker/market/history.js';
+export { rollupAndPrunePriceHistory } from './worker/market/history-rollup.js';
+export { upsertD1HistoricalPoint, markSparksDirtySince } from './worker/market/d1-history.js';
+export { buildAndPersistServerSparks, planD1SparkHydration } from './worker/market/sparks.js';
 export { loadData, saveData, transferUserAssetsSafely } from './worker/services/user-data.js';
 export { checkAlerts } from './worker/services/alerts.js';
 export { rateLimit } from './worker/db/rate-limit.js';
@@ -73,6 +76,7 @@ export function __resetWorkerStateForTests() {
   resetSessionState();
   resetSettingsState();
   resetMigrationState();
+  resetSparksBuilderState();
 }
 
 export function __ageUserDataCacheForTests(email, ageMs = 60000) {

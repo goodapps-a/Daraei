@@ -46,7 +46,8 @@ export function resolveHistoryResolution(range, source, isDomestic) {
     return { '1H': '1m', '1D': '15m', '3D': '1h', '1W': '1h', '1M': '1d', '1Y': '1d' }[range] || '15m';
   }
   if (src === 'd1_intraday') return '5m';
-  if (src === 'archive' || src === 'iran_market' || src === 'nerkhara' || src === 'nerkhsanj') return '1d';
+  if (src === 'd1_hourly') return '1h';
+  if (src === 'd1_daily' || src === 'archive' || src === 'iran_market' || src === 'nerkhara' || src === 'nerkhsanj') return '1d';
   if (isDomestic) return (range === '1H' || range === '1D') ? '5m' : '1d';
   return (CHART_KLINE_CONFIG[range] && CHART_KLINE_CONFIG[range][0]) || '5m';
 }
@@ -54,7 +55,7 @@ export function resolveHistoryResolution(range, source, isDomestic) {
 export function resolveHistoryDataStatus({ range, source, isDomestic, liveItem, nowSec = Math.floor(Date.now() / 1000) }) {
   const src = String(source || '').toLowerCase();
   const isIntraday = range === '1H' || range === '1D';
-  if (src === 'archive' || src === 'iran_market' || src === 'nerkhara' || src === 'nerkhsanj' || src === 'wallex_cache') {
+  if (src === 'd1_hourly' || src === 'd1_daily' || src === 'archive' || src === 'iran_market' || src === 'nerkhara' || src === 'nerkhsanj' || src === 'wallex_cache') {
     return 'archived';
   }
   if (isDomestic) {
@@ -76,7 +77,7 @@ export function normalizeHistorySourceTag(src) {
   if (s === 'f_bonbast') return 'bonbast';
   if (s === 'wallex_cache') return 'wallex';
   if (
-    s === 'd1_intraday' || s === 'memory_intraday' || s === 'archive' ||
+    s === 'd1_intraday' || s === 'd1_hourly' || s === 'd1_daily' || s === 'memory_intraday' || s === 'archive' ||
     s === 'rolling' || s === 'unknown' || s === 'legacy' ||
     s === 'server-sparks-snapshot' || s === 'live' || s === 'cache' || s === 'stale_snapshot'
   ) return '';
@@ -472,3 +473,122 @@ export function appendCompatibleUsdtLiveTail(points, { chartSource, liveItem, no
   }
   return points;
 }
+
+export const HISTORY_BUNDLE_KEY = 'charts:bundle:v1';
+export const HISTORY_BUNDLE_VERSION = 1;
+export const PRECOMPUTED_HISTORY_ASSET_IDS = ['usd', 'usdt'];
+export const PRECOMPUTED_HISTORY_RANGES = ['1H', '1D', '3D', '1W', '1M', '1Y'];
+
+function hashPointsCompact(points) {
+  if (!Array.isArray(points) || !points.length) return '0';
+  let h = 2166136261;
+  for (let i = 0; i < points.length; i++) {
+    const p = points[i];
+    if (!Array.isArray(p)) continue;
+    const t = Math.floor(Number(p[0]) || 0);
+    const v = Number(p[1]) || 0;
+    h ^= t & 0xffffffff;
+    h = Math.imul(h, 16777619) >>> 0;
+    h ^= Math.round(v * 10000) & 0xffffffff;
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  const first = points[0] || [];
+  const last = points[points.length - 1] || [];
+  return `${points.length}:${first[0] || 0},${first[1] || 0}:${last[0] || 0},${last[1] || 0}:${h.toString(36)}`;
+}
+
+export function computeSingleChartSignature(payload) {
+  if (!payload || typeof payload !== 'object') return '';
+  const pts = Array.isArray(payload.points) ? payload.points : [];
+  return [
+    payload.id || '',
+    payload.range || '',
+    payload.source || '',
+    payload.chartSource || '',
+    payload.stale ? 1 : 0,
+    payload.unavailable ? 1 : 0,
+    hashPointsCompact(pts)
+  ].join('|');
+}
+
+export function computeHistoryBundleSignature(assets = {}) {
+  if (!assets || typeof assets !== 'object') return '';
+  const parts = [];
+  for (const id of Object.keys(assets).sort()) {
+    const rMap = assets[id];
+    if (!rMap || typeof rMap !== 'object') continue;
+    for (const r of Object.keys(rMap).sort()) {
+      const entry = rMap[r];
+      const dataObj = entry && typeof entry === 'object'
+        ? (entry.data && typeof entry.data === 'object'
+            ? entry.data
+            : (entry.payload && typeof entry.payload === 'object' ? entry.payload : entry))
+        : null;
+      if (!dataObj || !Array.isArray(dataObj.points) || dataObj.points.length < 2) continue;
+      parts.push(`${id}:${r}:${computeSingleChartSignature(dataObj)}`);
+    }
+  }
+  return parts.join(';');
+}
+
+export function emptyHistoryBundle() {
+  return {
+    version: HISTORY_BUNDLE_VERSION,
+    bundleId: null,
+    bundleSeq: 0,
+    updatedAt: 0,
+    checkedAt: 0,
+    sig: '',
+    assets: {}
+  };
+}
+
+export function normalizeHistoryBundleMeta(bundle) {
+  if (!bundle || typeof bundle !== 'object') return emptyHistoryBundle();
+  const rawAssets = bundle.assets && typeof bundle.assets === 'object' ? bundle.assets : {};
+  const assets = {};
+  let hasAny = false;
+  for (const id of Object.keys(rawAssets)) {
+    const rMap = rawAssets[id];
+    if (!rMap || typeof rMap !== 'object') continue;
+    const cleanRanges = {};
+    for (const r of Object.keys(rMap)) {
+      const entry = rMap[r];
+      if (!entry || typeof entry !== 'object') continue;
+      const dataObj = entry.data && typeof entry.data === 'object'
+        ? entry.data
+        : (entry.payload && typeof entry.payload === 'object' ? entry.payload : entry);
+      if (!Array.isArray(dataObj.points) || dataObj.points.length < 2) continue;
+      cleanRanges[r] = {
+        cachedAt: Number(entry.cachedAt) || Number(entry.builtAt) || Number(bundle.updatedAt) || Number(bundle.checkedAt) || 0,
+        data: dataObj
+      };
+      hasAny = true;
+    }
+    if (Object.keys(cleanRanges).length > 0) {
+      assets[id] = cleanRanges;
+    }
+  }
+  const updatedAt = hasAny ? Math.max(0, Math.floor(Number(bundle.updatedAt) || 0)) : 0;
+  const checkedAt = hasAny ? Math.max(0, Math.floor(Number(bundle.checkedAt || bundle.updatedAt) || 0)) : 0;
+  const bundleSeq = hasAny ? Math.max(1, Math.floor(Number(bundle.bundleSeq) || 1)) : 0;
+  const bundleId = hasAny
+    ? (typeof bundle.bundleId === 'string' && bundle.bundleId.trim()
+        ? bundle.bundleId.trim()
+        : `hbundle_${checkedAt || updatedAt || 0}_${bundleSeq}`)
+    : null;
+  const sig = hasAny
+    ? (typeof bundle.sig === 'string' && bundle.sig ? bundle.sig : computeHistoryBundleSignature(assets))
+    : '';
+  return {
+    version: Number(bundle.version) || HISTORY_BUNDLE_VERSION,
+    bundleId,
+    bundleSeq,
+    updatedAt,
+    checkedAt,
+    sig,
+    assets
+  };
+}
+
+

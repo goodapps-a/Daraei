@@ -554,6 +554,47 @@ test('preview-modules: admin claim, RBAC, user auth/data revision conflicts, fee
     });
     assert.equal(delFeed.status, 200);
 
+    // Stage 5: f_nobitex_ws & WebSocket guardrails in Preview
+    const feedsList = await request('/api/admin/feeds', { headers: { cookie: adminCookie } });
+    assert.equal(feedsList.status, 200);
+    const wsFeed = (feedsList.json?.feeds || []).find((f: any) => f.id === 'f_nobitex_ws');
+    assert.ok(wsFeed, 'f_nobitex_ws must exist in admin feeds');
+    assert.equal(wsFeed.active, false);
+    assert.equal(wsFeed.status, 'inactive');
+    assert.equal(wsFeed.supported, false);
+    assert.equal(wsFeed.pingMs, null);
+    assert.equal(wsFeed.protocol, 'websocket');
+
+    const wsTest = await request('/api/admin/feeds/f_nobitex_ws/test', {
+      method: 'POST',
+      headers: { cookie: adminCookie },
+      body: {}
+    });
+    assert.equal(wsTest.status, 200);
+    assert.equal(wsTest.json?.ok, false);
+    assert.equal(wsTest.json?.unsupported, true);
+    assert.equal(wsTest.json?.pingMs, null);
+
+    const wsToggle = await request('/api/admin/feeds/f_nobitex_ws/toggle', {
+      method: 'POST',
+      headers: { cookie: adminCookie },
+      body: {}
+    });
+    assert.equal(wsToggle.status, 400);
+
+    const addWsFeed = await request('/api/admin/feeds/add', {
+      method: 'POST',
+      headers: { cookie: adminCookie },
+      body: { name: 'WS Feed', url: 'wss://ws.bitpin.ir/ws', type: 'websocket' }
+    });
+    assert.equal(addWsFeed.status, 400);
+
+    assert.equal(
+      instance.ctx.systemAuditLogs.some((l) => /بلادرنگ|وب‌سوکت/.test(l.msg)),
+      false,
+      'Initial audit logs must not falsely claim active real-time WebSocket streaming'
+    );
+
     const setRes = await request('/api/admin/settings', {
       method: 'POST',
       headers: { cookie: adminCookie },

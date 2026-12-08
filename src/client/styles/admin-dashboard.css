@@ -166,6 +166,7 @@
   font-weight: 700;
 }
 .status-pill.active { color: var(--green); }
+.status-pill.inactive { color: var(--muted); }
 .status-pill.suspended { color: var(--red); }
 .status-pill::before {
   content: '';

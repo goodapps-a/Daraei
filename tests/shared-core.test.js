@@ -426,6 +426,45 @@ test('4. Feed parsing, Jalali time, prevCloses, and unchanged-price timestamp pr
   assert.equal(unchanged.record.receivedAt, nowSec - 590);
   assert.equal(unchanged.record.checkedAt, nowSec);
   assert.equal(unchanged.record.change, 1.2);
+
+  // buildPriceItemRecord prevents same-source older timestamp/price regression while still allowing failover to another source
+  const liveItem = {
+    price: 91500,
+    change: 1.5,
+    src: 'nerkhara',
+    t: nowSec - 60,
+    sourceTimestamp: nowSec - 60,
+    receivedAt: nowSec - 55,
+    checkedAt: nowSec - 55,
+    unit: 'IRT'
+  };
+  const sameSrcOlder = market.buildPriceItemRecord({
+    oldItem: liveItem,
+    price: 91200,
+    change: 1.1,
+    src: 'nerkhara',
+    sourceTimestamp: nowSec - 240,
+    unit: 'IRT',
+    nowSec
+  });
+  assert.equal(sameSrcOlder.regressed, true);
+  assert.equal(sameSrcOlder.record.price, 91500);
+  assert.equal(sameSrcOlder.effectiveT, nowSec - 60);
+  assert.equal(sameSrcOlder.record.sourceTimestamp, nowSec - 60);
+  assert.equal(sameSrcOlder.record.checkedAt, nowSec);
+
+  const failoverSrcOlder = market.buildPriceItemRecord({
+    oldItem: liveItem,
+    price: 91200,
+    change: 1.1,
+    src: 'bonbast',
+    sourceTimestamp: nowSec - 240,
+    unit: 'IRT',
+    nowSec
+  });
+  assert.equal(failoverSrcOlder.regressed, undefined);
+  assert.equal(failoverSrcOlder.record.price, 91200);
+  assert.equal(failoverSrcOlder.effectiveT, nowSec - 240);
 });
 
 test('5. Bonbast 2-step handshake, cookie forwarding, scaling, reset/stale rejection, and Wallex parsing', async () => {
@@ -780,4 +819,69 @@ test('9. Worker & Preview adapter parity under identical mocked upstream payload
   assert.deepEqual(wDom.tetherResult, pDom.tetherResult);
   assert.deepEqual(wDom.domesticRecords, pDom.domesticRecords);
   assert.deepEqual(wCry, pCry);
+});
+
+test('shared-core (Stage 5): WebSocket feed entries (f_nobitex_ws and wss://) are honestly marked unsupported and inactive without faking metrics', () => {
+  const nobitex = market.DEFAULT_SYSTEM_FEEDS.find((f) => f.id === 'f_nobitex_ws');
+  assert.ok(nobitex, 'f_nobitex_ws entry must remain visible with honest status');
+  assert.equal(nobitex.type, 'websocket');
+  assert.equal(nobitex.status, 'inactive');
+  assert.equal(nobitex.supported, false);
+  assert.equal(nobitex.pingMs, null);
+  assert.equal(nobitex.reliability, 'غیرفعال');
+  assert.ok(nobitex.statusReason && nobitex.statusReason.includes('WebSocket'));
+
+  // Persisted legacy active f_nobitex_ws + custom wss:// feeds must be coerced to inactive/unsupported on normalizeSystemFeeds()
+  const normalized = market.normalizeSystemFeeds([
+    {
+      id: 'f_nobitex_ws',
+      name: 'Nobitex USDT/IRT WebSocket',
+      url: 'wss://ws.nobitex.ir/connection/websocket',
+      type: 'tether',
+      status: 'active',
+      pingMs: 24,
+      reliability: '99.9%',
+      priority: 9
+    },
+    {
+      id: 'f_custom_ws',
+      name: 'Custom WS',
+      url: 'wss://ws.bitpin.ir/ws',
+      type: 'crypto',
+      status: 'active',
+      pingMs: 15,
+      reliability: '99.5%',
+      priority: 10
+    },
+    {
+      id: 'f_kucoin',
+      name: 'KuCoin Tickers API',
+      url: 'https://api.kucoin.com/api/v1/market/allTickers',
+      type: 'crypto',
+      status: 'active',
+      pingMs: 48,
+      reliability: '100%',
+      priority: 1
+    }
+  ]);
+
+  const formattedNobitex = market.formatFeed(normalized.find((f) => f.id === 'f_nobitex_ws'));
+  assert.equal(formattedNobitex.active, false);
+  assert.equal(formattedNobitex.status, 'inactive');
+  assert.equal(formattedNobitex.supported, false);
+  assert.equal(formattedNobitex.pingMs, null);
+  assert.equal(formattedNobitex.reliability, 'غیرفعال');
+  assert.equal(formattedNobitex.protocol, 'websocket');
+
+  const formattedCustomWs = market.formatFeed(normalized.find((f) => f.id === 'f_custom_ws'));
+  assert.equal(formattedCustomWs.active, false);
+  assert.equal(formattedCustomWs.supported, false);
+  assert.equal(formattedCustomWs.pingMs, null);
+
+  const formattedKucoin = market.formatFeed(normalized.find((f) => f.id === 'f_kucoin'));
+  assert.equal(formattedKucoin.active, true);
+  assert.equal(formattedKucoin.supported, true);
+  assert.equal(formattedKucoin.pingMs, 48);
+  assert.equal(market.isWebSocketFeed(formattedKucoin), false);
+  assert.equal(market.isWebSocketFeed(formattedNobitex), true);
 });

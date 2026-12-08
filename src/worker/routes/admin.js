@@ -3,6 +3,8 @@ import {
   ALL_DOMESTIC_IDS,
   KV_SNAPSHOT_KEY,
   CHART_RANGES as RANGES,
+  UNSUPPORTED_WS_STATUS_REASON,
+  isWebSocketFeed,
   formatFeed,
   isTehranMarketOpen
 } from '../../shared/market/index.js';
@@ -65,7 +67,7 @@ import {
   clearSnapshotsState
 } from '../market/snapshots.js';
 import { resetRefreshState } from '../market/refresh.js';
-import { clearHistoryCaches } from '../market/history.js';
+import { clearHistoryCaches, HISTORY_BUNDLE_KEY } from '../market/history.js';
 import { runCron } from '../cron/scheduled.js';
 
 export async function handleAdminRoute(req, env, url, ctx, user) {
@@ -253,7 +255,11 @@ export async function handleAdminRoute(req, env, url, ctx, user) {
         await Promise.allSettled([
           env.PRICES_KV.delete(KV_SNAPSHOT_KEY),
           env.PRICES_KV.delete(SPARKS_SNAPSHOT_KEY),
-          ...Object.keys(RANGES).map((r) => env.PRICES_KV.delete(`hist_cache:usdt:${r}`))
+          env.PRICES_KV.delete(HISTORY_BUNDLE_KEY),
+          ...Object.keys(RANGES).map((r) => env.PRICES_KV.delete(`hist_cache:usdt:${r}`)),
+          ...['usdt', 'usd', 'btc', 'eth', 'sol', 'bnb', 'xrp'].flatMap((hid) =>
+            Object.keys(RANGES).map((r) => env.PRICES_KV.delete(`hist_cache:v1:${hid}:${r}`))
+          )
         ]);
       } catch {}
     }
@@ -266,8 +272,8 @@ export async function handleAdminRoute(req, env, url, ctx, user) {
     if (env.DB) {
       try {
         await env.DB
-          .prepare("DELETE FROM kv WHERE k IN ('prices','prices_checked', ?, ?) OR k LIKE 'hist_cache:%'")
-          .bind(KV_SNAPSHOT_KEY, SPARKS_SNAPSHOT_KEY)
+          .prepare("DELETE FROM kv WHERE k IN ('prices','prices_checked', ?, ?, ?) OR k LIKE 'hist_cache:%'")
+          .bind(KV_SNAPSHOT_KEY, SPARKS_SNAPSHOT_KEY, HISTORY_BUNDLE_KEY)
           .run();
       } catch {}
     }
@@ -285,6 +291,22 @@ export async function handleAdminRoute(req, env, url, ctx, user) {
     const feeds = await getSystemFeeds(env, true);
     const f = feeds.find((x) => x.id === id);
     if (!f) return json({ ok: false, error: 'فید یافت نشد.' }, 404);
+    if (isWebSocketFeed(f)) {
+      f.status = 'inactive';
+      f.pingMs = null;
+      f.supported = false;
+      f.reliability = 'غیرفعال';
+      f.statusReason = UNSUPPORTED_WS_STATUS_REASON;
+      await saveSystemFeeds(env, feeds);
+      return json({
+        ok: false,
+        unsupported: true,
+        pingMs: null,
+        timerLimited: false,
+        httpStatus: 0,
+        error: UNSUPPORTED_WS_STATUS_REASON
+      });
+    }
     const getNowMs = () =>
       typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now();
     const start = getNowMs();
@@ -343,16 +365,6 @@ export async function handleAdminRoute(req, env, url, ctx, user) {
         ok = false;
         httpStatus = 0;
       }
-    } else if (f.url && f.url.startsWith('wss://') && isSafePublicUrl(f.url)) {
-      try {
-        const probeHttps = 'https://' + new URL(f.url).host + '/';
-        const r = await pingUrlSafe(probeHttps);
-        httpStatus = r.status > 0 ? r.status : 101;
-        ok = r.status > 0 && r.status < 500;
-      } catch {
-        ok = false;
-        httpStatus = 0;
-      }
     }
     const rawElapsed = Math.round(getNowMs() - start);
     const timerLimited = rawElapsed <= 0;
@@ -369,6 +381,9 @@ export async function handleAdminRoute(req, env, url, ctx, user) {
     const feeds = await getSystemFeeds(env, true);
     const f = feeds.find((x) => x.id === id);
     if (f) {
+      if (isWebSocketFeed(f)) {
+        throw new HttpError(400, UNSUPPORTED_WS_STATUS_REASON);
+      }
       f.status = f.status === 'active' ? 'inactive' : 'active';
       const saved = await saveSystemFeeds(env, feeds);
       await invalidatePricesCacheForFeeds(env, ctx);
@@ -422,9 +437,13 @@ export async function handleAdminRoute(req, env, url, ctx, user) {
     const b = await readJson(req);
     const feedName = String(b.name || '').trim().slice(0, 80);
     const feedUrl = String(b.url || '').trim().slice(0, 300);
+    const feedProto = b.type || b.protocol;
     if (!feedName || !feedUrl) throw new HttpError(400, 'نام و آدرس ایندپوینت الزامی است.');
     if (!isSafePublicUrl(feedUrl)) {
-      throw new HttpError(400, 'فقط آدرس‌های عمومی و امن (https:// یا wss:// روی پورت استاندارد) مجاز هستند.');
+      throw new HttpError(400, 'فقط آدرس‌های عمومی و امن (https:// روی پورت استاندارد) مجاز هستند.');
+    }
+    if (isWebSocketFeed({ url: feedUrl, type: feedProto })) {
+      throw new HttpError(400, 'اتصال WebSocket در نسخه فعلی پشتیبانی نمی‌شود؛ لطفاً یک آدرس https:// معتبر وارد کنید.');
     }
     const feeds = await getSystemFeeds(env, true);
     if (feeds.length >= 30) throw new HttpError(400, 'حداکثر تعداد مجاز فیدها تکمیل شده است.');
@@ -433,9 +452,7 @@ export async function handleAdminRoute(req, env, url, ctx, user) {
       id: 'f_' + nowS(),
       name: feedName,
       url: feedUrl,
-      type: ['crypto', 'domestic', 'tether', 'websocket'].includes(b.type || b.protocol)
-        ? b.type || b.protocol
-        : 'crypto',
+      type: ['crypto', 'domestic', 'tether'].includes(feedProto) ? feedProto : 'crypto',
       status: 'active',
       pingMs: 0,
       reliability: '100%',

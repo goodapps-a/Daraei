@@ -296,7 +296,36 @@ export async function resolveArchiveHistory({
     }
   };
 
-  // ۲. برای بازه‌های چندروزه و بلندمدت (3D, 1W, 1M, 1Y): واکشی هم‌زمان آرشیو iran-market و NerkhAra با اولویت هماهنگ با منبع زنده
+  // ۲. برای بازه‌های چندروزه و بلندمدت (3D, 1W, 1M, 1Y): ابتدا اولویت با تاریخچه سه‌لایه D1 مرحله ۳ در صورت پوشش کافی بازه (صفر درخواست خارجی اضافه)
+  let preloadedD1Fallback = null;
+  if ((range === '3D' || range === '1W' || range === '1M' || range === '1Y') && typeof adapters.getMultiDayFallbackPoints === 'function') {
+    const rawFallbackRes = await adapters.getMultiDayFallbackPoints(id, minTs, nowSec, range);
+    const rawFallback = Array.isArray(rawFallbackRes)
+      ? rawFallbackRes
+      : (Array.isArray(rawFallbackRes?.points) ? rawFallbackRes.points : []);
+    const fallbackSource = (!Array.isArray(rawFallbackRes) && typeof rawFallbackRes?.source === 'string' && rawFallbackRes.source)
+      ? rawFallbackRes.source
+      : 'd1_intraday';
+    const livePtFallback = (curPrice > 0 && curTs >= minTs && curTs <= nowSec + 3600) ? [curTs, curPrice, liveSrc] : null;
+    const consistentObjFallback = selectSeries(rawFallback, {
+      preferredSource: liveSrc,
+      minTs,
+      maxTs: nowSec + 3600,
+      livePoint: livePtFallback
+    });
+    if (consistentObjFallback.points.length >= 2) {
+      preloadedD1Fallback = {
+        points: consistentObjFallback.points,
+        source: fallbackSource,
+        chartSource: consistentObjFallback.canonicalSource || null
+      };
+      if (policies.preferTieredD1First !== false && hasSufficientD1MultiDayCoverage(consistentObjFallback.points, range, nowSec)) {
+        return preloadedD1Fallback;
+      }
+    }
+  }
+
+  // ۳. در صورت ناکافی‌بودن پوشش سه‌لایه D1 (مانند دیتابیس تازه)، واکشی کنترل‌شده آرشیو روزانه با اولویت هم‌منبع
   const sym = id === 'usdt' ? 'USDT_IRR' : (IRAN_MARKET_MAP[id] || [])[0];
   const naId = NERKHARA_MAP[id];
   const [imMultiSettled, naMultiSettled] = await Promise.allSettled([
@@ -349,21 +378,21 @@ export async function resolveArchiveHistory({
     } catch {}
   }
 
-  // فقط در صورتی که هر سه آرشیو روزانه برای بازه 3D یا 1W در دسترس نباشند، به تاریخچه کوتاه‌مدت پیوسته مراجعه کن
-  if (range === '3D' || range === '1W') {
-    const rawFallback = typeof adapters.getMultiDayFallbackPoints === 'function'
-      ? await adapters.getMultiDayFallbackPoints(id, minTs, nowSec)
-      : recentIntradayForTail;
-    const livePtFallback = (curPrice > 0 && curTs >= minTs && curTs <= nowSec + 3600) ? [curTs, curPrice, liveSrc] : null;
-    const consistentObjFallback = selectSeries(rawFallback, {
-      preferredSource: liveSrc,
-      minTs,
-      maxTs: nowSec + 3600,
-      livePoint: livePtFallback
-    });
-    if (consistentObjFallback.points.length >= 2) {
-      return { points: consistentObjFallback.points, source: 'd1_intraday', chartSource: consistentObjFallback.canonicalSource || null };
-    }
+  // بازگشت به تاریخچه D1 مرحله ۳ در صورت نبود یا خطای آرشیوهای خارجی
+  if (preloadedD1Fallback) {
+    return preloadedD1Fallback;
   }
   return { points: [], source: 'archive', chartSource: null };
+}
+
+export function hasSufficientD1MultiDayCoverage(points, range, nowSec = Math.floor(Date.now() / 1000)) {
+  if (!Array.isArray(points) || points.length < 2) return false;
+  const firstTs = Number(points[0]?.[0] || 0);
+  const lastTs = Number(points[points.length - 1]?.[0] || 0);
+  if (!(firstTs > 1500000000) || !(lastTs > firstTs)) return false;
+  if (range === '3D') return points.length >= 6 && firstTs <= nowSec - 36 * 3600;
+  if (range === '1W') return points.length >= 8 && firstTs <= nowSec - 3 * 86400;
+  if (range === '1M') return points.length >= 12 && firstTs <= nowSec - 10 * 86400;
+  if (range === '1Y') return points.length >= 15 && firstTs <= nowSec - 60 * 86400;
+  return false;
 }

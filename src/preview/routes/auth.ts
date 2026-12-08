@@ -551,6 +551,7 @@ export function registerAuthAndUserRoutes(app: express.Express, ctx: PreviewCont
     if (hasBaseRev && Number(body.baseRevision) !== currentRev) {
       return res.status(409).json({
         error: 'نسخه داده‌های شما قدیمی است؛ اطلاعات جدید دریافت شد.',
+        exists: Boolean(prevRec),
         data: prevRec?.data || { holdings: [], watch: [], featured: [], alerts: [], settings: {} },
         updatedAt: currentRev
       });

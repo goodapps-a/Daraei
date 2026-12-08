@@ -14,6 +14,8 @@ export const REQUIRED_SCHEMA_COLUMNS = {
   kv: ['k', 'v', 'updated_at'],
   price_history: ['asset_id', 't', 'price'],
   price_history_v2: ['asset_id', 't', 'price', 'src'],
+  price_history_hourly: ['asset_id', 'bucket_ts', 'price', 'open_price', 'high_price', 'low_price', 'samples', 'src', 'updated_at'],
+  price_history_daily: ['asset_id', 'day_ts', 'price', 'open_price', 'high_price', 'low_price', 'samples', 'src', 'updated_at'],
   api_keys: ['key_hash', 'label', 'active', 'created_at'],
   rate_limits: ['k', 'count', 'reset_at'],
   mail_deliveries: ['delivery_id', 'status', 'updated_at'],
@@ -22,7 +24,7 @@ export const REQUIRED_SCHEMA_COLUMNS = {
   app_auth_codes: ['code_hash', 'user_id', 'session_id_hash', 'token_enc', 'expires_at', 'created_at', 'consumed_at']
 };
 
-export const CURRENT_SCHEMA_FINGERPRINT = 'v6_18t_11i_72c';
+export const CURRENT_SCHEMA_FINGERPRINT = 'v7_20t_13i_96c';
 
 let rateLimitSchemaMode = 'standard'; // 'standard' | 'legacy_altered'
 let adminRolesTableEnsured = false;
@@ -180,7 +182,7 @@ export async function ensureDatabaseMigrations(env, opts = {}) {
       missingColumns: [],
       missingIndexes: [],
       rateLimitSchemaMode,
-      appliedMigrations: ['001_fix', '002_admin_roles', '003_legacy_columns', '004_schema_reconcile', '005_android_app_auth', '006_price_history_source']
+      appliedMigrations: ['001_fix', '002_admin_roles', '003_legacy_columns', '004_schema_reconcile', '005_android_app_auth', '006_price_history_source', '007_price_history_rollups']
     };
   }
 
@@ -188,7 +190,7 @@ export async function ensureDatabaseMigrations(env, opts = {}) {
   if (!force) {
     try {
       const migRow = await env.DB.prepare(
-        "SELECT version, status, details FROM schema_migrations WHERE version = '006_price_history_source' LIMIT 1"
+        "SELECT version, status, details FROM schema_migrations WHERE version = '007_price_history_rollups' LIMIT 1"
       ).first();
       if (migRow && migRow.status === 'applied' && migRow.details) {
         const parsed = JSON.parse(migRow.details);
@@ -211,7 +213,7 @@ export async function ensureDatabaseMigrations(env, opts = {}) {
             missingColumns: [],
             missingIndexes: [],
             rateLimitSchemaMode,
-            appliedMigrations: ['001_fix', '002_admin_roles', '003_legacy_columns', '004_schema_reconcile', '005_android_app_auth', '006_price_history_source']
+            appliedMigrations: ['001_fix', '002_admin_roles', '003_legacy_columns', '004_schema_reconcile', '005_android_app_auth', '006_price_history_source', '007_price_history_rollups']
           };
         }
       }
@@ -239,8 +241,10 @@ export async function ensureDatabaseMigrations(env, opts = {}) {
     'CREATE TABLE IF NOT EXISTS api_keys (key_hash TEXT PRIMARY KEY, label TEXT, active INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL DEFAULT 0)',
     'CREATE TABLE IF NOT EXISTS rate_limits (k TEXT PRIMARY KEY, count INTEGER NOT NULL DEFAULT 0, reset_at INTEGER NOT NULL DEFAULT 0)',
     'CREATE TABLE IF NOT EXISTS mail_deliveries (delivery_id TEXT PRIMARY KEY, status TEXT NOT NULL, updated_at INTEGER NOT NULL DEFAULT 0)',
-    "CREATE TABLE IF NOT EXISTS admin_roles (user_id TEXT PRIMARY KEY, email TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'secondary_admin', granted_by TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL DEFAULT 0)",
-    'CREATE TABLE IF NOT EXISTS app_auth_codes (code_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL, session_id_hash TEXT NOT NULL, token_enc TEXT NOT NULL, expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL DEFAULT 0, consumed_at INTEGER)'
+    'CREATE TABLE IF NOT EXISTS admin_roles (user_id TEXT PRIMARY KEY, email TEXT NOT NULL, role TEXT NOT NULL DEFAULT \'secondary_admin\', granted_by TEXT NOT NULL DEFAULT \'\', created_at INTEGER NOT NULL DEFAULT 0)',
+    'CREATE TABLE IF NOT EXISTS app_auth_codes (code_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL, session_id_hash TEXT NOT NULL, token_enc TEXT NOT NULL, expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL DEFAULT 0, consumed_at INTEGER)',
+    "CREATE TABLE IF NOT EXISTS price_history_hourly (asset_id TEXT NOT NULL, bucket_ts INTEGER NOT NULL, price REAL NOT NULL, open_price REAL NOT NULL DEFAULT 0, high_price REAL NOT NULL DEFAULT 0, low_price REAL NOT NULL DEFAULT 0, samples INTEGER NOT NULL DEFAULT 1, src TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (asset_id, bucket_ts, src))",
+    "CREATE TABLE IF NOT EXISTS price_history_daily (asset_id TEXT NOT NULL, day_ts INTEGER NOT NULL, price REAL NOT NULL, open_price REAL NOT NULL DEFAULT 0, high_price REAL NOT NULL DEFAULT 0, low_price REAL NOT NULL DEFAULT 0, samples INTEGER NOT NULL DEFAULT 1, src TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (asset_id, day_ts, src))"
   ];
 
   for (const sql of tableDdls) {
@@ -264,6 +268,8 @@ export async function ensureDatabaseMigrations(env, opts = {}) {
     ['kv', [['v', "TEXT NOT NULL DEFAULT ''"], ['updated_at', 'INTEGER NOT NULL DEFAULT 0']]],
     ['price_history', [['price', 'REAL NOT NULL DEFAULT 0']]],
     ['price_history_v2', [['price', 'REAL NOT NULL DEFAULT 0'], ['src', "TEXT NOT NULL DEFAULT ''"]]],
+    ['price_history_hourly', [['open_price', 'REAL NOT NULL DEFAULT 0'], ['high_price', 'REAL NOT NULL DEFAULT 0'], ['low_price', 'REAL NOT NULL DEFAULT 0'], ['samples', 'INTEGER NOT NULL DEFAULT 1'], ['src', "TEXT NOT NULL DEFAULT ''"], ['updated_at', 'INTEGER NOT NULL DEFAULT 0']]],
+    ['price_history_daily', [['open_price', 'REAL NOT NULL DEFAULT 0'], ['high_price', 'REAL NOT NULL DEFAULT 0'], ['low_price', 'REAL NOT NULL DEFAULT 0'], ['samples', 'INTEGER NOT NULL DEFAULT 1'], ['src', "TEXT NOT NULL DEFAULT ''"], ['updated_at', 'INTEGER NOT NULL DEFAULT 0']]],
     ['api_keys', [['label', 'TEXT'], ['active', 'INTEGER NOT NULL DEFAULT 1'], ['created_at', 'INTEGER NOT NULL DEFAULT 0']]],
     ['rate_limits', [['count', 'INTEGER NOT NULL DEFAULT 0'], ['reset_at', 'INTEGER NOT NULL DEFAULT 0']]],
     ['mail_deliveries', [['status', "TEXT NOT NULL DEFAULT ''"], ['updated_at', 'INTEGER NOT NULL DEFAULT 0']]],
@@ -293,6 +299,8 @@ export async function ensureDatabaseMigrations(env, opts = {}) {
 
   const indexDdls = [
     'CREATE INDEX IF NOT EXISTS idx_ph2_t ON price_history_v2(t)',
+    'CREATE INDEX IF NOT EXISTS idx_phh_bucket ON price_history_hourly(bucket_ts)',
+    'CREATE INDEX IF NOT EXISTS idx_phd_day ON price_history_daily(day_ts)',
     'CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id)',
     'CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at)',
     'CREATE INDEX IF NOT EXISTS idx_otp_expires ON otp_codes(expires_at)',
@@ -335,6 +343,11 @@ export async function ensureDatabaseMigrations(env, opts = {}) {
     })],
     ['006_price_history_source', 'Add source (src) column to price_history_v2 for domestic chart source continuity', JSON.stringify({
       file: '006_price_history_source.sql',
+      verified: isHealthy,
+      destructive: false
+    })],
+    ['007_price_history_rollups', 'Add price_history_hourly (1-year) and price_history_daily (permanent) rollup tables and indexes', JSON.stringify({
+      file: '007_price_history_rollups.sql',
       fingerprint: CURRENT_SCHEMA_FINGERPRINT,
       verified: isHealthy,
       addedColumns,
@@ -384,7 +397,7 @@ export async function getDatabaseMigrationStatus(env) {
   }
   const requiredTables = Object.keys(REQUIRED_SCHEMA_COLUMNS);
   const requiredIndexes = [
-    'idx_ph2_t', 'idx_sessions_user', 'idx_sessions_expires', 'idx_otp_expires',
+    'idx_ph2_t', 'idx_phh_bucket', 'idx_phd_day', 'idx_sessions_user', 'idx_sessions_expires', 'idx_otp_expires',
     'idx_oauth_expires', 'idx_alerts_user', 'idx_alerts_active', 'idx_rate_limits_reset',
     'idx_admin_roles_email', 'idx_app_auth_codes_expires', 'idx_app_auth_codes_user'
   ];

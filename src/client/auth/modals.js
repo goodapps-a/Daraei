@@ -583,6 +583,7 @@ function loginForm() {
     state.syncedSig = '';
     snapshots = [];
     clearTimeout(syncTimer);
+    clearAccountPollTimer();
     syncDirty = false;
     syncBlocked = false;
     syncConflict = false;

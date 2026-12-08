@@ -1815,7 +1815,8 @@ test('004_schema_reconcile.sql, ensureDatabaseMigrations, and getDatabaseMigrati
     './migrations/003_legacy_columns.sql',
     './migrations/004_schema_reconcile.sql',
     './migrations/005_android_app_auth.sql',
-    './migrations/006_price_history_source.sql'
+    './migrations/006_price_history_source.sql',
+    './migrations/007_price_history_rollups.sql'
   ];
 
   // 1. Verify no migration file contains destructive statements (DROP TABLE, DROP COLUMN, TRUNCATE, DELETE FROM)
@@ -1907,7 +1908,7 @@ test('004_schema_reconcile.sql, ensureDatabaseMigrations, and getDatabaseMigrati
   assert.equal(status.healthy, true);
   assert.deepEqual(status.missingTables, []);
   assert.deepEqual(status.missingIndexes, []);
-  assert.equal(status.migrations.length, 6);
+  assert.equal(status.migrations.length, 7);
 
   // Verify 100% of pre-existing user, holdings, alert, price history, kv, and rate_limits data was preserved
   const keptUser = legacyDb.prepare("SELECT email, name FROM users WHERE id='u_keep'").get();
@@ -1953,6 +1954,7 @@ test('migration health check detects missing columns across all tables, reports 
   const incompleteDb = new DatabaseSync(':memory:');
   incompleteDb.exec(fs.readFileSync(new URL('./migrations/004_schema_reconcile.sql', import.meta.url), 'utf8'));
   incompleteDb.exec(fs.readFileSync(new URL('./migrations/005_android_app_auth.sql', import.meta.url), 'utf8'));
+  incompleteDb.exec(fs.readFileSync(new URL('./migrations/007_price_history_rollups.sql', import.meta.url), 'utf8'));
   incompleteDb.exec(`
     DROP TABLE users;
     CREATE TABLE users (id TEXT PRIMARY KEY, email TEXT UNIQUE NOT NULL, name TEXT, created_at INTEGER NOT NULL DEFAULT 0);
@@ -4580,6 +4582,7 @@ function createClientHarness({ workerEnv, storage = new Map(), network = { offli
   let activeDetailId = null;
   const locationObj = { href: 'https://darayi.example/', pathname: '/', search: '', hash: '' };
   const putCalls = [];
+  const fetchLog = [];
 
   const syntheticAssets = [
     { id: 'usd', name: 'دلار آمریکا', en: 'US Dollar', symbol: 'USD', cat: 'currency', icon: '$', price: 85000, change: 1.2, color: '#2ea44f', currency: 'IRT' },
@@ -4596,8 +4599,9 @@ function createClientHarness({ workerEnv, storage = new Map(), network = { offli
   ];
 
   const fetchBridge = async (path, opt = {}) => {
-    if (network.offline) throw new Error('Network offline');
     const method = (opt.method || 'GET').toUpperCase();
+    fetchLog.push({ method, path: String(path) });
+    if (network.offline) throw new Error('Network offline');
     if (network.failPut && method === 'PUT' && String(path).includes('/api/me/data')) {
       return new Response(JSON.stringify({ ok: false, error: 'سرویس موقتاً در دسترس نیست' }), {
         status: 503,
@@ -4768,6 +4772,7 @@ function createClientHarness({ workerEnv, storage = new Map(), network = { offli
     featuredGrid,
     toasts,
     putCalls,
+    fetchLog,
     locationObj,
     storage,
     cookies
@@ -5209,6 +5214,278 @@ test('Scenario 5: Server disconnect during guest migration and edits preserves l
   assert.equal(srvRecovered.holdings[0].id, 'tx_off_1');
   assert.deepEqual(srvRecovered.watch, ['btc', 'usd', 'eth']);
   assert.deepEqual(srvRecovered.featured, ['btc', 'usd', 'eth']);
+});
+
+test('Scenario 6 (Stage 1): Two logged-in devices edit the same portfolio concurrently -> Device B gets 409, opens conflict modal, preserves both devices data, and Merge saves all trades', async () => {
+  __resetWorkerStateForTests();
+  const db = new DatabaseSync(':memory:');
+  db.exec(fs.readFileSync(new URL('./migrations/004_schema_reconcile.sql', import.meta.url), 'utf8'));
+  const { DB } = createSqliteD1Wrapper(db);
+  const env = { DB, APP_URL: 'https://darayi.example', AUTH_SECRET: 'test-auth-secret-key-minimum-32-chars!!' };
+
+  const email = 'two-devices@example.com';
+  const userId = 'u_two_dev_1';
+  const cookiesA = new Map();
+  const cookiesB = new Map();
+  const tokA = await createRealUserSession(db, env, cookiesA, { id: userId, email, name: 'کاربر دو دستگاهه' });
+  cookiesB.set('sid', tokA);
+
+  // Seed initial shared portfolio on server
+  await saveData(env, userId, {
+    baseRevision: 0,
+    holdings: [
+      { id: 'tx_init', assetId: 'usd', side: 'buy', qty: 100, buyPrice: 82000, fee: 0, wallet: 'اصلی', toWallet: '', date: '1404/02/01', createdAt: 1000, note: 'معامله پایه' }
+    ],
+    watch: ['usd'],
+    featured: ['usd'],
+    alerts: [],
+    settings: { theme: 'light', unit: 'toman', portfolioUnit: 'toman', homeView: 'grid', privacy: false, filter: 'all' }
+  });
+
+  const clientA = createClientHarness({ workerEnv: env, storage: new Map(), cookies: cookiesA });
+  const clientB = createClientHarness({ workerEnv: env, storage: new Map(), cookies: cookiesB });
+  await clientA.ctx.checkSession(false);
+  await clientB.ctx.checkSession(false);
+
+  const initialRev = clientA.get().remoteRevision;
+  assert.ok(initialRev > 0);
+  assert.equal(clientB.get().remoteRevision, initialRev, 'Both devices must start on the same server revision');
+
+  // Device A edits and pushes first -> succeeds and advances server revision
+  clientA.rawState().holdings.push({
+    id: 'tx_dev_a', assetId: 'gold18', side: 'buy', qty: 4, buyPrice: 6400000, fee: 0, wallet: 'اصلی', toWallet: '', date: '1404/02/02', createdAt: 2000, note: 'تغییر دستگاه اول'
+  });
+  clientA.ctx.persist();
+  const pushedA = await clientA.ctx.pushRemote();
+  assert.equal(pushedA, true, 'Device A save must succeed');
+  const revAfterA = clientA.get().remoteRevision;
+  assert.ok(revAfterA > initialRev);
+
+  // Device B (still on initialRev before 4-min pollRemote runs) makes a concurrent edit and pushes
+  clientB.rawState().holdings.push({
+    id: 'tx_dev_b', assetId: 'btc', side: 'buy', qty: 0.25, buyPrice: 94000, fee: 0, wallet: 'اصلی', toWallet: '', date: '1404/02/03', createdAt: 3000, note: 'تغییر دستگاه دوم'
+  });
+  clientB.ctx.persist();
+  const pushedB = await clientB.ctx.pushRemote();
+
+  // Device B MUST hit 409, open conflict modal, and NEVER overwrite Device A or drop Device B's data
+  assert.equal(pushedB, false, 'Device B stale push must be rejected with 409');
+  assert.equal(clientB.get().syncConflict, true, 'Device B must enter syncConflict state on 409');
+  assert.equal(clientB.modalBackdrop.classList.contains('open'), true, 'Conflict resolution modal must open on Device B');
+  assert.ok(clientB.modalTitle.textContent.includes('تضاد در همگام‌سازی'), `Expected conflict modal title, got: ${clientB.modalTitle.textContent}`);
+
+  const mergeBtn = clientB.root.querySelector('#syncMerge');
+  const srvBtn = clientB.root.querySelector('#syncUseServer');
+  const localBtn = clientB.root.querySelector('#syncUseLocal');
+  assert.ok(mergeBtn && srvBtn && localBtn, 'Conflict modal must present Merge, Use Server, and Use Local choices');
+
+  // Verify server still preserves Device A's data untouched
+  const { data: srvOnConflict } = await loadData(env, userId, true);
+  assert.deepEqual(
+    srvOnConflict.holdings.map((h) => h.id).sort(),
+    ['tx_dev_a', 'tx_init'],
+    'Newer server data from Device A must NOT be overwritten on 409'
+  );
+  // Verify Device B still preserves its own unsaved local edit
+  assert.deepEqual(
+    clientB.get().state.holdings.map((h) => h.id).sort(),
+    ['tx_dev_b', 'tx_init'],
+    'Device B local trade must NOT be auto-deleted on 409'
+  );
+
+  // User chooses Merge on Device B -> all 3 trades saved cleanly with zero data loss
+  await mergeBtn.onclick();
+  assert.equal(clientB.modalBackdrop.classList.contains('open'), false);
+  assert.equal(clientB.get().syncConflict, false);
+  assert.equal(clientB.get().syncDirty, false);
+  assert.deepEqual(
+    clientB.get().state.holdings.map((h) => h.id).sort(),
+    ['tx_dev_a', 'tx_dev_b', 'tx_init']
+  );
+
+  const { data: srvAfterMerge } = await loadData(env, userId, true);
+  assert.deepEqual(
+    srvAfterMerge.holdings.map((h) => h.id).sort(),
+    ['tx_dev_a', 'tx_dev_b', 'tx_init'],
+    'Server must contain merged trades from both devices without duplicates'
+  );
+
+  // When Device A later polls (e.g. 4-min timer or tab return), it cleanly picks up the merged state
+  await clientA.ctx.pollRemote();
+  assert.deepEqual(
+    clientA.get().state.holdings.map((h) => h.id).sort(),
+    ['tx_dev_a', 'tx_dev_b', 'tx_init']
+  );
+
+  // Sub-check: On 409, choosing "Use Server" (#syncUseServer) must apply server data (never wipe to empty!)
+  clientA.rawState().holdings.push({
+    id: 'tx_dev_a_latest', assetId: 'eur', side: 'buy', qty: 50, buyPrice: 91000, fee: 0, wallet: 'اصلی', toWallet: '', date: '1404/02/04', createdAt: 4000, note: ''
+  });
+  clientA.ctx.persist();
+  assert.equal(await clientA.ctx.pushRemote(), true);
+
+  clientB.rawState().holdings.push({
+    id: 'tx_dev_b_discard', assetId: 'sol', side: 'buy', qty: 5, buyPrice: 180, fee: 0, wallet: 'اصلی', toWallet: '', date: '1404/02/05', createdAt: 5000, note: ''
+  });
+  clientB.ctx.persist();
+  assert.equal(await clientB.ctx.pushRemote(), false);
+  const useSrvBtn = clientB.root.querySelector('#syncUseServer');
+  assert.ok(useSrvBtn);
+  assert.ok(clientB.modalBody.innerHTML.includes('استفاده از اطلاعات حساب ابری'));
+  useSrvBtn.onclick();
+  assert.deepEqual(
+    clientB.get().state.holdings.map((h) => h.id).sort(),
+    ['tx_dev_a', 'tx_dev_a_latest', 'tx_dev_b', 'tx_init'],
+    'Use Server on 409 must apply newer server data instead of wiping account empty'
+  );
+});
+
+test('Scenario 7 (Stage 1): Direct pollRemote() while syncDirty === true sends ZERO network requests and keeps unsaved local edits intact', async () => {
+  __resetWorkerStateForTests();
+  const db = new DatabaseSync(':memory:');
+  db.exec(fs.readFileSync(new URL('./migrations/004_schema_reconcile.sql', import.meta.url), 'utf8'));
+  const { DB } = createSqliteD1Wrapper(db);
+  const env = { DB, APP_URL: 'https://darayi.example', AUTH_SECRET: 'test-auth-secret-key-minimum-32-chars!!' };
+
+  const email = 'dirty-poll@example.com';
+  const userId = 'u_dirty_poll_1';
+  const cookies = new Map();
+  await createRealUserSession(db, env, cookies, { id: userId, email, name: 'کاربر در حال ویرایش' });
+
+  await saveData(env, userId, {
+    baseRevision: 0,
+    holdings: [
+      { id: 'tx_base', assetId: 'usd', side: 'buy', qty: 50, buyPrice: 80000, fee: 0, wallet: 'اصلی', toWallet: '', date: '1404/02/01', createdAt: 1000, note: '' }
+    ],
+    watch: ['usd'],
+    featured: ['usd'],
+    alerts: [],
+    settings: { theme: 'light', unit: 'toman', portfolioUnit: 'toman', homeView: 'grid', privacy: false, filter: 'all' }
+  });
+
+  const client = createClientHarness({ workerEnv: env, storage: new Map(), cookies });
+  await client.ctx.checkSession(false);
+  const revBefore = client.get().remoteRevision;
+  assert.ok(revBefore > 0);
+
+  // Simulate another device advancing server state while this client is about to edit locally
+  await saveData(env, userId, {
+    baseRevision: revBefore,
+    holdings: [
+      { id: 'tx_base', assetId: 'usd', side: 'buy', qty: 50, buyPrice: 80000, fee: 0, wallet: 'اصلی', toWallet: '', date: '1404/02/01', createdAt: 1000, note: '' },
+      { id: 'tx_remote_newer', assetId: 'eur', side: 'buy', qty: 200, buyPrice: 91000, fee: 0, wallet: 'اصلی', toWallet: '', date: '1404/02/04', createdAt: 2000, note: '' }
+    ],
+    watch: ['usd', 'eur'],
+    featured: ['usd', 'eur'],
+    alerts: [],
+    settings: { theme: 'dark', unit: 'toman', portfolioUnit: 'toman', homeView: 'grid', privacy: false, filter: 'all' }
+  });
+
+  // Local user creates an unsaved edit -> persist() marks syncDirty = true (without flushing pushRemote yet)
+  client.rawState().holdings.push({
+    id: 'tx_local_unsaved', assetId: 'sol', side: 'buy', qty: 10, buyPrice: 185, fee: 0, wallet: 'اصلی', toWallet: '', date: '1404/02/05', createdAt: 3000, note: 'تغییر محلی ذخیره‌نشده'
+  });
+  client.ctx.persist();
+  assert.equal(client.get().syncDirty, true, 'Local edit must set syncDirty = true');
+  assert.equal(client.get().state.dirty, true);
+
+  // Clear fetch log and invoke pollRemote() directly
+  client.fetchLog.length = 0;
+  await client.ctx.pollRemote();
+
+  // MUST send ZERO network requests and leave local unsaved edits completely untouched
+  assert.equal(client.fetchLog.length, 0, 'pollRemote() must send ZERO network requests while syncDirty is true');
+  assert.equal(client.get().syncDirty, true);
+  assert.equal(client.get().remoteRevision, revBefore, 'remoteRevision must remain unchanged so subsequent pushRemote detects conflict');
+  assert.deepEqual(
+    client.get().state.holdings.map((h) => h.id).sort(),
+    ['tx_base', 'tx_local_unsaved'],
+    'Unsaved local edit must remain untouched and NOT be clobbered by remote data'
+  );
+});
+
+test('Scenario 8 (Stage 1): Device B edits offline while Device A edits online -> Device B reconnects, hits 409 conflict, preserves both devices data, and merges cleanly', async () => {
+  __resetWorkerStateForTests();
+  const db = new DatabaseSync(':memory:');
+  db.exec(fs.readFileSync(new URL('./migrations/004_schema_reconcile.sql', import.meta.url), 'utf8'));
+  const { DB } = createSqliteD1Wrapper(db);
+  const env = { DB, APP_URL: 'https://darayi.example', AUTH_SECRET: 'test-auth-secret-key-minimum-32-chars!!' };
+
+  const email = 'offline-conflict@example.com';
+  const userId = 'u_offline_conf_1';
+  const cookiesA = new Map();
+  const cookiesB = new Map();
+  const tok = await createRealUserSession(db, env, cookiesA, { id: userId, email, name: 'کاربر آفلاین دو دستگاهه' });
+  cookiesB.set('sid', tok);
+
+  await saveData(env, userId, {
+    baseRevision: 0,
+    holdings: [
+      { id: 'tx_shared', assetId: 'usd', side: 'buy', qty: 100, buyPrice: 83000, fee: 0, wallet: 'اصلی', toWallet: '', date: '1404/03/01', createdAt: 1000, note: '' }
+    ],
+    watch: ['usd'],
+    featured: ['usd'],
+    alerts: [],
+    settings: { theme: 'light', unit: 'toman', portfolioUnit: 'toman', homeView: 'grid', privacy: false, filter: 'all' }
+  });
+
+  const networkA = { offline: false };
+  const networkB = { offline: false };
+  const clientA = createClientHarness({ workerEnv: env, storage: new Map(), cookies: cookiesA, network: networkA });
+  const clientB = createClientHarness({ workerEnv: env, storage: new Map(), cookies: cookiesB, network: networkB });
+  await clientA.ctx.checkSession(false);
+  await clientB.ctx.checkSession(false);
+
+  // Device B goes offline and makes local portfolio + watchlist edits
+  networkB.offline = true;
+  clientB.rawState().holdings.push({
+    id: 'tx_offline_b', assetId: 'eth', side: 'buy', qty: 2, buyPrice: 3200, fee: 0, wallet: 'اصلی', toWallet: '', date: '1404/03/02', createdAt: 2000, note: 'خرید آفلاین دستگاه دوم'
+  });
+  clientB.ctx.toggleWatch('eth');
+  clientB.ctx.persist();
+  const offlinePush = await clientB.ctx.pushRemote();
+  assert.equal(offlinePush, false, 'Push while offline must fail safely');
+  assert.equal(clientB.get().syncDirty, true, 'Offline edits must remain marked dirty');
+
+  // Meanwhile Device A (online) makes its own edits and saves to server
+  clientA.rawState().holdings.push({
+    id: 'tx_online_a', assetId: 'eur', side: 'buy', qty: 300, buyPrice: 92000, fee: 0, wallet: 'اصلی', toWallet: '', date: '1404/03/03', createdAt: 3000, note: 'خرید آنلاین دستگاه اول'
+  });
+  // toggleWatch already triggers pushRemote() synchronously when online; flush microtasks/promises and confirm server received it
+  clientA.ctx.toggleWatch('eur');
+  await new Promise((r) => setTimeout(r, 30));
+  const { data: srvAfterA } = await loadData(env, userId, true);
+  assert.deepEqual(srvAfterA.holdings.map((h) => h.id).sort(), ['tx_online_a', 'tx_shared'], 'Device A online push must succeed');
+
+  // Device B reconnects and runs pushRemote() (same path as online event listener)
+  networkB.offline = false;
+  const reconnectPushB = await clientB.ctx.pushRemote();
+  assert.equal(reconnectPushB, false, 'Reconnected Device B must receive 409 instead of overwriting Device A');
+  assert.equal(clientB.get().syncConflict, true, 'Device B must enter syncConflict state');
+  assert.equal(clientB.modalBackdrop.classList.contains('open'), true, 'Conflict modal must open on reconnect conflict');
+
+  // Confirm server data from Device A was NOT overwritten, and Device B offline edit was NOT lost
+  const { data: srvBeforeMerge } = await loadData(env, userId, true);
+  assert.deepEqual(srvBeforeMerge.holdings.map((h) => h.id).sort(), ['tx_online_a', 'tx_shared']);
+  assert.deepEqual(clientB.get().state.holdings.map((h) => h.id).sort(), ['tx_offline_b', 'tx_shared']);
+
+  // Merge resolves cleanly and preserves both devices' trades and watchlists
+  await clientB.root.querySelector('#syncMerge').onclick();
+  assert.equal(clientB.modalBackdrop.classList.contains('open'), false);
+  assert.equal(clientB.get().syncConflict, false);
+  assert.equal(clientB.get().syncDirty, false);
+
+  const { data: srvFinal } = await loadData(env, userId, true);
+  assert.deepEqual(
+    srvFinal.holdings.map((h) => h.id).sort(),
+    ['tx_offline_b', 'tx_online_a', 'tx_shared'],
+    'Merged server portfolio must preserve shared, online Device A, and offline Device B trades'
+  );
+  assert.deepEqual(
+    srvFinal.watch.slice().sort(),
+    ['eth', 'eur', 'usd'],
+    'Merged watchlist must preserve both devices additions'
+  );
 });
 
 // =========================================================================
@@ -5683,10 +5960,11 @@ test('Server-only precomputed sparklines: Cron populates DO/KV/D1, GET /api/spar
     }));
     assert.equal(unauthPost.status, 403);
 
-    // 3. Scheduled runCron builds central sparklines (D1 domestic + Wallex USDT + bounded KuCoin backfill <= 16)
+    // 3. Scheduled runCron builds central sparklines & Stage 4 precomputed USD/USDT history bundle (D1 + deduplicated Wallex <= 4 + bounded KuCoin backfill <= 16)
     const cron1 = await runCron(env);
     assert.ok(cron1.sparksSnapshotId, 'Cron must assign canonical sparksSnapshotId');
-    assert.equal(wallexHistoryCalls, 1, 'Expected initial cold USDT backfill from Wallex once');
+    assert.ok(cron1.historyBundleId, 'Cron must assign Stage 4 historyBundleId');
+    assert.ok(wallexHistoryCalls >= 1 && wallexHistoryCalls <= 4, `Expected deduplicated cold USDT backfill/bundle from Wallex (1..4), got ${wallexHistoryCalls}`);
     assert.equal(klineBackfillCalls, 16, 'Expected bounded progressive backfill <= 16 coins per Cron run');
     const callsAfterCron1 = externalFetchCalls;
 

@@ -9,6 +9,10 @@ import { hasPriceHistorySrcColumn } from '../db/migrations.js';
 
 let lastD1HistoryWriteTime = 0;
 const lastD1RecordedMap = new Map(); // asset_id -> { price, t, src }
+const prevRecordedD1TsMap = new Map(); // asset_id -> previous recorded D1 timestamp before last write
+const dirtySparksSinceMap = new Map(); // asset_id -> earliest delayed/corrected D1 timestamp not yet merged into sparks
+const dirtySparksRevMap = new Map(); // asset_id -> monotonic revision bumped on every dirty mutation
+let dirtySparksSeq = 0;
 const domesticIntradayTicks = new Map();
 
 export function getLastD1HistoryWriteTime() {
@@ -21,6 +25,128 @@ export function setLastD1HistoryWriteTime(t) {
 
 export function getLastD1RecordedMap() {
   return lastD1RecordedMap;
+}
+
+export function getPrevRecordedD1TsMap() {
+  return prevRecordedD1TsMap;
+}
+
+export function getDirtySparksSinceMap() {
+  return dirtySparksSinceMap;
+}
+
+export function getDirtySparksRevMap() {
+  return dirtySparksRevMap;
+}
+
+export function snapshotDirtySparksTokens() {
+  const out = {};
+  for (const [id, ts] of dirtySparksSinceMap.entries()) {
+    const cleanTs = Math.floor(Number(ts));
+    if (id && Number.isFinite(cleanTs) && cleanTs > 1500000000) {
+      out[id] = {
+        ts: cleanTs,
+        rev: Number(dirtySparksRevMap.get(id) || 0)
+      };
+    }
+  }
+  return out;
+}
+
+export function markSparksDirtySince(assetId, ts) {
+  const cleanTs = Math.floor(Number(ts));
+  if (!assetId || !Number.isFinite(cleanTs) || cleanTs <= 1500000000) return false;
+  const cur = dirtySparksSinceMap.get(assetId);
+  dirtySparksSinceMap.set(assetId, !cur || cleanTs < cur ? cleanTs : cur);
+  dirtySparksSeq += 1;
+  dirtySparksRevMap.set(assetId, dirtySparksSeq);
+  return true;
+}
+
+export function clearSparksDirtySince(assetIds = null) {
+  if (!assetIds) {
+    dirtySparksSinceMap.clear();
+    dirtySparksRevMap.clear();
+    return;
+  }
+  for (const id of assetIds) {
+    dirtySparksSinceMap.delete(id);
+    dirtySparksRevMap.delete(id);
+  }
+}
+
+export function clearSparksDirtySinceIfUnchanged(expectedTokens = null) {
+  if (!expectedTokens || typeof expectedTokens !== 'object') return [];
+  const cleared = [];
+  for (const [id, expected] of Object.entries(expectedTokens)) {
+    const expectedTs = Math.floor(Number(expected?.ts || 0));
+    const expectedRev = Number(expected?.rev || 0);
+    const curTs = Number(dirtySparksSinceMap.get(id) || 0);
+    const curRev = Number(dirtySparksRevMap.get(id) || 0);
+    if (expectedTs > 0 && curTs === expectedTs && curRev === expectedRev) {
+      dirtySparksSinceMap.delete(id);
+      dirtySparksRevMap.delete(id);
+      cleared.push(id);
+    }
+  }
+  return cleared;
+}
+
+export function serializeDirtySparksSinceMap() {
+  const out = {};
+  for (const [id, ts] of dirtySparksSinceMap.entries()) {
+    const cleanTs = Math.floor(Number(ts));
+    if (id && Number.isFinite(cleanTs) && cleanTs > 1500000000) {
+      out[id] = cleanTs;
+    }
+  }
+  return out;
+}
+
+export function hydrateDirtySparksSince(rawDirty) {
+  if (!rawDirty || typeof rawDirty !== 'object') return;
+  for (const [id, ts] of Object.entries(rawDirty)) {
+    const cleanTs = Math.floor(Number(ts));
+    if (!id || !Number.isFinite(cleanTs) || cleanTs <= 1500000000) continue;
+    const cur = dirtySparksSinceMap.get(id);
+    if (!cur || cleanTs < cur) {
+      dirtySparksSinceMap.set(id, cleanTs);
+      if (!dirtySparksRevMap.has(id)) {
+        dirtySparksSeq += 1;
+        dirtySparksRevMap.set(id, dirtySparksSeq);
+      }
+    }
+  }
+}
+
+export async function syncDirtySparksToCoordinator(env, dirtySinceObj) {
+  if (
+    !dirtySinceObj ||
+    typeof dirtySinceObj !== 'object' ||
+    !Object.keys(dirtySinceObj).length ||
+    !env?.PRICE_COORDINATOR ||
+    typeof env.PRICE_COORDINATOR.idFromName !== 'function' ||
+    typeof env.PRICE_COORDINATOR.get !== 'function'
+  ) {
+    return null;
+  }
+  try {
+    const doId = env.PRICE_COORDINATOR.idFromName('global-price-coordinator-v1');
+    const stub = env.PRICE_COORDINATOR.get(doId);
+    const res = await stub.fetch(
+      new Request('https://price-coordinator.internal/sparks-dirty', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ dirtySince: dirtySinceObj })
+      })
+    );
+    if (res && res.ok) {
+      try {
+        return await res.json();
+      } catch {}
+    }
+  } catch {}
+  return null;
 }
 
 export function getDomesticIntradayTicks(assetId) {
@@ -70,16 +196,20 @@ export function hydrateLastHistoryFromSnapshot(snap) {
       }
     }
   }
+  if (snap.dirtySparksSince && typeof snap.dirtySparksSince === 'object') {
+    hydrateDirtySparksSince(snap.dirtySparksSince);
+  }
 }
 
-export async function queryD1DomesticHistoryRaw(env, id, sinceTs) {
+export async function queryD1DomesticHistoryRaw(env, id, sinceTs, limit = 600) {
   if (!env || !env.DB || !id) return [];
+  const cap = Math.max(10, Math.min(2000, Math.floor(Number(limit) || 600)));
   try {
     const useSrcCol = await hasPriceHistorySrcColumn(env);
     const sql = useSrcCol
-      ? 'SELECT t, price, src FROM price_history_v2 WHERE asset_id = ? AND t >= ? ORDER BY t ASC LIMIT 600'
-      : 'SELECT t, price FROM price_history_v2 WHERE asset_id = ? AND t >= ? ORDER BY t ASC LIMIT 600';
-    const res = await env.DB.prepare(sql).bind(id, Math.floor(sinceTs)).all();
+      ? 'SELECT t, price, src FROM price_history_v2 WHERE asset_id = ? AND t >= ? ORDER BY t ASC LIMIT ?'
+      : 'SELECT t, price FROM price_history_v2 WHERE asset_id = ? AND t >= ? ORDER BY t ASC LIMIT ?';
+    const res = await env.DB.prepare(sql).bind(id, Math.floor(sinceTs), cap).all();
     return (res?.results || [])
       .filter((r) => Number(r.t) > 1500000000 && Number(r.price) > 0)
       .map((r) => {
@@ -94,13 +224,97 @@ export async function queryD1DomesticHistoryRaw(env, id, sinceTs) {
   }
 }
 
+export async function queryD1HourlyHistoryRaw(env, id, sinceTs, limit = 1500) {
+  if (!env || !env.DB || !id) return [];
+  const cap = Math.max(10, Math.min(2500, Math.floor(Number(limit) || 1500)));
+  try {
+    const res = await env.DB
+      .prepare('SELECT bucket_ts, price, src FROM price_history_hourly WHERE asset_id = ? AND bucket_ts >= ? ORDER BY bucket_ts ASC LIMIT ?')
+      .bind(id, Math.floor(sinceTs), cap)
+      .all();
+    return (res?.results || [])
+      .filter((r) => Number(r.bucket_ts) > 1500000000 && Number(r.price) > 0)
+      .map((r) => {
+        const s = normalizeHistorySourceTag(r.src);
+        return s
+          ? [Math.floor(Number(r.bucket_ts)), preservePricePrecision(r.price), s]
+          : [Math.floor(Number(r.bucket_ts)), preservePricePrecision(r.price)];
+      });
+  } catch {
+    return [];
+  }
+}
+
+export async function queryD1DailyHistoryRaw(env, id, sinceTs, limit = 1000) {
+  if (!env || !env.DB || !id) return [];
+  const cap = Math.max(10, Math.min(2500, Math.floor(Number(limit) || 1000)));
+  try {
+    const res = await env.DB
+      .prepare('SELECT day_ts, price, src FROM price_history_daily WHERE asset_id = ? AND day_ts >= ? ORDER BY day_ts ASC LIMIT ?')
+      .bind(id, Math.floor(sinceTs), cap)
+      .all();
+    return (res?.results || [])
+      .filter((r) => Number(r.day_ts) > 1500000000 && Number(r.price) > 0)
+      .map((r) => {
+        const s = normalizeHistorySourceTag(r.src);
+        return s
+          ? [Math.floor(Number(r.day_ts)), preservePricePrecision(r.price), s]
+          : [Math.floor(Number(r.day_ts)), preservePricePrecision(r.price)];
+      });
+  } catch {
+    return [];
+  }
+}
+
 export async function queryD1DomesticHistory(env, id, sinceTs, preferredSource = '') {
   const raw = await queryD1DomesticHistoryRaw(env, id, sinceTs);
   return selectConsistentIntradaySeries(raw, { preferredSource, minTs: Math.floor(sinceTs) }).points;
 }
 
+// اصلاح یا ثبت کنترل‌شده یک نقطه تاریخی خاص در D1 و علامت‌گذاری همان نقطه برای به‌روزرسانی اسنپ‌شات بدون اسکن کامل جدول
+export async function upsertD1HistoricalPoint(env, { id, t, price, src = '' } = {}) {
+  const cleanTs = Math.floor(Number(t));
+  const cleanPrice = preservePricePrecision(price);
+  if (!env || !env.DB || !id || !Number.isFinite(cleanTs) || cleanTs <= 1500000000 || !(cleanPrice > 0)) {
+    return false;
+  }
+  const srcTag = normalizeHistorySourceTag(src);
+  try {
+    const useSrcCol = await hasPriceHistorySrcColumn(env);
+    if (useSrcCol) {
+      await env.DB
+        .prepare(
+          `INSERT INTO price_history_v2 (asset_id, t, price, src) VALUES (?, ?, ?, ?)
+           ON CONFLICT(asset_id, t) DO UPDATE SET
+             price = excluded.price,
+             src = CASE WHEN excluded.src != '' THEN excluded.src ELSE price_history_v2.src END`
+        )
+        .bind(id, cleanTs, cleanPrice, srcTag)
+        .run();
+    } else {
+      await env.DB
+        .prepare(
+          `INSERT INTO price_history_v2 (asset_id, t, price) VALUES (?, ?, ?)
+           ON CONFLICT(asset_id, t) DO UPDATE SET price = excluded.price`
+        )
+        .bind(id, cleanTs, cleanPrice)
+        .run();
+    }
+    markSparksDirtySince(id, cleanTs);
+    await syncDirtySparksToCoordinator(env, { [id]: cleanTs });
+    return true;
+  } catch (e) {
+    console.error('upsertD1HistoricalPoint error:', e?.message);
+    return false;
+  }
+}
+
 export function resetD1HistoryState() {
   lastD1HistoryWriteTime = 0;
   lastD1RecordedMap.clear();
+  prevRecordedD1TsMap.clear();
+  dirtySparksSinceMap.clear();
+  dirtySparksRevMap.clear();
+  dirtySparksSeq = 0;
   domesticIntradayTicks.clear();
 }

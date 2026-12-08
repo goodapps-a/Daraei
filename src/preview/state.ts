@@ -1,6 +1,6 @@
 // Explicit Preview runtime state factory — replaces top-level mutable globals with an injectable PreviewContext
 import crypto from 'node:crypto';
-import { CORE_ASSETS, DEFAULT_SYSTEM_FEEDS, KV_SNAPSHOT_VERSION } from '../shared/market/index.js';
+import { CORE_ASSETS, DEFAULT_SYSTEM_FEEDS, KV_SNAPSHOT_VERSION, normalizeSystemFeeds } from '../shared/market/index.js';
 import {
   createMemoryRateLimiter,
   getAdminEmails,
@@ -185,7 +185,7 @@ export async function createPreviewContext(opts: CreatePreviewContextOptions): P
 
     cachedHtmlMeta: null,
 
-    systemFeeds: DEFAULT_SYSTEM_FEEDS.map((f) => ({ ...f })) as SystemFeed[],
+    systemFeeds: normalizeSystemFeeds(DEFAULT_SYSTEM_FEEDS.map((f) => ({ ...f }))) as SystemFeed[],
     systemUsers,
     claimedPrimaryAdminEmail: '',
     userStore: {},
@@ -195,7 +195,7 @@ export async function createPreviewContext(opts: CreatePreviewContextOptions): P
     revokedSessions: new Set(),
     broadcastMessage: '',
     systemAuditLogs: [
-      { id: 1, time: 'هم‌اکنون', type: 'info', msg: 'وب‌سرویس بایننس و صرافی‌ها در حالت همگام‌سازی بلادرنگ هستند.' },
+      { id: 1, time: 'هم‌اکنون', type: 'info', msg: 'فیدهای REST صرافی‌های رمزارز در چرخه بروزرسانی زمان‌بندی‌شده فعال هستند (بدون WebSocket).' },
       { id: 2, time: '۲ دقیقه قبل', type: 'success', msg: 'فید قیمت‌های داخلی (طلا و ارز) بدون خطا به‌روز شد.' },
       { id: 3, time: '۱۰ دقیقه قبل', type: 'auth', msg: 'بررسی امنیتی نشست‌ها و توکن‌های احراز هویت انجام شد.' },
       { id: 4, time: '۳۵ دقیقه قبل', type: 'system', msg: 'بررسی سلامت کش قیمت‌ها و ارتباط با دیتابیس با موفقیت انجام شد.' }

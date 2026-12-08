@@ -22,6 +22,10 @@ import {
   serializeLastHistoryMap,
   hydrateLastHistoryFromSnapshot,
   getLastD1RecordedMap,
+  getPrevRecordedD1TsMap,
+  markSparksDirtySince,
+  serializeDirtySparksSinceMap,
+  syncDirtySparksToCoordinator,
   getLastD1HistoryWriteTime,
   setLastD1HistoryWriteTime
 } from './d1-history.js';
@@ -43,6 +47,9 @@ let inMemoryCoordinatorReadAt = 0;
 let inMemorySparks = null;
 let inMemorySparksLoadedAt = 0;
 let inMemorySparksCoordReadAt = 0;
+let inMemorySparksCooldowns = null;
+let inMemorySparksDirtySince = null;
+let inMemorySparksDirtyRev = null;
 let lastSparksKvWriteTime = 0;
 let lastSparksKvSig = '';
 let inMemoryKvLoaded = false;
@@ -64,6 +71,23 @@ export function getIsolateSparksSnapshot() {
   return inMemorySparks;
 }
 
+export function getIsolateSparksCooldowns() {
+  return inMemorySparksCooldowns;
+}
+
+export function getIsolateSparksDirtySince() {
+  return inMemorySparksDirtySince;
+}
+
+export function getIsolateSparksDirtyRev() {
+  return inMemorySparksDirtyRev;
+}
+
+export function syncIsolateSparksDirtyState(dirtySince = null, dirtyRev = null) {
+  inMemorySparksDirtySince = dirtySince && typeof dirtySince === 'object' ? { ...dirtySince } : {};
+  inMemorySparksDirtyRev = dirtyRev && typeof dirtyRev === 'object' ? { ...dirtyRev } : {};
+}
+
 export function clearSnapshotsState() {
   inMemoryPrices = null;
   inMemoryPricesTime = 0;
@@ -72,6 +96,9 @@ export function clearSnapshotsState() {
   inMemorySparks = null;
   inMemorySparksLoadedAt = 0;
   inMemorySparksCoordReadAt = 0;
+  inMemorySparksCooldowns = null;
+  inMemorySparksDirtySince = null;
+  inMemorySparksDirtyRev = null;
   lastSparksKvWriteTime = 0;
   lastSparksKvSig = '';
   inMemoryKvLoaded = false;
@@ -209,6 +236,7 @@ export async function writePricesKvSnapshot(env, data, forceWrite = false) {
     return false;
   }
   try {
+    const dirtySparksSince = serializeDirtySparksSinceMap();
     const payload = {
       version: KV_SNAPSHOT_VERSION,
       snapshotId: normalized.snapshotId,
@@ -217,7 +245,8 @@ export async function writePricesKvSnapshot(env, data, forceWrite = false) {
       checkedAt: normalized.checkedAt || now,
       items: data.items,
       feeds: data.feeds || {},
-      lastHistory
+      lastHistory,
+      ...(Object.keys(dirtySparksSince).length > 0 ? { dirtySparksSince } : {})
     };
     await env.PRICES_KV.put(KV_SNAPSHOT_KEY, JSON.stringify(payload));
     lastKvWriteTime = now;
@@ -236,8 +265,18 @@ export function computeSparksSignature(sparks) {
   for (const k of keys) {
     const pts = sparks[k]?.p;
     if (!Array.isArray(pts) || !pts.length) continue;
+    let h = 2166136261;
+    for (let i = 0; i < pts.length; i++) {
+      const pt = pts[i];
+      const ts = Number(pt?.[0]) || 0;
+      const val = Number(pt?.[1]) || 0;
+      h ^= ts & 0xffffffff;
+      h = Math.imul(h, 16777619) >>> 0;
+      h ^= Math.round(val * 100) & 0xffffffff;
+      h = Math.imul(h, 16777619) >>> 0;
+    }
     const last = pts[pts.length - 1];
-    parts.push(`${k}:${sparks[k]?.r || '1D'}:${pts.length}:${last[0]}:${last[1]}`);
+    parts.push(`${k}:${sparks[k]?.r || '1D'}:${pts.length}:${last[0]}:${last[1]}:${h.toString(36)}`);
   }
   return parts.join('|');
 }
@@ -312,6 +351,15 @@ export const getSparks = async (env, opts = {}) => {
       const coordRes = await stub.fetch(new Request('https://price-coordinator.internal/sparks', { method: 'GET' }));
       if (coordRes && coordRes.ok) {
         const body = await coordRes.json();
+        if (body && body.cooldowns && typeof body.cooldowns === 'object') {
+          inMemorySparksCooldowns = body.cooldowns;
+        }
+        if (body && body.dirtySince && typeof body.dirtySince === 'object') {
+          inMemorySparksDirtySince = body.dirtySince;
+        }
+        if (body && body.dirtyRev && typeof body.dirtyRev === 'object') {
+          inMemorySparksDirtyRev = body.dirtyRev;
+        }
         if (body && body.snapshot && body.snapshot.sparks && Object.keys(body.snapshot.sparks).length > 0) {
           syncIsolateSparks(body.snapshot);
           return inMemorySparks;
@@ -711,6 +759,12 @@ export async function recordD1DomesticHistory(env, items, now = nowS(), forceCro
       // هرگز قیمت قدیمی یا بدون تغییر را با زمان فعلی (now) ثبت نکن؛ زمان معتبر منبع یا t واقعی داده حفظ می‌شود
       const effectiveTs = srcTs > 0 ? srcTs : itemT > 0 ? itemT : now;
       const prev = lastD1RecordedMap.get(id);
+      const prevSrc = normalizeHistorySourceTag(prev?.src);
+      const sameSource = Boolean(prev && ((srcTag && prevSrc && srcTag === prevSrc) || (!srcTag && !prevSrc)));
+      // جلوگیری از عقب رفتن آخرین زمان ثبت‌شده و داده‌های زنده هنگام دریافت داده قدیمی‌تر از همان منبع
+      if (prev && sameSource && effectiveTs < prev.t) {
+        continue;
+      }
       const priceChanged = !prev || prev.price !== price;
       const sourceChanged = Boolean(prev && srcTag && prev.src && prev.src !== srcTag && effectiveTs > prev.t);
       const hasNewerTimestampHeartbeat = Boolean(
@@ -722,6 +776,7 @@ export async function recordD1DomesticHistory(env, items, now = nowS(), forceCro
     }
 
     const stmts = [];
+    let batchRes = [];
     if (pendingRecorded.length > 0) {
       if (useSrcCol === null) useSrcCol = await hasPriceHistorySrcColumn(env);
       for (const rec of pendingRecorded) {
@@ -739,14 +794,40 @@ export async function recordD1DomesticHistory(env, items, now = nowS(), forceCro
           );
         }
       }
-      await env.DB.batch(stmts);
+      batchRes = await env.DB.batch(stmts);
     }
 
-    for (const rec of pendingRecorded) {
-      lastD1RecordedMap.set(rec.id, { price: rec.price, t: rec.t, src: rec.src });
+    const prevRecordedD1TsMap = getPrevRecordedD1TsMap();
+    const newlyDirty = {};
+    for (let i = 0; i < pendingRecorded.length; i++) {
+      const rec = pendingRecorded[i];
+      const res = Array.isArray(batchRes) ? batchRes[i] : null;
+      const inserted = !res || !res.meta || res.meta.changes === undefined || Number(res.meta.changes) > 0;
+      const prevEntry = lastD1RecordedMap.get(rec.id);
+      if (prevEntry && prevEntry.t > 0) {
+        if (rec.t > prevEntry.t) {
+          prevRecordedD1TsMap.set(rec.id, prevEntry.t);
+          lastD1RecordedMap.set(rec.id, { price: rec.price, t: rec.t, src: rec.src });
+        } else if (inserted) {
+          // هرگز lastD1RecordedMap را به عقب برنگردان؛ فقط این دارایی را برای بازیابی نقطه دیرهنگام علامت‌گذاری کن
+          markSparksDirtySince(rec.id, rec.t);
+          if (!newlyDirty[rec.id] || rec.t < newlyDirty[rec.id]) {
+            newlyDirty[rec.id] = rec.t;
+          }
+        }
+      } else {
+        lastD1RecordedMap.set(rec.id, { price: rec.price, t: rec.t, src: rec.src });
+      }
+    }
+    if (Object.keys(newlyDirty).length > 0) {
+      await syncDirtySparksToCoordinator(env, newlyDirty);
     }
     if (inMemoryPrices && (pendingRecorded.length > 0 || missingIds.length > 0)) {
       inMemoryPrices.lastHistory = serializeLastHistoryMap(inMemoryPrices.lastHistory);
+      const dirtySparksSince = serializeDirtySparksSinceMap();
+      if (Object.keys(dirtySparksSince).length > 0) {
+        inMemoryPrices.dirtySparksSince = dirtySparksSince;
+      }
     }
     return stmts.length;
   } catch (e) {

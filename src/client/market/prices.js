@@ -125,11 +125,172 @@ function loadPriceCache(){
     return applyPrices(items);
   }catch{return null}
 }
+const PRICE_CRON_INTERVAL_S = 300;
+const PRICE_POLL_JITTER_MIN_MS = 8000;
+const PRICE_POLL_JITTER_MAX_MS = 24000;
+const PRICE_POLL_MIN_DELAY_MS = 15000;
+const PRICE_POLL_MAX_DELAY_MS = 330000;
+const PRICE_STALE_BACKOFF_MS = [45000, 90000, 180000, 300000];
+const PRICE_ERROR_BACKOFF_MS = [15000, 30000, 60000, 120000, 300000];
+const PRICE_STALE_RESUME_MIN_GAP_MS = 45000;
+const PRICE_ERROR_RESUME_MIN_GAP_MS = 10000;
+
 let lastPriceFetchTime = 0, hasFreshPricesLoaded = false, serverConnected = null, lastServerReceiveTime = 0, consecutivePriceFails = 0;
 let lastServerSnapshotId = null, lastServerSnapshotSeq = 0, serverSnapshotStatus = 'empty', serverSnapshotStale = false, serverSnapshotUpdatedAt = 0;
+let serverSnapshotCheckedAt = 0, nextPriceDueAtMs = 0, stalePollAttempts = 0, pricePollTimer = 0;
 let sparksJob = null, lastSparksSnapshotId = null, lastSparksLoadedAt = 0, serverSparksMap = null;
 let serverSparksStatus = 'empty', serverSparksUnavailable = false, serverSparksStale = false, serverSparksLoadedOnce = false;
 let sparksRetryTimer = 0, sparksRetryCount = 0;
+
+function computePollJitterMs(minMs, maxMs, randFn = Math.random) {
+  const r = typeof randFn === 'function' ? Number(randFn()) : Math.random();
+  const clamped = Number.isFinite(r) ? Math.min(1, Math.max(0, r)) : 0.5;
+  return Math.round(minMs + clamped * Math.max(0, maxMs - minMs));
+}
+
+function computeNextPricePollDelayMs({
+  nowMs = Date.now(),
+  checkedAtSec = 0,
+  updatedAtSec = 0,
+  ageSec = null,
+  stale = false,
+  unavailable = false,
+  failed = false,
+  hasFreshPrices = false,
+  consecutiveFails = 0,
+  staleAttempts = 0,
+  manual = false,
+  randFn = Math.random
+} = {}) {
+  if (failed) {
+    const fails = Math.max(1, Math.floor(Number(consecutiveFails) || 1));
+    if (!hasFreshPrices && fails === 1 && !manual) {
+      return 3000;
+    }
+    const base = PRICE_ERROR_BACKOFF_MS[Math.min(fails - 1, PRICE_ERROR_BACKOFF_MS.length - 1)];
+    return base + computePollJitterMs(3000, 11000, randFn);
+  }
+
+  const effectiveAgeSec = (ageSec !== null && ageSec !== undefined && Number.isFinite(Number(ageSec)) && Number(ageSec) >= 0)
+    ? Number(ageSec)
+    : (() => {
+        const snapSec = Number(checkedAtSec) > 0 ? Number(checkedAtSec) : Number(updatedAtSec);
+        if (!(snapSec > 0)) return null;
+        return Math.max(0, Math.floor(nowMs / 1000) - snapSec);
+      })();
+
+  if (unavailable || stale || effectiveAgeSec === null || effectiveAgeSec >= PRICE_CRON_INTERVAL_S) {
+    const step = Math.max(1, Math.floor(Number(staleAttempts) || 1));
+    const base = PRICE_STALE_BACKOFF_MS[Math.min(step - 1, PRICE_STALE_BACKOFF_MS.length - 1)];
+    return base + computePollJitterMs(3000, 11000, randFn);
+  }
+
+  const remainingMs = Math.max(0, (PRICE_CRON_INTERVAL_S - effectiveAgeSec) * 1000);
+  const jitterMs = computePollJitterMs(PRICE_POLL_JITTER_MIN_MS, PRICE_POLL_JITTER_MAX_MS, randFn);
+  return Math.min(PRICE_POLL_MAX_DELAY_MS, Math.max(PRICE_POLL_MIN_DELAY_MS, remainingMs + jitterMs));
+}
+
+function shouldFetchPricesOnResume({
+  nowMs = Date.now(),
+  nextDueAtMs = nextPriceDueAtMs,
+  lastFetchAtMs = lastPriceFetchTime,
+  hasFreshPrices = hasFreshPricesLoaded,
+  connected = serverConnected,
+  stale = serverSnapshotStale
+} = {}) {
+  const sinceLastFetch = lastFetchAtMs > 0 ? Math.max(0, nowMs - lastFetchAtMs) : Infinity;
+  if (!hasFreshPrices || connected === false) {
+    return sinceLastFetch >= PRICE_ERROR_RESUME_MIN_GAP_MS;
+  }
+  if (stale) {
+    return sinceLastFetch >= PRICE_STALE_RESUME_MIN_GAP_MS;
+  }
+  if (nextDueAtMs > 0) {
+    return nowMs >= nextDueAtMs;
+  }
+  return sinceLastFetch >= PRICE_CRON_INTERVAL_S * 1000;
+}
+
+function clearPricePollTimer() {
+  if (pricePollTimer) {
+    clearTimeout(pricePollTimer);
+    pricePollTimer = 0;
+  }
+}
+
+function scheduleNextPricePoll(delayMs = null) {
+  clearPricePollTimer();
+  if (typeof document !== 'undefined' && document.hidden) return 0;
+  const nowMs = Date.now();
+  let waitMs = Number(delayMs);
+  if (!Number.isFinite(waitMs) || waitMs <= 0) {
+    if (nextPriceDueAtMs > nowMs) {
+      waitMs = nextPriceDueAtMs - nowMs;
+    } else {
+      waitMs = computeNextPricePollDelayMs({
+        nowMs,
+        checkedAtSec: serverSnapshotCheckedAt,
+        updatedAtSec: serverSnapshotUpdatedAt,
+        stale: serverSnapshotStale,
+        unavailable: serverSnapshotStatus === 'empty',
+        failed: consecutivePriceFails > 0,
+        hasFreshPrices: hasFreshPricesLoaded,
+        consecutiveFails: consecutivePriceFails,
+        staleAttempts: Math.max(1, stalePollAttempts)
+      });
+    }
+  }
+  waitMs = Math.min(PRICE_POLL_MAX_DELAY_MS, Math.max(3000, Math.round(waitMs)));
+  nextPriceDueAtMs = nowMs + waitMs;
+  pricePollTimer = setTimeout(() => {
+    pricePollTimer = 0;
+    if (typeof document !== 'undefined' && document.hidden) return;
+    loadPrices(false);
+  }, waitMs);
+  return waitMs;
+}
+
+function onPriceFetchSuccess(j, snapshotChanged, fetchNowMs) {
+  const checkedAtSec = Number(j?.checkedAt || j?.updatedAt || 0);
+  const updatedAtSec = Number(j?.updatedAt || j?.checkedAt || 0);
+  const hasExplicitAge = j && j.ageSec !== null && j.ageSec !== undefined && Number.isFinite(Number(j.ageSec)) && Number(j.ageSec) >= 0;
+  const ageSec = hasExplicitAge ? Number(j.ageSec) : null;
+  serverSnapshotCheckedAt = checkedAtSec;
+  const isOverdue = Boolean(j?.unavailable || j?.stale || (ageSec !== null && ageSec >= PRICE_CRON_INTERVAL_S));
+  if (!isOverdue) {
+    stalePollAttempts = 0;
+  } else if (snapshotChanged && !j?.unavailable && !j?.stale) {
+    stalePollAttempts = 0;
+  } else {
+    stalePollAttempts = Math.min(stalePollAttempts + 1, PRICE_STALE_BACKOFF_MS.length);
+  }
+  const delayMs = computeNextPricePollDelayMs({
+    nowMs: fetchNowMs,
+    checkedAtSec,
+    updatedAtSec,
+    ageSec,
+    stale: Boolean(j?.stale),
+    unavailable: Boolean(j?.unavailable),
+    failed: false,
+    hasFreshPrices: hasFreshPricesLoaded,
+    staleAttempts: stalePollAttempts
+  });
+  nextPriceDueAtMs = fetchNowMs + delayMs;
+  scheduleNextPricePoll(delayMs);
+}
+
+function onPriceFetchFailure(manual = false) {
+  const delayMs = computeNextPricePollDelayMs({
+    nowMs: Date.now(),
+    failed: true,
+    hasFreshPrices: hasFreshPricesLoaded,
+    consecutiveFails: consecutivePriceFails,
+    manual
+  });
+  nextPriceDueAtMs = Date.now() + delayMs;
+  scheduleNextPricePoll(delayMs);
+}
+
 function isConnectionFreshForSmartRefresh() {
   if (navigator.onLine === false || !hasFreshPricesLoaded || serverConnected === false) return false;
   const now = Date.now();
@@ -139,7 +300,7 @@ function isConnectionFreshForSmartRefresh() {
 async function loadPrices(manual=false){if(priceJob)return priceJob;priceJob=(async()=>{try{const j=await api('/api/prices',{cache:'no-cache',signal:AbortSignal.timeout(30000)});lastPriceFetchTime=Date.now();lastServerReceiveTime=Date.now();consecutivePriceFails=0;serverConnected=true;const prevSnapId=lastServerSnapshotId;const nextSnapId=j.snapshotId||null;const nextSparksSnapId=j.sparksSnapshotId||null;lastServerSnapshotId=nextSnapId;lastServerSnapshotSeq=Number(j.snapshotSeq)||0;serverSnapshotStatus=j.snapshotStatus||(j.unavailable?'empty':(j.stale?'stale':'fresh'));serverSnapshotStale=Boolean(j.stale);serverSnapshotUpdatedAt=Number(j.updatedAt||j.checkedAt||0);const r0=applyPrices(j.items||{});let n=r0.n,added=r0.added,sig=r0.sig;const snapshotChanged=Boolean(nextSnapId&&nextSnapId!==prevSnapId);const hasServerSparks=Boolean(serverSparksMap&&Object.keys(serverSparksMap).length>0);const prevFreshLoaded=hasFreshPricesLoaded;const needsSparkSync=added>0||snapshotChanged||sig!==lastPriceSig||manual||!prevFreshLoaded;if(n){savePriceCache(j.items);if(hasServerSparks&&needsSparkSync){applyServerSparks(serverSparksMap,{onlyMissing:false,skipHydrate:true});}hasFreshPricesLoaded=true;if(added)loadCryptoIconsOnce(false);}
 const missingServerSparks=!hasServerSparks||serverSparksUnavailable||hasMissingVisibleSparks();
 if((nextSparksSnapId&&nextSparksSnapId!==lastSparksSnapshotId)||(missingServerSparks&&!sparksJob)){loadSparks(true);}
-state.lastSync=serverSnapshotUpdatedAt?new Date(serverSnapshotUpdatedAt*1000).toISOString():state.lastSync;window.feedStatus=j.feeds||{};evaluateAlerts();if(added){renderAll();}else if(snapshotChanged||sig!==lastPriceSig||manual){softRender();if($('#portfolio')?.classList.contains('active'))renderPortfolio();}lastPriceSig=sig;snapshot();updateTrust();if(!splashPending&&!statusIntroTriggered)triggerServerStatusIntro();hydrateSparks(needsSparkSync);if(manual){if(j.unavailable||!n)toast('هنوز اسنپ‌شات قیمتی از سرور منتشر نشده است.');else if(j.stale)toast('آخرین قیمت‌های ذخیره‌شده سرور دریافت شدند (دادهٔ قدیمی).');else toast('آخرین قیمت‌های منتشرشده سرور دریافت شدند.');}return n>0}catch(e){consecutivePriceFails++;const recentHttp=Boolean(lastServerReceiveTime>0&&Date.now()-lastServerReceiveTime<45000);if(navigator.onLine===false){serverConnected=false;}else if(serverConnected===true){if(consecutivePriceFails>=3&&!recentHttp){serverConnected=false;}else if(consecutivePriceFails===1&&!manual){setTimeout(()=>{if(!document.hidden)loadPrices(false);},2500);}}else{if(consecutivePriceFails>=2||manual){serverConnected=false;}else{setTimeout(()=>{if(!document.hidden)loadPrices(false);},2000);}}if($('#syncStatus'))$('#syncStatus').textContent='دریافت ناموفق؛ '+(e.message==='no_api'?'سایت باید روی Worker باز شود.':e.message);updateTrust();if(!splashPending&&!statusIntroTriggered&&serverConnected!==null)triggerServerStatusIntro();hydrateSparks();if(manual)toast('قیمت تازه دریافت نشد؛ آخرین داده با زمان خودش نمایش داده می‌شود.');return false}finally{priceJob=null}})();return priceJob;}
+state.lastSync=serverSnapshotUpdatedAt?new Date(serverSnapshotUpdatedAt*1000).toISOString():state.lastSync;window.feedStatus=j.feeds||{};evaluateAlerts();if(added){renderAll();}else if(snapshotChanged||sig!==lastPriceSig||manual){softRender();if($('#portfolio')?.classList.contains('active'))renderPortfolio();}lastPriceSig=sig;snapshot();updateTrust();if(!splashPending&&!statusIntroTriggered)triggerServerStatusIntro();hydrateSparks(needsSparkSync);if(typeof onPriceFetchSuccess==='function')onPriceFetchSuccess(j,snapshotChanged,lastPriceFetchTime);if(manual){if(j.unavailable||!n)toast('هنوز اسنپ‌شات قیمتی از سرور منتشر نشده است.');else if(j.stale)toast('آخرین قیمت‌های ذخیره‌شده سرور دریافت شدند (دادهٔ قدیمی).');else toast('آخرین قیمت‌های منتشرشده سرور دریافت شدند.');}return n>0}catch(e){consecutivePriceFails++;const recentHttp=Boolean(lastServerReceiveTime>0&&Date.now()-lastServerReceiveTime<45000);if(navigator.onLine===false){serverConnected=false;}else if(serverConnected===true){if(consecutivePriceFails>=3&&!recentHttp){serverConnected=false;}}else{if(consecutivePriceFails>=2||manual){serverConnected=false;}}if(typeof onPriceFetchFailure==='function'){onPriceFetchFailure(manual);}else if(navigator.onLine!==false&&!manual&&consecutivePriceFails===1){setTimeout(()=>{if(!document.hidden)loadPrices(false);},2500);}if($('#syncStatus'))$('#syncStatus').textContent='دریافت ناموفق؛ '+(e.message==='no_api'?'سایت باید روی Worker باز شود.':e.message);updateTrust();if(!splashPending&&!statusIntroTriggered&&serverConnected!==null)triggerServerStatusIntro();hydrateSparks();if(manual)toast('قیمت تازه دریافت نشد؛ آخرین داده با زمان خودش نمایش داده می‌شود.');return false}finally{priceJob=null}})();return priceJob;}
 let syncCryptoActive = false;
 async function syncCrypto(){
   const buttons=[$('#syncNow'),$('#refreshBtn')].filter(Boolean);

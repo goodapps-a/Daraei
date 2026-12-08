@@ -2,7 +2,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type express from 'express';
-import { KV_SNAPSHOT_VERSION, isTehranMarketOpen } from '../../shared/market/index.js';
+import {
+  KV_SNAPSHOT_VERSION,
+  UNSUPPORTED_WS_STATUS_REASON,
+  formatFeed,
+  isTehranMarketOpen,
+  isWebSocketFeed
+} from '../../shared/market/index.js';
 import {
   cleanEmail,
   isEmail,
@@ -25,11 +31,7 @@ import { transferPreviewUserAssets } from '../services/user-data.ts';
 import { updateAllPrices } from '../market/refresh.ts';
 import type { PreviewContext, StoredUser, SystemFeed } from '../types.ts';
 
-const formatFeedResponse = (f: SystemFeed) => ({
-  ...f,
-  active: f.status === 'active',
-  protocol: f.type
-});
+const formatFeedResponse = (f: SystemFeed) => formatFeed(f);
 
 export function registerAdminRoutes(app: express.Express, ctx: PreviewContext) {
   const normalizeServerFeeds = () => {
@@ -115,7 +117,10 @@ export function registerAdminRoutes(app: express.Express, ctx: PreviewContext) {
     const type = req.body?.type || req.body?.protocol || 'crypto';
     if (!name || !url) return res.status(400).json({ error: 'نام و آدرس ایندپوینت الزامی است.' });
     if (!isSafePublicUrl(String(url))) {
-      return res.status(400).json({ error: 'فقط آدرس‌های عمومی و امن (https:// یا wss://) مجاز هستند.' });
+      return res.status(400).json({ error: 'فقط آدرس‌های عمومی و امن (https://) مجاز هستند.' });
+    }
+    if (isWebSocketFeed({ url: String(url), type })) {
+      return res.status(400).json({ error: 'اتصال WebSocket در نسخه فعلی پشتیبانی نمی‌شود؛ لطفاً یک آدرس https:// معتبر وارد کنید.' });
     }
     normalizeServerFeeds();
     const maxPriority = ctx.systemFeeds.reduce((max, f) => Math.max(max, f.priority), 0);
@@ -123,7 +128,7 @@ export function registerAdminRoutes(app: express.Express, ctx: PreviewContext) {
       id: 'f_' + Date.now(),
       name: String(name).trim().slice(0, 80),
       url: String(url).trim().slice(0, 300),
-      type: ['crypto', 'domestic', 'tether', 'websocket'].includes(type) ? type : 'crypto',
+      type: ['crypto', 'domestic', 'tether'].includes(type) ? type : 'crypto',
       status: 'active',
       pingMs: 0,
       reliability: '100%',
@@ -145,6 +150,9 @@ export function registerAdminRoutes(app: express.Express, ctx: PreviewContext) {
     normalizeServerFeeds();
     const f = ctx.systemFeeds.find((x) => x.id === req.params.id);
     if (!f) return res.status(404).json({ error: 'فید یافت نشد.' });
+    if (isWebSocketFeed(f)) {
+      return res.status(400).json({ ok: false, unsupported: true, error: UNSUPPORTED_WS_STATUS_REASON });
+    }
     f.status = f.status === 'active' ? 'inactive' : 'active';
     ctx.lastFetchTime = 0;
     if (ctx.cachedPrices) ctx.cachedPrices.checkedAt = 0;
@@ -214,6 +222,21 @@ export function registerAdminRoutes(app: express.Express, ctx: PreviewContext) {
   app.post('/api/admin/feeds/:id/test', async (req, res) => {
     const f = ctx.systemFeeds.find((x) => x.id === req.params.id);
     if (!f) return res.status(404).json({ error: 'فید یافت نشد.' });
+    if (isWebSocketFeed(f)) {
+      f.status = 'inactive';
+      f.pingMs = null;
+      f.supported = false;
+      f.reliability = 'غیرفعال';
+      f.statusReason = UNSUPPORTED_WS_STATUS_REASON;
+      return res.json({
+        ok: false,
+        unsupported: true,
+        pingMs: null,
+        timerLimited: false,
+        httpStatus: 0,
+        error: UNSUPPORTED_WS_STATUS_REASON
+      });
+    }
     if (!isSafePublicUrl(f.url)) {
       return res.status(400).json({ error: 'آدرس فید نامعتبر یا غیرمجاز است.' });
     }
@@ -268,11 +291,6 @@ export function registerAdminRoutes(app: express.Express, ctx: PreviewContext) {
         const r = await pingUrlSafe(f.url);
         ok = r.ok;
         status = r.status;
-      } else if (f.url.startsWith('wss://')) {
-        const probeHttps = 'https://' + new URL(f.url).host + '/';
-        const r = await pingUrlSafe(probeHttps);
-        status = r.status > 0 ? r.status : 101;
-        ok = r.status > 0 && r.status < 500;
       }
     } catch {
       ok = false;

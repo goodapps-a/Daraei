@@ -114,7 +114,34 @@ setTimeout(() => { if (!splashPending && !statusIntroTriggered) triggerServerSta
 
 
 
-checkSession();api('/api/auth/config').then(j=>{window.authConfig=j}).catch(()=>{});setInterval(()=>{if(document.hidden)return;loadPrices();},30000);setInterval(()=>{if(document.hidden)return;pollRemote();},45000);setInterval(()=>{if(!document.hidden){updateTrust();snapshot();}},30000);addEventListener('online',()=>{updateTrust();if(needsAfterLoginRetry){afterLogin();}else{pushRemote();}loadPrices();});addEventListener('offline',()=>{serverConnected=false;updateTrust();});document.addEventListener('visibilitychange',()=>{if(!document.hidden){if(Date.now()-lastPriceFetchTime>=20000)loadPrices();if(needsAfterLoginRetry){afterLogin();}else if(Date.now()-lastPollAt>=15000){pollRemote();}}});
+checkSession();
+api('/api/auth/config').then(j=>{window.authConfig=j}).catch(()=>{});
+// زمان‌بندی هوشمند دریافت قیمت‌ها و همگام‌سازی حساب (بدون پولینگ ۳۰ یا ۴۵ ثانیه‌ای اضافه)
+setInterval(()=>{if(!document.hidden){updateTrust();snapshot();}},30000);
+addEventListener('online',()=>{
+  updateTrust();
+  if(needsAfterLoginRetry){afterLogin();}else{pushRemote();}
+  if(serverConnected===false||shouldFetchPricesOnResume()){loadPrices();}else{scheduleNextPricePoll();}
+  if(!needsAfterLoginRetry&&shouldPollRemoteOnResume()){pollRemote();}else{scheduleNextAccountPoll();}
+});
+addEventListener('offline',()=>{
+  serverConnected=false;
+  clearPricePollTimer();
+  clearAccountPollTimer();
+  updateTrust();
+});
+document.addEventListener('visibilitychange',()=>{
+  if(document.hidden){
+    clearPricePollTimer();
+    clearAccountPollTimer();
+    return;
+  }
+  updateTrust();
+  if(shouldFetchPricesOnResume()){loadPrices();}else{scheduleNextPricePoll();}
+  if(needsAfterLoginRetry){afterLogin();}
+  else if(shouldPollRemoteOnResume()){pollRemote();}
+  else{scheduleNextAccountPoll();}
+});
 (function setupBackButtonGuard(){
   const armOnce = () => {
     ensureBackGuard();

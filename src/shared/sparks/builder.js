@@ -133,7 +133,7 @@ export async function buildSparksSnapshot({
         if (rangeUsed === '1D' && merged[0][0] > nowSec - SPARK_WINDOW_SEC + 7200 && curPrice > 0 && !skipSparksBackfill && canAttemptBackfill(`dom:${id}`, nowSec)) {
           sparseDomIds.push(id);
         }
-      } else if (curPrice > 0 && !skipSparksBackfill) {
+      } else if (curPrice > 0 && !skipSparksBackfill && canAttemptBackfill(`dom:${id}`, nowSec)) {
         sparseDomIds.push(id);
       }
     } else if (Array.isArray(nextSparks[id]?.p) && nextSparks[id].p.length >= 2) {
@@ -156,10 +156,10 @@ export async function buildSparksSnapshot({
         if ((nextSparks[id].r === '1D') && merged[0][0] > nowSec - SPARK_WINDOW_SEC + 7200 && curPrice > 0 && !skipSparksBackfill && canAttemptBackfill(`dom:${id}`, nowSec)) {
           sparseDomIds.push(id);
         }
-      } else if (curPrice > 0 && !skipSparksBackfill) {
+      } else if (curPrice > 0 && !skipSparksBackfill && canAttemptBackfill(`dom:${id}`, nowSec)) {
         sparseDomIds.push(id);
       }
-    } else if (curPrice > 0 && !skipSparksBackfill) {
+    } else if (curPrice > 0 && !skipSparksBackfill && canAttemptBackfill(`dom:${id}`, nowSec)) {
       sparseDomIds.push(id);
     }
   }
@@ -227,7 +227,8 @@ export async function buildSparksSnapshot({
       ? (d1Consistent.canonicalSource || usdtLiveSrc)
       : (normalizeHistorySourceTag(nextSparks.usdt?.u) || usdtLiveSrc);
 
-    if (usdtPts.length < 6 && !skipSparksBackfill && typeof adapters.fetchUsdt1DWallex === 'function') {
+    if (usdtPts.length < 6 && !skipSparksBackfill && canAttemptBackfill('usdt', nowSec) && typeof adapters.fetchUsdt1DWallex === 'function') {
+      let usdtFilled = false;
       try {
         const wPts = await adapters.fetchUsdt1DWallex(usdtPrice);
         if (Array.isArray(wPts) && wPts.length >= 2) {
@@ -237,8 +238,10 @@ export async function buildSparksSnapshot({
             : downsampleSparkPoints(wPts, SPARK_MAX_POINTS);
           usdtSrc = 'wallex';
           usdtUpSrc = 'wallex';
+          usdtFilled = true;
         }
       } catch {}
+      onBackfillResult('usdt', usdtFilled, nowSec);
     }
     if (usdtPts.length >= 2) {
       nextSparks.usdt = {

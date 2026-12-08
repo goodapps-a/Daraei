@@ -245,3 +245,243 @@ test('client-modules: offline flags, PWA manifest icons, SW precache paths, and 
     fs.rmSync(tmpB, { recursive: true, force: true });
   }
 });
+
+test('client-modules (Stage 1): snapshot-based price polling, bounded backoff, visibility-resume guards, and 4-minute account sync', async () => {
+  const vm = await import('node:vm');
+  const pricesSrc = fs.readFileSync(path.join(ROOT_DIR, 'src/client/market/prices.js'), 'utf8');
+  const syncSrc = fs.readFileSync(path.join(ROOT_DIR, 'src/client/auth/sync.js'), 'utf8');
+  const bootstrapSrc = fs.readFileSync(path.join(ROOT_DIR, 'src/client/app/bootstrap.js'), 'utf8');
+
+  // 1. Fixed 30s price polling and 45s pollRemote intervals must no longer exist in bootstrap
+  assert.equal(/setInterval\([^)]*loadPrices\(\)[^)]*30000/.test(bootstrapSrc), false, 'Fixed 30s loadPrices interval must be removed');
+  assert.equal(/setInterval\([^)]*pollRemote\(\)[^)]*45000/.test(bootstrapSrc), false, 'Fixed 45s pollRemote interval must be removed');
+  assert.ok(bootstrapSrc.includes('shouldFetchPricesOnResume()'), 'visibilitychange/online must use shouldFetchPricesOnResume()');
+  assert.ok(bootstrapSrc.includes('shouldPollRemoteOnResume()'), 'visibilitychange/online must use shouldPollRemoteOnResume()');
+  assert.ok(bootstrapSrc.includes('clearPricePollTimer()'), 'hidden/offline must pause price poll timer');
+  assert.ok(bootstrapSrc.includes('clearAccountPollTimer()'), 'hidden/offline must pause account poll timer');
+
+  // 2. Load pure Stage 1 helpers from prices.js into an isolated VM
+  const helperStart = pricesSrc.indexOf('const PRICE_CRON_INTERVAL_S = 300;');
+  const helperEnd = pricesSrc.indexOf('function isConnectionFreshForSmartRefresh()', helperStart);
+  assert.ok(helperStart >= 0 && helperEnd > helperStart, 'Stage 1 price scheduling helpers must exist in prices.js');
+
+  const scheduledTimers = [];
+  let nextTimerId = 1;
+  const clearedTimers = [];
+  const priceCtx = {
+    Math,
+    Number,
+    Date,
+    Boolean,
+    Infinity,
+    document: { hidden: false },
+    setTimeout: (fn, ms) => {
+      const id = nextTimerId++;
+      scheduledTimers.push({ id, fn, ms });
+      return id;
+    },
+    clearTimeout: (id) => {
+      clearedTimers.push(id);
+    },
+    loadPrices: () => {}
+  };
+  vm.createContext(priceCtx);
+  vm.runInContext(pricesSrc.slice(helperStart, helperEnd), priceCtx);
+
+  const nowMs = 1_750_000_000_000;
+  const nowSec = Math.floor(nowMs / 1000);
+
+  // 2a. Fresh snapshot with ageSec=40 schedules ~(300 - 40)s + jitter(8..24s) = 268s..284s
+  const delayMinJitter = priceCtx.computeNextPricePollDelayMs({
+    nowMs,
+    ageSec: 40,
+    checkedAtSec: nowSec - 40,
+    stale: false,
+    unavailable: false,
+    randFn: () => 0
+  });
+  const delayMaxJitter = priceCtx.computeNextPricePollDelayMs({
+    nowMs,
+    ageSec: 40,
+    checkedAtSec: nowSec - 40,
+    stale: false,
+    unavailable: false,
+    randFn: () => 1
+  });
+  assert.equal(delayMinJitter, 268000);
+  assert.equal(delayMaxJitter, 284000);
+
+  // 2b. Clock-skew immunity: even if client clock is 1 hour ahead of checkedAtSec, explicit ageSec=40 wins
+  const delaySkewed = priceCtx.computeNextPricePollDelayMs({
+    nowMs: nowMs + 3600_000,
+    ageSec: 40,
+    checkedAtSec: nowSec - 40,
+    stale: false,
+    unavailable: false,
+    randFn: () => 0.5
+  });
+  assert.equal(delaySkewed, 276000);
+
+  // 2c. Near end of 5-minute window (ageSec=295) respects minimum delay (>=15s)
+  const delayNearBoundary = priceCtx.computeNextPricePollDelayMs({
+    nowMs,
+    ageSec: 295,
+    stale: false,
+    unavailable: false,
+    randFn: () => 0
+  });
+  assert.equal(delayNearBoundary, 15000);
+
+  // 2d. Overdue / stale / empty snapshot uses bounded escalating backoff (45s -> 90s -> 180s -> 300s + jitter)
+  const stale1 = priceCtx.computeNextPricePollDelayMs({ nowMs, ageSec: 320, stale: true, staleAttempts: 1, randFn: () => 0 });
+  const stale2 = priceCtx.computeNextPricePollDelayMs({ nowMs, ageSec: 380, stale: true, staleAttempts: 2, randFn: () => 0 });
+  const stale3 = priceCtx.computeNextPricePollDelayMs({ nowMs, ageSec: 480, stale: true, staleAttempts: 3, randFn: () => 0 });
+  const stale4 = priceCtx.computeNextPricePollDelayMs({ nowMs, ageSec: 900, stale: true, staleAttempts: 10, randFn: () => 0 });
+  assert.equal(stale1, 48000);
+  assert.equal(stale2, 93000);
+  assert.equal(stale3, 183000);
+  assert.equal(stale4, 303000);
+
+  // 2e. Fetch failures: cold start 1st failure = 3s; subsequent failures = bounded exponential backoff capped at 300s + jitter
+  const coldFail1 = priceCtx.computeNextPricePollDelayMs({ nowMs, failed: true, hasFreshPrices: false, consecutiveFails: 1, manual: false, randFn: () => 0 });
+  const warmFail1 = priceCtx.computeNextPricePollDelayMs({ nowMs, failed: true, hasFreshPrices: true, consecutiveFails: 1, manual: false, randFn: () => 0 });
+  const warmFail3 = priceCtx.computeNextPricePollDelayMs({ nowMs, failed: true, hasFreshPrices: true, consecutiveFails: 3, manual: false, randFn: () => 0 });
+  const warmFail9 = priceCtx.computeNextPricePollDelayMs({ nowMs, failed: true, hasFreshPrices: true, consecutiveFails: 9, manual: false, randFn: () => 0 });
+  assert.equal(coldFail1, 3000);
+  assert.equal(warmFail1, 18000);
+  assert.equal(warmFail3, 63000);
+  assert.equal(warmFail9, 303000);
+
+  // 2f. Visibility resume guard: MUST NOT re-fetch fresh snapshot when returning to tab before next 5-min due time
+  assert.equal(
+    priceCtx.shouldFetchPricesOnResume({
+      nowMs: nowMs + 25_000,
+      nextDueAtMs: nowMs + 260_000,
+      lastFetchAtMs: nowMs,
+      hasFreshPrices: true,
+      connected: true,
+      stale: false
+    }),
+    false,
+    'Returning to tab after 25s when snapshot is fresh for 4+ more minutes must NOT re-fetch'
+  );
+  // MUST fetch when returning after due time passed
+  assert.equal(
+    priceCtx.shouldFetchPricesOnResume({
+      nowMs: nowMs + 265_000,
+      nextDueAtMs: nowMs + 260_000,
+      lastFetchAtMs: nowMs,
+      hasFreshPrices: true,
+      connected: true,
+      stale: false
+    }),
+    true,
+    'Returning to tab after 5-minute snapshot due time must fetch'
+  );
+  // Stale snapshot throttled to 45s on tab switch
+  assert.equal(
+    priceCtx.shouldFetchPricesOnResume({
+      nowMs: nowMs + 20_000,
+      nextDueAtMs: nowMs + 48_000,
+      lastFetchAtMs: nowMs,
+      hasFreshPrices: true,
+      connected: true,
+      stale: true
+    }),
+    false
+  );
+  assert.equal(
+    priceCtx.shouldFetchPricesOnResume({
+      nowMs: nowMs + 50_000,
+      nextDueAtMs: nowMs + 48_000,
+      lastFetchAtMs: nowMs,
+      hasFreshPrices: true,
+      connected: true,
+      stale: true
+    }),
+    true
+  );
+
+  // 2g. Hidden tab must never arm a background timer
+  priceCtx.document.hidden = true;
+  assert.equal(priceCtx.scheduleNextPricePoll(60000), 0);
+  assert.equal(scheduledTimers.length, 0);
+  priceCtx.document.hidden = false;
+  const armed = priceCtx.scheduleNextPricePoll(270000);
+  assert.equal(armed, 270000);
+  assert.equal(scheduledTimers.length, 1);
+
+  // 3. Load account sync scheduling helpers from auth/sync.js into an isolated VM
+  const syncHelperStart = syncSrc.indexOf('const ACCOUNT_POLL_INTERVAL_MS=');
+  const syncHelperEnd = syncSrc.indexOf('function normalizeFeaturedForSig(', syncHelperStart);
+  assert.ok(syncHelperStart >= 0 && syncHelperEnd > syncHelperStart, 'Stage 1 account sync helpers must exist in auth/sync.js');
+
+  const acctTimers = [];
+  const syncCtx = {
+    Math,
+    Number,
+    Date,
+    Boolean,
+    state: { dirty: false, remoteRevision: 10, user: { remote: true, email: 'u@example.com' } },
+    document: { hidden: false },
+    setTimeout: (fn, ms) => {
+      acctTimers.push({ fn, ms });
+      return acctTimers.length;
+    },
+    clearTimeout: () => {},
+    pollRemote: () => {}
+  };
+  vm.createContext(syncCtx);
+  vm.runInContext(syncSrc.slice(syncHelperStart, syncHelperEnd), syncCtx);
+
+  assert.equal(vm.runInContext('ACCOUNT_POLL_INTERVAL_MS', syncCtx), 240000, 'Account poll interval must be 4 minutes (240000ms)');
+  assert.equal(vm.runInContext('ACCOUNT_RESUME_MIN_GAP_MS', syncCtx), 60000, 'Account visibility resume gap must be 60 seconds');
+
+  // Guest user never polls
+  assert.equal(
+    syncCtx.shouldPollRemoteOnResume({ nowMs: nowMs + 120_000, lastPollAtMs: nowMs, isLoggedIn: false }),
+    false
+  );
+  // Dirty or conflicted local state never polls
+  assert.equal(
+    syncCtx.shouldPollRemoteOnResume({ nowMs: nowMs + 120_000, lastPollAtMs: nowMs, isLoggedIn: true, dirty: true }),
+    false
+  );
+  assert.equal(
+    syncCtx.shouldPollRemoteOnResume({ nowMs: nowMs + 120_000, lastPollAtMs: nowMs, isLoggedIn: true, conflict: true }),
+    false
+  );
+  // Returning after 20s does NOT poll; returning after 65s DOES poll
+  assert.equal(
+    syncCtx.shouldPollRemoteOnResume({ nowMs: nowMs + 20_000, lastPollAtMs: nowMs, isLoggedIn: true }),
+    false
+  );
+  assert.equal(
+    syncCtx.shouldPollRemoteOnResume({ nowMs: nowMs + 65_000, lastPollAtMs: nowMs, isLoggedIn: true }),
+    true
+  );
+
+  // Guest user does not arm account timer; logged-in visible user arms 240s timer
+  syncCtx.state.user = null;
+  assert.equal(syncCtx.scheduleNextAccountPoll(), 0);
+  assert.equal(acctTimers.length, 0);
+  syncCtx.state.user = { remote: true, email: 'u@example.com' };
+  assert.equal(syncCtx.scheduleNextAccountPoll(), 240000);
+  assert.equal(acctTimers.length, 1);
+  assert.equal(acctTimers[0].ms, 240000);
+});
+
+test('client-modules (Stage 5): admin panel and CSP headers honestly report REST polling and mark Nobitex WebSocket as unsupported/inactive', () => {
+  const assembled = assembleFrontendHtml(ROOT_DIR);
+  const headersRaw = fs.readFileSync(path.join(ROOT_DIR, 'public', '_headers'), 'utf8');
+  const panelSrc = fs.readFileSync(path.join(ROOT_DIR, 'src', 'client', 'admin', 'panel.js'), 'utf8');
+
+  assert.equal(assembled.includes('وب‌سوکت بایننس'), false, 'Fake Binance WebSocket KPI card must be removed');
+  assert.equal(assembled.includes('Stream Active (1s)'), false, 'Fake 1s stream label must be removed');
+  assert.equal(assembled.includes('Internal / Socket'), false, 'Fake Internal / Socket placeholder must be removed');
+  assert.equal(/new\s+WebSocket\s*\(/.test(assembled), false, 'Client bundle must contain zero WebSocket instantiations');
+  assert.equal(/wss:\/\/stream\.binance\.com|wss:\/\/data-stream\.binance\.vision/.test(headersRaw), false, 'public/_headers must not retain dead Binance WebSocket URLs');
+  assert.ok(panelSrc.includes('getFeedStatusMeta'), 'panel.js must evaluate per-feed status cleanly');
+  assert.ok(panelSrc.includes('بدون اتصال WebSocket'), 'panel.js must display honest unsupported WebSocket label');
+});
+

@@ -5,10 +5,12 @@ export interface SystemFeed {
   url: string;
   type: 'crypto' | 'domestic' | 'tether' | 'websocket';
   status: 'active' | 'inactive';
-  pingMs: number;
+  pingMs: number | null;
   reliability: string;
   priority: number;
   custom?: boolean;
+  supported?: boolean;
+  statusReason?: string | null;
 }
 
 export interface StoredUser {

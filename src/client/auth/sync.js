@@ -18,7 +18,35 @@ const api=async(path,opt={})=>{
     if(tid)clearTimeout(tid);
   }
 };
-let applying=false,syncTimer=0,afterLoginTimer=0,syncDirty=!!state.dirty,syncWarned=false,remoteRevision=Number(state.remoteRevision)||0,syncVersion=0,syncJob=null,syncConflict=false,syncBlocked=false,lastPollAt=0,syncRetryAttempt=0,needsAfterLoginRetry=false;
+const ACCOUNT_POLL_INTERVAL_MS=240000;
+const ACCOUNT_RESUME_MIN_GAP_MS=60000;
+let applying=false,syncTimer=0,afterLoginTimer=0,accountPollTimer=0,syncDirty=!!state.dirty,syncWarned=false,remoteRevision=Number(state.remoteRevision)||0,syncVersion=0,syncJob=null,syncConflict=false,syncBlocked=false,lastPollAt=0,syncRetryAttempt=0,needsAfterLoginRetry=false;
+function shouldPollRemoteOnResume({nowMs=Date.now(),lastPollAtMs=lastPollAt,isLoggedIn=Boolean(state.user?.remote),dirty=syncDirty,inFlight=Boolean(syncJob),blocked=syncBlocked,conflict=syncConflict}={}){
+  if(!isLoggedIn||dirty||inFlight||blocked||conflict)return false;
+  if(!(lastPollAtMs>0))return true;
+  return (nowMs-lastPollAtMs)>=ACCOUNT_RESUME_MIN_GAP_MS;
+}
+function clearAccountPollTimer(){
+  if(accountPollTimer){clearTimeout(accountPollTimer);accountPollTimer=0;}
+}
+function scheduleNextAccountPoll(delayMs=null){
+  clearAccountPollTimer();
+  if(!state.user?.remote)return 0;
+  if(typeof document!=='undefined'&&document.hidden)return 0;
+  const nowMs=Date.now();
+  let waitMs=Number(delayMs);
+  if(!Number.isFinite(waitMs)||waitMs<=0){
+    const elapsed=lastPollAt>0?Math.max(0,nowMs-lastPollAt):0;
+    waitMs=lastPollAt>0?Math.max(15000,ACCOUNT_POLL_INTERVAL_MS-elapsed):ACCOUNT_POLL_INTERVAL_MS;
+  }
+  waitMs=Math.min(ACCOUNT_POLL_INTERVAL_MS,Math.max(15000,Math.round(waitMs)));
+  accountPollTimer=setTimeout(()=>{
+    accountPollTimer=0;
+    if(typeof document!=='undefined'&&document.hidden)return;
+    pollRemote();
+  },waitMs);
+  return waitMs;
+}
 function normalizeFeaturedForSig(d){
   const raw=Array.isArray(d?.featured)?[...new Set(d.featured.filter(id=>typeof id==='string'&&/^[a-z0-9]{1,20}$/.test(id)))].slice(0,24):[];
   if(!raw.length)return DEFAULT_FEATURED.join(',');
@@ -256,7 +284,8 @@ function promptSyncChoice({title,message,localData,serverResp,isGuestImport=fals
   const locWatch=(Array.isArray(localData?.featured)&&localData.featured.length)?localData.featured.length:(localData?.watch?.length||0);
   const srvAlert=serverResp?.data?.alerts?.length||0;
   const locAlert=localData?.alerts?.length||0;
-  const canMerge=Boolean(serverResp?.exists&&hasMeaningfulData(serverResp?.data)&&hasMeaningfulData(localData));
+  const srvExists=Boolean(serverResp?.exists??(serverResp?.data&&(Number(serverResp?.updatedAt)>0||hasMeaningfulData(serverResp.data))));
+  const canMerge=Boolean(srvExists&&hasMeaningfulData(serverResp?.data)&&hasMeaningfulData(localData));
   let resolved=false;
   openModal(title,`
     <div style="display:flex;flex-direction:column;gap:12px">
@@ -273,8 +302,8 @@ function promptSyncChoice({title,message,localData,serverResp,isGuestImport=fals
       </div>
       <div class="form-actions" style="flex-direction:column;gap:8px;margin-top:4px">
         ${canMerge?`<button class="btn btn-lime" type="button" id="syncMerge">ادغام هر دو نسخه بدون حذف معاملات (پیشنهادی)</button>`:''}
-        <button class="btn btn-dark" type="button" id="syncUseServer">${serverResp?.exists?'استفاده از اطلاعات حساب ابری':'شروع با حساب خالی'}</button>
-        <button class="btn btn-soft" type="button" id="syncUseLocal">${serverResp?.exists?'جایگزینی حساب با اطلاعات این دستگاه':'انتقال اطلاعات این دستگاه به حساب'}</button>
+        <button class="btn btn-dark" type="button" id="syncUseServer">${srvExists?'استفاده از اطلاعات حساب ابری':'شروع با حساب خالی'}</button>
+        <button class="btn btn-soft" type="button" id="syncUseLocal">${srvExists?'جایگزینی حساب با اطلاعات این دستگاه':'انتقال اطلاعات این دستگاه به حساب'}</button>
       </div>
     </div>
   `,()=>{
@@ -323,7 +352,7 @@ function promptSyncChoice({title,message,localData,serverResp,isGuestImport=fals
     syncConflict=false;
     if(isGuestImport&&guestEmail){try{localStorage.setItem(acctGuestDismissKey(guestEmail),dataSig(localData)||'1')}catch{}}
     closeModal();
-    if(serverResp?.exists){
+    if(srvExists){
       applyRemote(serverResp.data,serverResp.updatedAt);
     }else{
       applying=true;
@@ -395,6 +424,8 @@ async function pushRemote(){
     syncConflict=false;
     syncRetryAttempt=0;
     if(j.data?.alerts)mergeTriggered(j.data.alerts);
+    lastPollAt=Date.now();
+    scheduleNextAccountPoll(ACCOUNT_POLL_INTERVAL_MS);
     if(syncDirty)syncTimer=setTimeout(pushRemote,700);
     return true;
   }catch(e){
@@ -467,10 +498,12 @@ async function pollRemote(){
     }else if(j.data?.alerts){
       mergeTriggered(j.data.alerts);
     }
-  }catch{}
+  }catch{}finally{
+    if(state.user?.remote)scheduleNextAccountPoll(ACCOUNT_POLL_INTERVAL_MS);
+  }
 }
 function mergeTriggered(list){if(!Array.isArray(list))return;let ch=false;for(const a of state.alerts){const r=list.find(x=>x.id===a.id);if(r&&((r.triggeredAt||null)!==a.triggeredAt||(r.attempts||0)!==(a.attempts||0))){a.triggeredAt=r.triggeredAt||a.triggeredAt||null;a.attempts=r.attempts||0;ch=true}}if(ch){applying=true;saveLocalOnly();applying=false;renderAlertsPreview()}}
-function applyRemote(d,rev){applying=true;if(rev!==undefined&&rev!==null&&Number.isFinite(Number(rev))){remoteRevision=Number(rev);state.remoteRevision=remoteRevision}state.holdings=Array.isArray(d?.holdings)?d.holdings:[];state.watch=Array.isArray(d?.watch)?d.watch:[];const remoteFeat=Array.isArray(d?.featured)?d.featured.filter(id=>typeof id==='string'&&/^[a-z0-9]{1,20}$/.test(id)):[];if(remoteFeat.length){state.featured=remoteFeat;state.featuredCustomized=true;}else{state.featured=DEFAULT_FEATURED.slice();state.featuredCustomized=false;}state.alerts=Array.isArray(d?.alerts)?d.alerts:[];if(d&&d.settings&&typeof d.settings==='object'){const s=d.settings;state.theme=s.theme==='dark'?'dark':'light';state.unit=s.unit==='rial'?'rial':'toman';if(PORTFOLIO_UNIT_IDS.includes(s.portfolioUnit))state.portfolioUnit=s.portfolioUnit;if(s.homeView==='list'||s.homeView==='grid')state.homeView=s.homeView;state.privacy=!!s.privacy;state.filter=['all','currency','gold','crypto','global','watch'].includes(s.filter)?s.filter:'all';}sanitizeState();syncDirty=false;syncBlocked=false;syncConflict=false;needsAfterLoginRetry=false;syncRetryAttempt=0;state.dirty=false;state.pendingGuestCleanup=false;state.remoteRevision=remoteRevision;state.syncedSig=dataSig(state);saveLocalOnly();applying=false;renderAll()}
+function applyRemote(d,rev){applying=true;if(rev!==undefined&&rev!==null&&Number.isFinite(Number(rev))){remoteRevision=Number(rev);state.remoteRevision=remoteRevision}state.holdings=Array.isArray(d?.holdings)?d.holdings:[];state.watch=Array.isArray(d?.watch)?d.watch:[];const remoteFeat=Array.isArray(d?.featured)?d.featured.filter(id=>typeof id==='string'&&/^[a-z0-9]{1,20}$/.test(id)):[];if(remoteFeat.length){state.featured=remoteFeat;state.featuredCustomized=true;}else{state.featured=DEFAULT_FEATURED.slice();state.featuredCustomized=false;}state.alerts=Array.isArray(d?.alerts)?d.alerts:[];if(d&&d.settings&&typeof d.settings==='object'){const s=d.settings;state.theme=s.theme==='dark'?'dark':'light';state.unit=s.unit==='rial'?'rial':'toman';if(PORTFOLIO_UNIT_IDS.includes(s.portfolioUnit))state.portfolioUnit=s.portfolioUnit;if(s.homeView==='list'||s.homeView==='grid')state.homeView=s.homeView;state.privacy=!!s.privacy;state.filter=['all','currency','gold','crypto','global','watch'].includes(s.filter)?s.filter:'all';}sanitizeState();syncDirty=false;syncBlocked=false;syncConflict=false;needsAfterLoginRetry=false;syncRetryAttempt=0;state.dirty=false;state.pendingGuestCleanup=false;state.remoteRevision=remoteRevision;state.syncedSig=dataSig(state);saveLocalOnly();applying=false;lastPollAt=Date.now();scheduleNextAccountPoll(ACCOUNT_POLL_INTERVAL_MS);renderAll()}
 async function afterLogin(){
   if(!state.user?.remote)return;
   const emailLower=String(state.user.email||'').toLowerCase();
@@ -538,6 +571,8 @@ async function afterLogin(){
         return;
       }
       applying=true;state.dirty=false;state.pendingGuestCleanup=false;syncDirty=false;state.syncedSig=dataSig(state);saveLocalOnly();applying=false;
+      lastPollAt=Date.now();
+      scheduleNextAccountPoll(ACCOUNT_POLL_INTERVAL_MS);
       renderAll();
       return;
     }
@@ -564,4 +599,4 @@ async function afterLogin(){
 }
 async function checkSession(welcome){const q=new URLSearchParams(location.search),hq=new URLSearchParams(String(location.hash||'').replace(/^#/,'')),ae=q.get('auth_error'),lt=hq.get('login_token')||q.get('login_token');if(lt)setStoredAuthToken(lt);if(ae||lt)history.replaceState(null,'',location.pathname);
 if(ae)toast(({denied:'ورود با گوگل لغو شد.',state:'ورود منقضی شد؛ دوباره تلاش کن.',token:'ورود با گوگل ناموفق بود.',claims:'حساب گوگل تأیید نشد.',invalid:'درخواست ورود نامعتبر بود.'})[ae]||'ورود ناموفق بود.');
-try{const j=await api('/api/me');if(j.user&&j.user.email){switchAccountContext(j.user);renderAll();await afterLogin();if(welcome)toast('خوش آمدی '+state.user.name)}else if(state.user&&state.user.remote){setStoredAuthToken('');state.user=null;state.ownerEmail=null;applying=true;state.holdings=[];state.watch=[];state.alerts=[];state.featured=DEFAULT_FEATURED.slice();state.featuredCustomized=false;state.remoteRevision=0;state.dirty=false;state.pendingGuestCleanup=false;state.syncedSig='';syncDirty=false;syncBlocked=false;syncConflict=false;snapshots=loadSnapshotsFor(null);try{localStorage.setItem('darayi-v5',JSON.stringify(state));}catch{}applying=false;renderAll();}}catch{if(state.user&&state.user.remote)renderAll();}}
+try{const j=await api('/api/me');if(j.user&&j.user.email){switchAccountContext(j.user);renderAll();await afterLogin();if(welcome)toast('خوش آمدی '+state.user.name)}else if(state.user&&state.user.remote){clearAccountPollTimer();setStoredAuthToken('');state.user=null;state.ownerEmail=null;applying=true;state.holdings=[];state.watch=[];state.alerts=[];state.featured=DEFAULT_FEATURED.slice();state.featuredCustomized=false;state.remoteRevision=0;state.dirty=false;state.pendingGuestCleanup=false;state.syncedSig='';syncDirty=false;syncBlocked=false;syncConflict=false;snapshots=loadSnapshotsFor(null);try{localStorage.setItem('darayi-v5',JSON.stringify(state));}catch{}applying=false;renderAll();}}catch{if(state.user&&state.user.remote)renderAll();}}

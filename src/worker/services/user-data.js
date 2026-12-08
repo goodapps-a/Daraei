@@ -200,6 +200,7 @@ export async function saveData(env, uid, body) {
   if (hasBaseRev && (!Number.isFinite(baseRev) || baseRev !== expectedRev)) {
     const latest = await loadData(env, uid, true);
     throw new HttpError(409, 'نسخه داده‌های شما قدیمی است؛ اطلاعات جدید دریافت شد.', {
+      exists: Boolean(latest.exists),
       data: latest.data,
       updatedAt: latest.updatedAt
     });
@@ -259,6 +260,7 @@ export async function saveData(env, uid, body) {
     if (!wr || !wr.meta || wr.meta.changes !== 1) {
       const latest = await loadData(env, uid, true);
       throw new HttpError(409, 'نسخه داده‌های شما قدیمی است؛ اطلاعات جدید دریافت شد.', {
+        exists: Boolean(latest.exists),
         data: latest.data,
         updatedAt: latest.updatedAt
       });

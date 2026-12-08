@@ -188,12 +188,36 @@ export function resolveDomesticChange(id, price, rawChange, prevClosesMap, prevI
   return Number.isFinite(ch) ? +ch.toFixed(2) : null;
 }
 
-// ساخت رکورد استاندارد قیمت بدون بازنویسی زمان قیمت بدون تغییر با زمان اکنون
+// ساخت رکورد استاندارد قیمت بدون بازنویسی زمان قیمت بدون تغییر با زمان اکنون و بدون عقب‌گرد زمانی در همان منبع
 export function buildPriceItemRecord({ oldItem, price, change, src, sourceTimestamp, unit = 'IRT', extra = {}, nowSec }) {
   if (!(price > 0) || !Number.isFinite(price)) return null;
   const validSrcTs = (Number(sourceTimestamp) > 1500000000 && Number(sourceTimestamp) <= nowSec + 600)
     ? Math.floor(Number(sourceTimestamp))
     : null;
+  const normSource = (v) => String(v || '').trim().toLowerCase().replace(/^f_/, '').replace(/-/g, '_');
+  const oldSrc = normSource(oldItem?.src);
+  const newSrc = normSource(src);
+  const sameSource = Boolean((oldSrc && newSrc && oldSrc === newSrc) || (!oldSrc && !newSrc));
+  const oldValidT = oldItem && Number(oldItem.price) > 0 && Number(oldItem.t) > 1500000000
+    ? Math.floor(Number(oldItem.t))
+    : 0;
+  const oldValidSrcT = oldItem && Number(oldItem.price) > 0 && Number(oldItem.sourceTimestamp) > 1500000000
+    ? Math.floor(Number(oldItem.sourceTimestamp))
+    : 0;
+  const oldRefT = Math.max(oldValidT, oldValidSrcT);
+
+  if (oldItem && Number(oldItem.price) > 0 && validSrcTs && oldRefT > 1500000000 && validSrcTs < oldRefT && sameSource) {
+    return {
+      record: {
+        ...oldItem,
+        checkedAt: nowSec,
+        upstreamStale: false
+      },
+      effectiveT: oldValidT || oldRefT,
+      regressed: true
+    };
+  }
+
   const finalChange = Number.isFinite(change)
     ? +Number(change).toFixed(2)
     : (oldItem && oldItem.price === price && Number.isFinite(oldItem.change) ? oldItem.change : null);
