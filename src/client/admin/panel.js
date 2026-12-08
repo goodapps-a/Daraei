@@ -152,8 +152,10 @@ async function renderAdmin() {
         serverSparksLoadedOnce = false;
         serverSparksUnavailable = false;
         serverSparksStale = false;
+        serverSparksIncomplete = false;
         serverSparksStatus = 'empty';
         sparksRetryCount = 0;
+        clearSparksRetryTimer();
         lastSparksSnapshotId = null;
         lastSparksLoadedAt = 0;
         lastPriceSig = -1;

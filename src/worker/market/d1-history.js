@@ -149,6 +149,44 @@ export async function syncDirtySparksToCoordinator(env, dirtySinceObj) {
   return null;
 }
 
+export async function clearDirtySparksInCoordinator(env, clearDirtyTokens, opts = {}) {
+  if (
+    !clearDirtyTokens ||
+    typeof clearDirtyTokens !== 'object' ||
+    !Object.keys(clearDirtyTokens).length ||
+    !env?.PRICE_COORDINATOR ||
+    typeof env.PRICE_COORDINATOR.idFromName !== 'function' ||
+    typeof env.PRICE_COORDINATOR.get !== 'function'
+  ) {
+    return { ok: true, cleared: [], skipped: true };
+  }
+  try {
+    const doId = env.PRICE_COORDINATOR.idFromName('global-price-coordinator-v1');
+    const stub = env.PRICE_COORDINATOR.get(doId);
+    const res = await stub.fetch(
+      new Request('https://price-coordinator.internal/sparks-dirty-clear', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          fromCron: true,
+          source: opts?.source || 'cron',
+          clearDirtyTokens
+        })
+      })
+    );
+    if (res) {
+      const body = await res.json().catch(() => null);
+      if (res.ok && body && body.ok !== false) {
+        return body;
+      }
+      return { ok: false, error: body?.error || `http_${res.status}`, status: res.status };
+    }
+  } catch (e) {
+    return { ok: false, error: e?.message || 'clear_dirty_coordinator_error' };
+  }
+  return { ok: false, error: 'clear_dirty_no_response' };
+}
+
 export function getDomesticIntradayTicks(assetId) {
   return domesticIntradayTicks.get(assetId) || [];
 }

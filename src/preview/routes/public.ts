@@ -270,8 +270,7 @@ export function registerPublicRoutes(app: express.Express, ctx: PreviewContext) 
             srcUsed === 'wallex' || srcUsed === 'wallex_cache'
               ? 'wallex'
               : normalizeHistorySourceTag(archChartSource || srcUsed) || null;
-          pts = appendCompatibleUsdtLiveTail({
-            points: pts,
+          pts = appendCompatibleUsdtLiveTail(pts, {
             chartSource: usdtChartSource,
             liveItem: item,
             refPrice: refP,

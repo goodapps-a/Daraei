@@ -738,3 +738,67 @@ test('preview-modules: price refresh scheduler triggers initial + periodic refre
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
 });
+
+test('preview-modules (Fix E): GET /api/history?id=usdt&range=1D returns valid chart without appendCompatibleUsdtLiveTail crash', async () => {
+  const origFetch = globalThis.fetch;
+  await withTempPreviewServer({ ADMIN_SECRET: 'TestAdminSecret#2026' }, async ({ instance, request, baseUrl }) => {
+    const now = Math.floor(Date.now() / 1000);
+    instance.ctx.cachedPrices = {
+      version: KV_SNAPSHOT_VERSION,
+      snapshotId: `snap_${now}_5`,
+      snapshotSeq: 5,
+      updatedAt: now,
+      checkedAt: now,
+      items: {
+        usdt: {
+          price: 92450,
+          change: 0.6,
+          t: now - 30,
+          sourceTimestamp: now - 30,
+          receivedAt: now,
+          checkedAt: now,
+          unit: 'IRT',
+          src: 'wallex',
+          kind: 'domestic',
+          name: 'تتر',
+          sym: 'USDT',
+          cat: 'fx'
+        }
+      },
+      feeds: {}
+    };
+
+    globalThis.fetch = (async (input: any, init?: any) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : String(input?.url || '');
+      if (url.startsWith(baseUrl)) {
+        return origFetch(input, init);
+      }
+      if (url.includes('wallex.ir')) {
+        return new Response(
+          JSON.stringify({
+            s: 'ok',
+            t: [now - 14400, now - 10800, now - 7200, now - 3600, now - 600],
+            c: [91800, 91950, 92100, 92250, 92380]
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      return new Response('{}', { status: 404 });
+    }) as typeof fetch;
+
+    try {
+      const res = await request('/api/history?id=usdt&range=1D');
+      assert.equal(res.status, 200, `Expected 200 for USDT 1D history, got ${res.status}: ${res.text}`);
+      assert.equal(res.json?.id, 'usdt');
+      assert.equal(res.json?.range, '1D');
+      assert.equal(res.json?.currency, 'IRT');
+      assert.equal(res.json?.chartSource, 'wallex');
+      assert.ok(Array.isArray(res.json?.points) && res.json.points.length >= 5, 'Expected real Wallex points');
+      const lastPt = res.json.points[res.json.points.length - 1];
+      assert.equal(lastPt[1], 92450, 'Compatible Wallex live tail must be appended cleanly');
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+});
+

@@ -38,7 +38,9 @@ import {
   saveBroadcastMessage,
   getAdminStatsCache,
   setAdminStatsCache,
-  invalidateAdminStatsCache
+  invalidateAdminStatsCache,
+  recordKvPut,
+  recordKvDelete
 } from '../services/settings.js';
 import { resetDynamicIconsState } from '../services/icons.js';
 import { transferUserAssetsSafely } from '../services/user-data.js';
@@ -60,6 +62,10 @@ import { resetD1HistoryState } from '../market/d1-history.js';
 import {
   PRICES_EDGE_CACHE_KEY,
   SPARKS_EDGE_CACHE_KEY,
+  CACHE_VERSION_KEY,
+  getIsolateCacheVersion,
+  syncIsolateCacheVersion,
+  readCacheVersion,
   hasPriceCoordinator,
   getPriceCoordinatorStub,
   getIsolatePricesSnapshot,
@@ -227,57 +233,184 @@ export async function handleAdminRoute(req, env, url, ctx, user) {
   }
 
   if (p === '/api/admin/clear-cache' && m === 'POST') {
+    const now = nowS();
+    const prevCacheVer = Math.max(getIsolateCacheVersion(), await readCacheVersion(env, { force: true }));
+    let nextCacheVer = prevCacheVer + 1;
+
     clearSnapshotsState();
     resetRefreshState();
     resetD1HistoryState();
     clearHistoryCaches();
     resetDynamicIconsState();
     clearSystemFeedsCache();
-    try {
-      if (typeof caches !== 'undefined' && caches.default) {
-        const edgeDeleteJobs = [
-          caches.default.delete(PRICES_EDGE_CACHE_KEY),
-          caches.default.delete(SPARKS_EDGE_CACHE_KEY)
-        ];
-        const histIds = ['usdt', 'btc', 'eth', 'sol', 'bnb', 'xrp', 'ada', 'doge', 'trx', 'ton', ...ALL_DOMESTIC_IDS];
-        for (const hid of histIds) {
-          for (const r of Object.keys(RANGES)) {
-            edgeDeleteJobs.push(
-              caches.default.delete(`https://edge.darayi.local/api/history?id=${encodeURIComponent(hid)}&range=${encodeURIComponent(r)}`)
-            );
-          }
-        }
-        await Promise.allSettled(edgeDeleteJobs);
-      }
-    } catch {}
-    if (hasPricesKv(env) && typeof env.PRICES_KV.delete === 'function') {
-      try {
-        await Promise.allSettled([
-          env.PRICES_KV.delete(KV_SNAPSHOT_KEY),
-          env.PRICES_KV.delete(SPARKS_SNAPSHOT_KEY),
-          env.PRICES_KV.delete(HISTORY_BUNDLE_KEY),
-          ...Object.keys(RANGES).map((r) => env.PRICES_KV.delete(`hist_cache:usdt:${r}`)),
-          ...['usdt', 'usd', 'btc', 'eth', 'sol', 'bnb', 'xrp'].flatMap((hid) =>
-            Object.keys(RANGES).map((r) => env.PRICES_KV.delete(`hist_cache:v1:${hid}:${r}`))
-          )
-        ]);
-      } catch {}
-    }
+    syncIsolateCacheVersion(nextCacheVer, now);
+
+    const details = {
+      coordinator: { attempted: false, ok: true, deletedCount: 0, error: null },
+      edgeCache: { attempted: 0, deleted: 0, failed: 0, errors: [] },
+      kv: {
+        attempted: 0,
+        deleted: 0,
+        failed: 0,
+        versionPutOk: true,
+        invalidatedByVersion: false,
+        errors: []
+      },
+      d1: { attempted: false, ok: true, error: null }
+    };
+
+    // ۱. پاک‌سازی و افزایش نسخه کش در Durable Object (۱ درخواست داخلی)
     if (hasPriceCoordinator(env)) {
+      details.coordinator.attempted = true;
       try {
         const stub = getPriceCoordinatorStub(env);
-        await stub.fetch('https://price-coordinator.internal/clear', { method: 'POST' });
-      } catch {}
+        const doRes = await stub.fetch(
+          new Request('https://price-coordinator.internal/clear', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ minCacheVersion: nextCacheVer })
+          })
+        );
+        const doBody = doRes ? await doRes.json().catch(() => null) : null;
+        if (!doRes || !doRes.ok || doBody?.ok === false) {
+          details.coordinator.ok = false;
+          details.coordinator.error = doBody?.error || `do_clear_status_${doRes?.status || 0}`;
+        } else {
+          details.coordinator.deletedCount = Number(doBody?.deletedCount || 0);
+          if (Number(doBody?.cacheVersion) > nextCacheVer) {
+            nextCacheVer = Math.floor(Number(doBody.cacheVersion));
+            syncIsolateCacheVersion(nextCacheVer, now);
+          }
+        }
+      } catch (e) {
+        details.coordinator.ok = false;
+        details.coordinator.error = e?.message || 'do_clear_exception';
+      }
     }
+
+    // ۲. پاک‌سازی فقط ۲ کلید ثابت Edge Cache (قیمت‌ها و اسپارک‌ها)؛ تمام کلیدهای تاریخچه با تغییر cacheVersion فوراً بی‌اعتبار می‌شوند
+    if (typeof caches !== 'undefined' && caches.default) {
+      const edgeKeys = [PRICES_EDGE_CACHE_KEY, SPARKS_EDGE_CACHE_KEY];
+      details.edgeCache.attempted = edgeKeys.length;
+      const edgeResults = await Promise.allSettled(edgeKeys.map((k) => caches.default.delete(k)));
+      for (let i = 0; i < edgeResults.length; i++) {
+        if (edgeResults[i].status === 'rejected') {
+          details.edgeCache.failed++;
+          details.edgeCache.errors.push({
+            key: edgeKeys[i],
+            error: edgeResults[i].reason?.message || 'edge_delete_failed'
+          });
+        } else {
+          details.edgeCache.deleted++;
+        }
+      }
+    }
+
+    // ۳. افزایش نسخه کش در KV (ابطال O(1) تمام hist_cache:v1:*) + حذف محدود و امن کلیدهای اصلی (حداکثر <= ۲۵ عملیات در کل)
+    if (hasPricesKv(env)) {
+      if (typeof env.PRICES_KV.put === 'function') {
+        try {
+          await env.PRICES_KV.put(CACHE_VERSION_KEY, JSON.stringify({ v: nextCacheVer, updatedAt: now }));
+          recordKvPut('cacheVersion');
+          details.kv.versionPutOk = true;
+          details.kv.invalidatedByVersion = true;
+        } catch (e) {
+          details.kv.versionPutOk = false;
+          details.kv.failed++;
+          details.kv.errors.push({ key: CACHE_VERSION_KEY, error: e?.message || 'kv_version_put_failed' });
+        }
+      }
+
+      if (typeof env.PRICES_KV.delete === 'function') {
+        const canonicalKeys = [KV_SNAPSHOT_KEY, SPARKS_SNAPSHOT_KEY, HISTORY_BUNDLE_KEY];
+        const histKeysToDelete = new Set();
+        const MAX_KV_HIST_DELETES = 20;
+
+        if (typeof env.PRICES_KV.list === 'function') {
+          try {
+            const listed = await env.PRICES_KV.list({ prefix: 'hist_cache:', limit: MAX_KV_HIST_DELETES });
+            for (const entry of listed?.keys || []) {
+              if (entry?.name && histKeysToDelete.size < MAX_KV_HIST_DELETES) {
+                histKeysToDelete.add(entry.name);
+              }
+            }
+          } catch (e) {
+            details.kv.errors.push({ key: 'hist_cache:*', error: e?.message || 'kv_list_failed' });
+          }
+        }
+        // همیشه کلیدهای legacy تتر و پرمصرف‌ترین کلیدها را در سقف مجاز قرار بده تا محیط‌های بدون KV.list نیز پاک شوند
+        for (const r of Object.keys(RANGES)) {
+          if (histKeysToDelete.size < MAX_KV_HIST_DELETES) histKeysToDelete.add(`hist_cache:usdt:${r}`);
+        }
+        for (const hid of ['btc', 'eth', 'usdt', 'usd']) {
+          if (histKeysToDelete.size < MAX_KV_HIST_DELETES) histKeysToDelete.add(`hist_cache:v1:${hid}:1D`);
+        }
+
+        const kvDeleteList = [...canonicalKeys, ...Array.from(histKeysToDelete)];
+        details.kv.attempted = kvDeleteList.length;
+        const kvResults = await Promise.allSettled(kvDeleteList.map((k) => env.PRICES_KV.delete(k)));
+        for (let i = 0; i < kvResults.length; i++) {
+          if (kvResults[i].status === 'rejected') {
+            details.kv.failed++;
+            details.kv.errors.push({
+              key: kvDeleteList[i],
+              error: kvResults[i].reason?.message || 'kv_delete_failed'
+            });
+          } else {
+            details.kv.deleted++;
+            recordKvDelete('adminClear');
+          }
+        }
+      }
+    }
+
+    // ۴. پاک‌سازی جدول kv در D1 و ذخیره نسخه جدید کش
     if (env.DB) {
+      details.d1.attempted = true;
       try {
         await env.DB
           .prepare("DELETE FROM kv WHERE k IN ('prices','prices_checked', ?, ?, ?) OR k LIKE 'hist_cache:%'")
           .bind(KV_SNAPSHOT_KEY, SPARKS_SNAPSHOT_KEY, HISTORY_BUNDLE_KEY)
           .run();
-      } catch {}
+        await env.DB
+          .prepare('INSERT OR REPLACE INTO kv (k, v, updated_at) VALUES (?, ?, ?)')
+          .bind(CACHE_VERSION_KEY, JSON.stringify({ v: nextCacheVer, updatedAt: now }), now)
+          .run();
+      } catch (e) {
+        details.d1.ok = false;
+        details.d1.error = e?.message || 'd1_clear_failed';
+      }
     }
-    return json({ ok: true });
+
+    const partialFailure = Boolean(
+      !details.coordinator.ok ||
+      details.edgeCache.failed > 0 ||
+      !details.kv.versionPutOk ||
+      details.kv.failed > 0 ||
+      !details.d1.ok
+    );
+
+    if (partialFailure) {
+      return json(
+        {
+          ok: false,
+          partialFailure: true,
+          error: 'پاک‌سازی کش با خطای جزئی مواجه شد.',
+          cacheVersion: nextCacheVer,
+          invalidationStrategy: 'versioned_plus_bounded_delete',
+          details
+        },
+        500
+      );
+    }
+
+    return json({
+      ok: true,
+      partialFailure: false,
+      cacheVersion: nextCacheVer,
+      invalidationStrategy: 'versioned_plus_bounded_delete',
+      details
+    });
   }
 
   if (p === '/api/admin/feeds' && m === 'GET') {

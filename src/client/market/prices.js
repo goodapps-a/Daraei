@@ -139,7 +139,7 @@ let lastPriceFetchTime = 0, hasFreshPricesLoaded = false, serverConnected = null
 let lastServerSnapshotId = null, lastServerSnapshotSeq = 0, serverSnapshotStatus = 'empty', serverSnapshotStale = false, serverSnapshotUpdatedAt = 0;
 let serverSnapshotCheckedAt = 0, nextPriceDueAtMs = 0, stalePollAttempts = 0, pricePollTimer = 0;
 let sparksJob = null, lastSparksSnapshotId = null, lastSparksLoadedAt = 0, serverSparksMap = null;
-let serverSparksStatus = 'empty', serverSparksUnavailable = false, serverSparksStale = false, serverSparksLoadedOnce = false;
+let serverSparksStatus = 'empty', serverSparksUnavailable = false, serverSparksStale = false, serverSparksIncomplete = false, serverSparksLoadedOnce = false;
 let sparksRetryTimer = 0, sparksRetryCount = 0;
 
 function computePollJitterMs(minMs, maxMs, randFn = Math.random) {
@@ -211,6 +211,19 @@ function shouldFetchPricesOnResume({
   return sinceLastFetch >= PRICE_CRON_INTERVAL_S * 1000;
 }
 
+function isClientActiveForNetwork() {
+  if (typeof document !== 'undefined' && document.hidden) return false;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return false;
+  return true;
+}
+
+function clearSparksRetryTimer() {
+  if (sparksRetryTimer) {
+    clearTimeout(sparksRetryTimer);
+    sparksRetryTimer = 0;
+  }
+}
+
 function clearPricePollTimer() {
   if (pricePollTimer) {
     clearTimeout(pricePollTimer);
@@ -220,7 +233,7 @@ function clearPricePollTimer() {
 
 function scheduleNextPricePoll(delayMs = null) {
   clearPricePollTimer();
-  if (typeof document !== 'undefined' && document.hidden) return 0;
+  if (!isClientActiveForNetwork()) return 0;
   const nowMs = Date.now();
   let waitMs = Number(delayMs);
   if (!Number.isFinite(waitMs) || waitMs <= 0) {
@@ -244,7 +257,7 @@ function scheduleNextPricePoll(delayMs = null) {
   nextPriceDueAtMs = nowMs + waitMs;
   pricePollTimer = setTimeout(() => {
     pricePollTimer = 0;
-    if (typeof document !== 'undefined' && document.hidden) return;
+    if (!isClientActiveForNetwork()) return;
     loadPrices(false);
   }, waitMs);
   return waitMs;
@@ -280,6 +293,10 @@ function onPriceFetchSuccess(j, snapshotChanged, fetchNowMs) {
 }
 
 function onPriceFetchFailure(manual = false) {
+  if (!isClientActiveForNetwork()) {
+    clearPricePollTimer();
+    return;
+  }
   const delayMs = computeNextPricePollDelayMs({
     nowMs: Date.now(),
     failed: true,
@@ -298,8 +315,9 @@ function isConnectionFreshForSmartRefresh() {
 }
 // کلاینت فقط نمایش‌دهنده است: همیشه صرفاً آخرین اسنپ‌شات مرکزی /api/prices را می‌خواند و هرگز درخواست به‌روزرسانی به صرافی‌ها ارسال نمی‌کند
 async function loadPrices(manual=false){if(priceJob)return priceJob;priceJob=(async()=>{try{const j=await api('/api/prices',{cache:'no-cache',signal:AbortSignal.timeout(30000)});lastPriceFetchTime=Date.now();lastServerReceiveTime=Date.now();consecutivePriceFails=0;serverConnected=true;const prevSnapId=lastServerSnapshotId;const nextSnapId=j.snapshotId||null;const nextSparksSnapId=j.sparksSnapshotId||null;lastServerSnapshotId=nextSnapId;lastServerSnapshotSeq=Number(j.snapshotSeq)||0;serverSnapshotStatus=j.snapshotStatus||(j.unavailable?'empty':(j.stale?'stale':'fresh'));serverSnapshotStale=Boolean(j.stale);serverSnapshotUpdatedAt=Number(j.updatedAt||j.checkedAt||0);const r0=applyPrices(j.items||{});let n=r0.n,added=r0.added,sig=r0.sig;const snapshotChanged=Boolean(nextSnapId&&nextSnapId!==prevSnapId);const hasServerSparks=Boolean(serverSparksMap&&Object.keys(serverSparksMap).length>0);const prevFreshLoaded=hasFreshPricesLoaded;const needsSparkSync=added>0||snapshotChanged||sig!==lastPriceSig||manual||!prevFreshLoaded;if(n){savePriceCache(j.items);if(hasServerSparks&&needsSparkSync){applyServerSparks(serverSparksMap,{onlyMissing:false,skipHydrate:true});}hasFreshPricesLoaded=true;if(added)loadCryptoIconsOnce(false);}
-const missingServerSparks=!hasServerSparks||serverSparksUnavailable||hasMissingVisibleSparks();
-if((nextSparksSnapId&&nextSparksSnapId!==lastSparksSnapshotId)||(missingServerSparks&&!sparksJob)){loadSparks(true);}
+const missingServerSparks=!hasServerSparks||serverSparksUnavailable||(typeof serverSparksIncomplete!=='undefined'&&serverSparksIncomplete);
+const canSyncSparks=typeof isClientActiveForNetwork==='function'?isClientActiveForNetwork():((typeof document==='undefined'||!document.hidden)&&(typeof navigator==='undefined'||navigator.onLine!==false));
+if(canSyncSparks&&((nextSparksSnapId&&nextSparksSnapId!==lastSparksSnapshotId)||(missingServerSparks&&!sparksJob))){loadSparks(true);}
 state.lastSync=serverSnapshotUpdatedAt?new Date(serverSnapshotUpdatedAt*1000).toISOString():state.lastSync;window.feedStatus=j.feeds||{};evaluateAlerts();if(added){renderAll();}else if(snapshotChanged||sig!==lastPriceSig||manual){softRender();if($('#portfolio')?.classList.contains('active'))renderPortfolio();}lastPriceSig=sig;snapshot();updateTrust();if(!splashPending&&!statusIntroTriggered)triggerServerStatusIntro();hydrateSparks(needsSparkSync);if(typeof onPriceFetchSuccess==='function')onPriceFetchSuccess(j,snapshotChanged,lastPriceFetchTime);if(manual){if(j.unavailable||!n)toast('هنوز اسنپ‌شات قیمتی از سرور منتشر نشده است.');else if(j.stale)toast('آخرین قیمت‌های ذخیره‌شده سرور دریافت شدند (دادهٔ قدیمی).');else toast('آخرین قیمت‌های منتشرشده سرور دریافت شدند.');}return n>0}catch(e){consecutivePriceFails++;const recentHttp=Boolean(lastServerReceiveTime>0&&Date.now()-lastServerReceiveTime<45000);if(navigator.onLine===false){serverConnected=false;}else if(serverConnected===true){if(consecutivePriceFails>=3&&!recentHttp){serverConnected=false;}}else{if(consecutivePriceFails>=2||manual){serverConnected=false;}}if(typeof onPriceFetchFailure==='function'){onPriceFetchFailure(manual);}else if(navigator.onLine!==false&&!manual&&consecutivePriceFails===1){setTimeout(()=>{if(!document.hidden)loadPrices(false);},2500);}if($('#syncStatus'))$('#syncStatus').textContent='دریافت ناموفق؛ '+(e.message==='no_api'?'سایت باید روی Worker باز شود.':e.message);updateTrust();if(!splashPending&&!statusIntroTriggered&&serverConnected!==null)triggerServerStatusIntro();hydrateSparks();if(manual)toast('قیمت تازه دریافت نشد؛ آخرین داده با زمان خودش نمایش داده می‌شود.');return false}finally{priceJob=null}})();return priceJob;}
 let syncCryptoActive = false;
 async function syncCrypto(){

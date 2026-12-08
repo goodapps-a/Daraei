@@ -583,6 +583,7 @@ function loginForm() {
     state.syncedSig = '';
     snapshots = [];
     clearTimeout(syncTimer);
+    clearTimeout(afterLoginTimer);
     clearAccountPollTimer();
     syncDirty = false;
     syncBlocked = false;
@@ -622,6 +623,8 @@ function loginForm() {
       state.syncedSig = '';
       snapshots = [];
       clearTimeout(syncTimer);
+      clearTimeout(afterLoginTimer);
+      clearAccountPollTimer();
       syncDirty = false;
       syncBlocked = false;
       syncConflict = false;

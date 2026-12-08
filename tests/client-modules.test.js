@@ -485,3 +485,200 @@ test('client-modules (Stage 5): admin panel and CSP headers honestly report REST
   assert.ok(panelSrc.includes('بدون اتصال WebSocket'), 'panel.js must display honest unsupported WebSocket label');
 });
 
+test('client-modules (Fix H): offline & hidden-tab suppress all retries, complete sparks stop retrying, and account/session cleanup clears timers', async () => {
+  const vm = await import('node:vm');
+  const pricesSrc = fs.readFileSync(path.join(ROOT_DIR, 'src/client/market/prices.js'), 'utf8');
+  const historySrc = fs.readFileSync(path.join(ROOT_DIR, 'src/client/charts/history.js'), 'utf8');
+  const syncSrc = fs.readFileSync(path.join(ROOT_DIR, 'src/client/auth/sync.js'), 'utf8');
+  const modalsSrc = fs.readFileSync(path.join(ROOT_DIR, 'src/client/auth/modals.js'), 'utf8');
+  const bootstrapSrc = fs.readFileSync(path.join(ROOT_DIR, 'src/client/app/bootstrap.js'), 'utf8');
+
+  // 1. Static lifecycle wiring verification across bootstrap, sync, and modals
+  assert.ok(
+    /addEventListener\('online',\s*\(\)\s*=>\s*\{\s*updateTrust\(\);\s*if\s*\(\s*document\.hidden\s*\)\s*return;/.test(bootstrapSrc),
+    'online listener must bail out when document.hidden is true'
+  );
+  assert.ok(
+    /addEventListener\('offline',\s*\(\)\s*=>\s*\{[\s\S]*?clearPricePollTimer\(\);[\s\S]*?clearAccountPollTimer\(\);[\s\S]*?clearSparksRetryTimer\(\);/.test(bootstrapSrc),
+    'offline listener must cancel price, account, and sparks retry timers'
+  );
+  assert.ok(
+    /document\.addEventListener\('visibilitychange',\s*\(\)\s*=>\s*\{\s*if\s*\(\s*document\.hidden\s*\)\s*\{[\s\S]*?clearPricePollTimer\(\);[\s\S]*?clearAccountPollTimer\(\);[\s\S]*?clearSparksRetryTimer\(\);[\s\S]*?return;\s*\}\s*updateTrust\(\);\s*if\s*\(\s*navigator\.onLine\s*===\s*false\s*\)\s*return;/.test(bootstrapSrc),
+    'visibilitychange must cancel all timers when hidden and refuse resume when offline'
+  );
+  assert.ok(
+    /function switchAccountContext\([\s\S]*?clearAccountPollTimer\(\);/.test(syncSrc),
+    'switchAccountContext must call clearAccountPollTimer()'
+  );
+  assert.ok(
+    /\$\('#delAccount'\)\.onclick[\s\S]*?clearAccountPollTimer\(\);/.test(modalsSrc),
+    'delAccount must call clearAccountPollTimer()'
+  );
+  assert.ok(
+    /\$\('#clearData'\)\.onclick[\s\S]*?clearAccountPollTimer\(\);/.test(bootstrapSrc),
+    'clearData must call clearAccountPollTimer()'
+  );
+
+  // 2. Runtime VM test for prices.js + charts/history.js retry behavior
+  const priceHelperStart = pricesSrc.indexOf('const PRICE_CRON_INTERVAL_S = 300;');
+  const priceHelperEnd = pricesSrc.indexOf('function isConnectionFreshForSmartRefresh()', priceHelperStart);
+  const sparksStart = historySrc.indexOf('function scheduleSparksRetry()');
+  const sparksEnd = historySrc.indexOf('const preloadedIconUrls = new Set();', sparksStart);
+  assert.ok(priceHelperStart >= 0 && priceHelperEnd > priceHelperStart);
+  assert.ok(sparksStart >= 0 && sparksEnd > sparksStart);
+
+  const activeTimers = new Map();
+  let nextTid = 1;
+  let loadPricesCalls = 0;
+  let apiSparksMode = 'complete';
+  let apiSparksCalls = 0;
+
+  const ctx = {
+    Math,
+    Number,
+    Date,
+    Boolean,
+    Object,
+    Array,
+    Infinity,
+    AbortSignal: { timeout: () => undefined },
+    document: { hidden: false },
+    navigator: { onLine: true },
+    setTimeout: (fn, ms) => {
+      const id = nextTid++;
+      activeTimers.set(id, { id, fn, ms });
+      return id;
+    },
+    clearTimeout: (id) => {
+      activeTimers.delete(id);
+    },
+    loadPrices: () => {
+      loadPricesCalls++;
+    },
+    api: async (url) => {
+      if (url === '/api/sparks') {
+        apiSparksCalls++;
+        if (apiSparksMode === 'complete') {
+          return {
+            ok: true,
+            snapshotId: 'snap-complete',
+            snapshotStatus: 'fresh',
+            stale: false,
+            incomplete: false,
+            unavailable: false,
+            sparks: { usd: { p: [[1775600000, 90000], [1775600300, 90100]], r: '1D', s: 'd1_intraday' } }
+          };
+        }
+        if (apiSparksMode === 'incomplete') {
+          return {
+            ok: true,
+            snapshotId: 'snap-inc',
+            snapshotStatus: 'fresh',
+            stale: false,
+            incomplete: true,
+            unavailable: false,
+            sparks: { usd: { p: [[1775600000, 90000], [1775600300, 90100]], r: '1D', s: 'd1_intraday' } }
+          };
+        }
+        throw new Error('network_offline');
+      }
+      return {};
+    },
+    applyServerSparks: () => 1,
+    hydrateSparks: () => {},
+    // Simulate a DOM card whose asset has no sparkline on server
+    hasMissingVisibleSparks: () => true
+  };
+  vm.createContext(ctx);
+  vm.runInContext(pricesSrc.slice(priceHelperStart, priceHelperEnd) + '\n' + historySrc.slice(sparksStart, sparksEnd), ctx);
+
+  // 2a. Offline blocks scheduleNextPricePoll and onPriceFetchFailure completely
+  ctx.navigator.onLine = false;
+  assert.equal(ctx.scheduleNextPricePoll(30000), 0);
+  assert.equal(activeTimers.size, 0, 'Offline must not schedule price poll timer');
+  ctx.onPriceFetchFailure(false);
+  assert.equal(activeTimers.size, 0, 'Offline onPriceFetchFailure must not schedule retry timer');
+
+  // 2b. Offline blocks loadSparks retry scheduling even after error
+  apiSparksMode = 'error';
+  await ctx.loadSparks(true);
+  assert.equal(activeTimers.size, 0, 'Offline loadSparks error must not schedule sparksRetryTimer');
+
+  // 2c. Online & visible: server returning complete snapshot (incomplete: false) stops retrying even if hasMissingVisibleSparks() is true
+  ctx.navigator.onLine = true;
+  ctx.document.hidden = false;
+  apiSparksMode = 'complete';
+  await ctx.loadSparks(true);
+  assert.equal(activeTimers.size, 0, 'Complete sparks snapshot (incomplete: false) must NOT schedule retries');
+  assert.equal(vm.runInContext('sparksRetryCount', ctx), 0);
+
+  // 2d. Online & visible: server returning incomplete: true schedules exactly 1 retry timer (no duplicates)
+  apiSparksMode = 'incomplete';
+  await ctx.loadSparks(true);
+  assert.equal(activeTimers.size, 1, 'Incomplete sparks snapshot should schedule a single retry timer');
+  // Calling scheduleSparksRetry again replaces previous timer (still 1 active timer)
+  ctx.scheduleSparksRetry();
+  assert.equal(activeTimers.size, 1, 'Re-scheduling sparks retry must clear previous timer and avoid duplicates');
+
+  // 2e. If tab becomes hidden before scheduled timer fires, callback does NOT fetch
+  const pendingSparksTimer = Array.from(activeTimers.values())[0];
+  const callsBeforeHiddenFire = apiSparksCalls;
+  ctx.document.hidden = true;
+  pendingSparksTimer.fn();
+  assert.equal(apiSparksCalls, callsBeforeHiddenFire, 'Hidden tab must suppress scheduled sparks retry callback');
+
+  // 2f. Hidden tab blocks new price poll timer & clears existing timer on clearSparksRetryTimer
+  ctx.clearSparksRetryTimer();
+  activeTimers.clear();
+  assert.equal(ctx.scheduleNextPricePoll(30000), 0, 'Hidden tab must not schedule price poll');
+  ctx.document.hidden = false;
+  assert.ok(ctx.scheduleNextPricePoll(30000) >= 3000);
+  assert.equal(activeTimers.size, 1);
+  // If offline occurs before scheduled price poll fires, callback does NOT call loadPrices
+  const pendingPriceTimer = Array.from(activeTimers.values())[0];
+  ctx.navigator.onLine = false;
+  pendingPriceTimer.fn();
+  assert.equal(loadPricesCalls, 0, 'Offline state must suppress scheduled price poll callback');
+
+  // 3. Account poll timer respects offline & hidden states too
+  const syncHelperStart = syncSrc.indexOf('const ACCOUNT_POLL_INTERVAL_MS=');
+  const syncHelperEnd = syncSrc.indexOf('function normalizeFeaturedForSig(', syncHelperStart);
+  const acctTimers = new Map();
+  let acctNextId = 1;
+  let pollRemoteCalls = 0;
+  const syncCtx = {
+    Math,
+    Number,
+    Date,
+    Boolean,
+    state: { dirty: false, remoteRevision: 5, user: { remote: true, email: 'user@example.com' } },
+    document: { hidden: false },
+    navigator: { onLine: false },
+    setTimeout: (fn, ms) => {
+      const id = acctNextId++;
+      acctTimers.set(id, { id, fn, ms });
+      return id;
+    },
+    clearTimeout: (id) => {
+      acctTimers.delete(id);
+    },
+    pollRemote: () => {
+      pollRemoteCalls++;
+    }
+  };
+  vm.createContext(syncCtx);
+  vm.runInContext(syncSrc.slice(syncHelperStart, syncHelperEnd), syncCtx);
+
+  assert.equal(syncCtx.scheduleNextAccountPoll(), 0, 'Offline must not schedule account poll');
+  assert.equal(acctTimers.size, 0);
+  syncCtx.navigator.onLine = true;
+  assert.equal(syncCtx.scheduleNextAccountPoll(), 240000);
+  assert.equal(acctTimers.size, 1);
+  // Firing callback after going offline does not call pollRemote
+  const acctTimer = Array.from(acctTimers.values())[0];
+  syncCtx.navigator.onLine = false;
+  acctTimer.fn();
+  assert.equal(pollRemoteCalls, 0, 'Offline state must suppress scheduled account poll callback');
+});
+
+

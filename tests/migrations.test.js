@@ -70,7 +70,8 @@ test('migrations: all SQL files and schema.sql contain zero destructive DDL/DML 
     '004_schema_reconcile.sql',
     '005_android_app_auth.sql',
     '006_price_history_source.sql',
-    '007_price_history_rollups.sql'
+    '007_price_history_rollups.sql',
+    '008_rollup_timestamps.sql'
   ]);
 
   const targets = [
@@ -106,7 +107,8 @@ test('migrations: schema.sql, cumulative SQL migrations (001->002->004->005->006
     '004_schema_reconcile.sql',
     '005_android_app_auth.sql',
     '006_price_history_source.sql',
-    '007_price_history_rollups.sql'
+    '007_price_history_rollups.sql',
+    '008_rollup_timestamps.sql'
   ]) {
     migDb.exec(fs.readFileSync(path.join(MIGRATIONS_DIR, file), 'utf8'));
   }
@@ -139,7 +141,7 @@ test('migrations: schema.sql, cumulative SQL migrations (001->002->004->005->006
     assert.deepEqual(migCols, REQUIRED_SCHEMA_COLUMNS[tbl], `migrations columns mismatch for ${tbl}`);
     totalCols += schemaCols.length;
   }
-  assert.equal(totalCols, 96, 'Expected 96 total columns across 20 tables');
+  assert.equal(totalCols, 100, 'Expected 100 total columns across 20 tables');
 
   const schemaIndexes = getIndexes(schemaDb);
   const migIndexes = getIndexes(migDb);
@@ -195,8 +197,8 @@ test('migrations: audits idempotency of SQL files and proves runtime ensureDatab
     '006_price_history_source.sql uses unconditional ALTER TABLE ADD COLUMN src and fails if 004 already created price_history_v2 with src'
   );
 
-  // 3. Runtime ensureDatabaseMigrations safely reconciles empty, post-001, post-004, and legacy DBs idempotently
-  for (const label of ['empty', 'post-001', 'post-004']) {
+  // 3. Runtime ensureDatabaseMigrations safely reconciles empty, post-001, post-004, and post-007 DBs idempotently
+  for (const label of ['empty', 'post-001', 'post-004', 'post-007']) {
     __resetWorkerStateForTests();
     resetMigrationState();
     const db = new DatabaseSync(':memory:');
@@ -204,6 +206,10 @@ test('migrations: audits idempotency of SQL files and proves runtime ensureDatab
       db.exec(fs.readFileSync(path.join(MIGRATIONS_DIR, '001_fix.sql'), 'utf8'));
     } else if (label === 'post-004') {
       db.exec(fs.readFileSync(path.join(MIGRATIONS_DIR, '004_schema_reconcile.sql'), 'utf8'));
+    } else if (label === 'post-007') {
+      db.exec(fs.readFileSync(path.join(MIGRATIONS_DIR, '004_schema_reconcile.sql'), 'utf8'));
+      db.exec(fs.readFileSync(path.join(MIGRATIONS_DIR, '005_android_app_auth.sql'), 'utf8'));
+      db.exec(fs.readFileSync(path.join(MIGRATIONS_DIR, '007_price_history_rollups.sql'), 'utf8'));
     }
 
     const DB = createSqliteD1Wrapper(db);

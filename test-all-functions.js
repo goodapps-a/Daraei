@@ -1816,7 +1816,8 @@ test('004_schema_reconcile.sql, ensureDatabaseMigrations, and getDatabaseMigrati
     './migrations/004_schema_reconcile.sql',
     './migrations/005_android_app_auth.sql',
     './migrations/006_price_history_source.sql',
-    './migrations/007_price_history_rollups.sql'
+    './migrations/007_price_history_rollups.sql',
+    './migrations/008_rollup_timestamps.sql'
   ];
 
   // 1. Verify no migration file contains destructive statements (DROP TABLE, DROP COLUMN, TRUNCATE, DELETE FROM)
@@ -1908,7 +1909,7 @@ test('004_schema_reconcile.sql, ensureDatabaseMigrations, and getDatabaseMigrati
   assert.equal(status.healthy, true);
   assert.deepEqual(status.missingTables, []);
   assert.deepEqual(status.missingIndexes, []);
-  assert.equal(status.migrations.length, 7);
+  assert.equal(status.migrations.length, 8);
 
   // Verify 100% of pre-existing user, holdings, alert, price history, kv, and rate_limits data was preserved
   const keptUser = legacyDb.prepare("SELECT email, name FROM users WHERE id='u_keep'").get();
@@ -1955,6 +1956,7 @@ test('migration health check detects missing columns across all tables, reports 
   incompleteDb.exec(fs.readFileSync(new URL('./migrations/004_schema_reconcile.sql', import.meta.url), 'utf8'));
   incompleteDb.exec(fs.readFileSync(new URL('./migrations/005_android_app_auth.sql', import.meta.url), 'utf8'));
   incompleteDb.exec(fs.readFileSync(new URL('./migrations/007_price_history_rollups.sql', import.meta.url), 'utf8'));
+  incompleteDb.exec(fs.readFileSync(new URL('./migrations/008_rollup_timestamps.sql', import.meta.url), 'utf8'));
   incompleteDb.exec(`
     DROP TABLE users;
     CREATE TABLE users (id TEXT PRIMARY KEY, email TEXT UNIQUE NOT NULL, name TEXT, created_at INTEGER NOT NULL DEFAULT 0);

@@ -9,7 +9,8 @@ import {
   EDGE_BROADCAST_URL,
   hasPricesKv,
   getCachedBroadcast,
-  setCachedBroadcast
+  setCachedBroadcast,
+  recordKvPut
 } from '../services/settings.js';
 import { getDynamicCryptoIcons } from '../services/icons.js';
 import {
@@ -18,6 +19,7 @@ import {
   PRICE_EDGE_CACHE_MAX_TTL_S,
   SPARKS_EDGE_CACHE_MAX_TTL_S,
   getSnapshotStaleS,
+  readCacheVersion,
   emptyCanonicalSnapshot,
   getIsolatePricesSnapshot,
   getIsolateSparksSnapshot,
@@ -78,16 +80,18 @@ export async function handlePublicRoute(req, env, url, ctx, { corsOrig, corsHead
       }
     } catch {}
 
+    const curCacheVer = await readCacheVersion(env);
     if (!bypassLocalCache && edgeCache) {
       try {
         const cachedRes = await edgeCache.match(PRICES_EDGE_CACHE_KEY);
         if (cachedRes) {
           const cachedAt = Number(cachedRes.headers.get('x-darayi-cached-at') || 0);
+          const cachedVer = Math.floor(Number(cachedRes.headers.get('x-darayi-cache-ver') || 0));
           const snapTs = Number(cachedRes.headers.get('x-darayi-snapshot-at') || 0);
           const snapStatus = cachedRes.headers.get('x-darayi-snapshot-status') || '';
           const cacheAge = cachedAt > 0 ? Math.max(0, now - cachedAt) : PRICE_EDGE_CACHE_MAX_TTL_S;
           const snapAge = snapTs > 0 ? Math.max(0, now - snapTs) : staleLimit + 1;
-          if (snapStatus === 'fresh' && cacheAge < PRICE_EDGE_CACHE_MAX_TTL_S && snapAge <= staleLimit) {
+          if (cachedVer === curCacheVer && snapStatus === 'fresh' && cacheAge < PRICE_EDGE_CACHE_MAX_TTL_S && snapAge <= staleLimit) {
             const remainingTtl = Math.max(
               1,
               Math.min(PRICE_EDGE_CACHE_MAX_TTL_S - cacheAge, Math.max(1, staleLimit - snapAge))
@@ -161,17 +165,19 @@ export async function handlePublicRoute(req, env, url, ctx, { corsOrig, corsHead
       }
     } catch {}
 
+    const curCacheVer = await readCacheVersion(env);
     if (!bypassLocalCache && edgeCache) {
       try {
         const cachedRes = await edgeCache.match(SPARKS_EDGE_CACHE_KEY);
         if (cachedRes) {
           const cachedAt = Number(cachedRes.headers.get('x-darayi-cached-at') || 0);
+          const cachedVer = Math.floor(Number(cachedRes.headers.get('x-darayi-cache-ver') || 0));
           const snapTs = Number(cachedRes.headers.get('x-darayi-sparks-at') || 0);
           const snapStatus = cachedRes.headers.get('x-darayi-sparks-status') || '';
           const cachedEtag = String(cachedRes.headers.get('etag') || '').replace(/^W\//i, '').trim();
           const cacheAge = cachedAt > 0 ? Math.max(0, now - cachedAt) : SPARKS_EDGE_CACHE_MAX_TTL_S;
           const snapAge = snapTs > 0 ? Math.max(0, now - snapTs) : staleLimit + 1;
-          if (snapStatus === 'fresh' && cacheAge < SPARKS_EDGE_CACHE_MAX_TTL_S && snapAge <= staleLimit) {
+          if (cachedVer === curCacheVer && snapStatus === 'fresh' && cacheAge < SPARKS_EDGE_CACHE_MAX_TTL_S && snapAge <= staleLimit) {
             const remainingTtl = Math.max(
               1,
               Math.min(SPARKS_EDGE_CACHE_MAX_TTL_S - cacheAge, Math.max(1, staleLimit - snapAge))
@@ -302,7 +308,11 @@ export async function handleBroadcastRoute(req, env, ctx) {
   setCachedBroadcast(msg, now);
   if (hasPricesKv(env) && ctx?.waitUntil) {
     try {
-      ctx.waitUntil(env.PRICES_KV.put('broadcast:v1', JSON.stringify({ message: msg, t: now })));
+      ctx.waitUntil(
+        env.PRICES_KV.put('broadcast:v1', JSON.stringify({ message: msg, t: now })).then(() => {
+          recordKvPut('broadcast');
+        })
+      );
     } catch {}
   }
   const res = json({ ok: true, message: msg }, 200, { 'cache-control': 'public, max-age=300' });

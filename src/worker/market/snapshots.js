@@ -17,7 +17,7 @@ import {
 } from '../../shared/sparks/index.js';
 import { nowS, json } from '../http.js';
 import { hasPriceHistorySrcColumn } from '../db/migrations.js';
-import { kvGet, hasPricesKv } from '../services/settings.js';
+import { kvGet, hasPricesKv, recordKvPut, recordKvSkip } from '../services/settings.js';
 import {
   serializeLastHistoryMap,
   hydrateLastHistoryFromSnapshot,
@@ -39,6 +39,12 @@ export const COORDINATOR_READ_TTL_S = 5;
 export const PRICES_EDGE_CACHE_KEY = 'https://edge.darayi.local/api/prices';
 export const SPARKS_EDGE_CACHE_KEY = 'https://edge.darayi.local/api/sparks';
 export const SPARKS_EDGE_CACHE_MAX_TTL_S = 60;
+export const CACHE_VERSION_KEY = 'cache:version:v1';
+export const PRICES_KV_MIN_INTERVAL_WITH_DO_S = 900;
+export const PRICES_KV_MIN_INTERVAL_NO_DO_S = 280;
+export const SPARKS_KV_MIN_INTERVAL_WITH_DO_S = 280;
+export const SPARKS_KV_MIN_INTERVAL_NO_DO_S = 280;
+export const SNAPSHOT_KV_UNCHANGED_TTL_S = 1800;
 
 let inMemoryPrices = null;
 let inMemoryPricesTime = 0;
@@ -56,6 +62,51 @@ let inMemoryKvLoaded = false;
 let inMemoryKvLoadedAt = 0;
 let lastKvWriteTime = 0;
 let lastKvSnapshotSig = '';
+let isolateCacheVersion = 0;
+let isolateCacheVersionCheckedAt = 0;
+
+export function getIsolateCacheVersion() {
+  return isolateCacheVersion;
+}
+
+export function syncIsolateCacheVersion(ver, checkedAt = nowS()) {
+  const n = Math.floor(Number(ver) || 0);
+  if (n > isolateCacheVersion) {
+    isolateCacheVersion = n;
+  }
+  isolateCacheVersionCheckedAt = checkedAt;
+  return isolateCacheVersion;
+}
+
+export async function readCacheVersion(env, { force = false } = {}) {
+  const t = nowS();
+  if (!force && isolateCacheVersionCheckedAt > 0 && t - isolateCacheVersionCheckedAt < 15) {
+    return isolateCacheVersion;
+  }
+  let found = null;
+  if (hasPricesKv(env)) {
+    try {
+      const raw = await env.PRICES_KV.get(CACHE_VERSION_KEY, { type: 'json', cacheTtl: 60 });
+      const n = typeof raw === 'number' ? raw : Number(raw?.v ?? raw?.version ?? 0);
+      if (Number.isFinite(n) && n >= 0) found = Math.floor(n);
+    } catch {}
+  } else if (env && env.DB) {
+    try {
+      const row = await kvGet(env, CACHE_VERSION_KEY);
+      if (row && row.v) {
+        const parsed = typeof row.v === 'string' ? JSON.parse(row.v) : row.v;
+        const n = typeof parsed === 'number' ? parsed : Number(parsed?.v ?? parsed?.version ?? 0);
+        if (Number.isFinite(n) && n >= 0) found = Math.floor(n);
+      }
+    } catch {}
+  }
+  if (found !== null) {
+    syncIsolateCacheVersion(found, t);
+  } else {
+    isolateCacheVersionCheckedAt = t;
+  }
+  return isolateCacheVersion;
+}
 
 export function getIsolatePricesSnapshot() {
   return inMemoryPrices;
@@ -105,6 +156,8 @@ export function clearSnapshotsState() {
   inMemoryKvLoadedAt = 0;
   lastKvWriteTime = 0;
   lastKvSnapshotSig = '';
+  isolateCacheVersion = 0;
+  isolateCacheVersionCheckedAt = 0;
 }
 
 export function resetSnapshotsState() {
@@ -210,8 +263,21 @@ export async function readPricesKvSnapshot(env) {
   try {
     const snap = await env.PRICES_KV.get(KV_SNAPSHOT_KEY, { type: 'json', cacheTtl: 60 });
     if (snap && typeof snap === 'object' && snap.items && typeof snap.items === 'object' && Object.keys(snap.items).length > 0) {
+      const snapVer = Math.floor(Number(snap.cacheVersion || 0));
+      if (isolateCacheVersion > 0 && snapVer < isolateCacheVersion) {
+        return null;
+      }
       hydrateLastHistoryFromSnapshot(snap);
-      return normalizeSnapshotMeta(snap);
+      const normalized = normalizeSnapshotMeta(snap);
+      const persistedAt = Math.floor(Number(snap.kvWrittenAt || normalized.checkedAt || normalized.updatedAt || 0));
+      const persistedSig = computeSnapshotSignature(normalized.items, normalized.lastHistory);
+      if (persistedAt > lastKvWriteTime) {
+        lastKvWriteTime = persistedAt;
+        if (persistedSig) lastKvSnapshotSig = persistedSig;
+      } else if (!lastKvSnapshotSig && persistedSig) {
+        lastKvSnapshotSig = persistedSig;
+      }
+      return normalized;
     }
   } catch (e) {
     console.error('KV snapshot read error:', e?.message);
@@ -223,33 +289,45 @@ export async function writePricesKvSnapshot(env, data, forceWrite = false) {
   if (!hasPricesKv(env) || !data || !data.items || !Object.keys(data.items).length) return false;
   const now = nowS();
   const normalized = normalizeSnapshotMeta(data);
+  const refNow = Number(normalized.checkedAt || 0) > 0 ? Math.max(now, Math.floor(Number(normalized.checkedAt))) : now;
   const lastHistory = serializeLastHistoryMap(data.lastHistory);
   data.lastHistory = lastHistory;
   const sig = computeSnapshotSignature(data.items, lastHistory);
 
-  // جلوگیری از نوشتن تکراری Snapshot بدون تغییر در KV (حتی در کران ۵ دقیقه‌ای) مگر پس از گذشت ۳۰ دقیقه برای حفظ طراوت checkedAt
-  if (lastKvWriteTime > 0 && sig && sig === lastKvSnapshotSig && now - lastKvWriteTime < 1800) {
+  // بازیابی متادیتای آخرین نوشتن KV پس از Cold Start (همیشه در حالت DO و در اجراهای زمان‌بندی‌شده) تا داده بدون تغییر دوباره نوشته نشود
+  if (lastKvWriteTime === 0 && (!forceWrite || hasPriceCoordinator(env))) {
+    await readPricesKvSnapshot(env);
+  }
+
+  // جلوگیری از نوشتن تکراری Snapshot بدون تغییر در KV (حتی پس از راه‌اندازی مجدد Isolate) مگر پس از گذشت ۳۰ دقیقه
+  if (lastKvWriteTime > 0 && sig && sig === lastKvSnapshotSig && refNow - lastKvWriteTime < SNAPSHOT_KV_UNCHANGED_TTL_S) {
+    recordKvSkip('pricesSnapshot', 'unchanged');
     return false;
   }
-  // کنترل دفعات نوشتن در KV برای رعایت کامل سقف پلن رایگان Cloudflare (۱۰۰۰ نوشتن در روز؛ کران ۵ دقیقه‌ای = حداکثر ۲۸۸ نوشتن در روز)
-  if (!forceWrite && lastKvWriteTime > 0 && now - lastKvWriteTime < 280) {
+  // کنترل دفعات نوشتن در KV برای رعایت سقف پلن رایگان Cloudflare: وقتی DO فعال است، DO نسخه ۵ دقیقه‌ای را نگه می‌دارد و KV هر ۱۵ دقیقه همگام می‌شود
+  const minInterval = hasPriceCoordinator(env) ? PRICES_KV_MIN_INTERVAL_WITH_DO_S : PRICES_KV_MIN_INTERVAL_NO_DO_S;
+  if (!forceWrite && lastKvWriteTime > 0 && refNow - lastKvWriteTime < minInterval) {
+    recordKvSkip('pricesSnapshot', 'throttled');
     return false;
   }
   try {
     const dirtySparksSince = serializeDirtySparksSinceMap();
     const payload = {
       version: KV_SNAPSHOT_VERSION,
+      cacheVersion: isolateCacheVersion,
+      kvWrittenAt: refNow,
       snapshotId: normalized.snapshotId,
       snapshotSeq: normalized.snapshotSeq,
-      updatedAt: normalized.updatedAt || now,
-      checkedAt: normalized.checkedAt || now,
+      updatedAt: normalized.updatedAt || refNow,
+      checkedAt: normalized.checkedAt || refNow,
       items: data.items,
       feeds: data.feeds || {},
       lastHistory,
       ...(Object.keys(dirtySparksSince).length > 0 ? { dirtySparksSince } : {})
     };
     await env.PRICES_KV.put(KV_SNAPSHOT_KEY, JSON.stringify(payload));
-    lastKvWriteTime = now;
+    recordKvPut('pricesSnapshot');
+    lastKvWriteTime = refNow;
     lastKvSnapshotSig = sig;
     return true;
   } catch (e) {
@@ -286,7 +364,20 @@ export async function readSparksKvSnapshot(env) {
   try {
     const snap = await env.PRICES_KV.get(SPARKS_SNAPSHOT_KEY, { type: 'json', cacheTtl: 60 });
     if (snap && typeof snap === 'object' && snap.sparks && typeof snap.sparks === 'object' && Object.keys(snap.sparks).length > 0) {
-      return normalizeSparksSnapshotMeta(snap);
+      const snapVer = Math.floor(Number(snap.cacheVersion || 0));
+      if (isolateCacheVersion > 0 && snapVer < isolateCacheVersion) {
+        return null;
+      }
+      const normalized = normalizeSparksSnapshotMeta(snap);
+      const persistedAt = Math.floor(Number(snap.kvWrittenAt || normalized.checkedAt || normalized.updatedAt || 0));
+      const persistedSig = computeSparksSignature(normalized.sparks);
+      if (persistedAt > lastSparksKvWriteTime) {
+        lastSparksKvWriteTime = persistedAt;
+        if (persistedSig) lastSparksKvSig = persistedSig;
+      } else if (!lastSparksKvSig && persistedSig) {
+        lastSparksKvSig = persistedSig;
+      }
+      return normalized;
     }
   } catch (e) {
     console.error('KV sparks snapshot read error:', e?.message);
@@ -298,16 +389,28 @@ export async function writeSparksKvSnapshot(env, data, forceWrite = false) {
   if (!hasPricesKv(env) || !data || !data.sparks || !Object.keys(data.sparks).length) return false;
   const now = nowS();
   const normalized = normalizeSparksSnapshotMeta(data);
+  const refNow = Number(normalized.checkedAt || 0) > 0 ? Math.max(now, Math.floor(Number(normalized.checkedAt))) : now;
   const sig = computeSparksSignature(normalized.sparks);
-  if (lastSparksKvWriteTime > 0 && sig && sig === lastSparksKvSig && now - lastSparksKvWriteTime < 1800) {
+
+  // بازیابی متادیتای آخرین نوشتن KV پس از Cold Start
+  if (lastSparksKvWriteTime === 0) {
+    await readSparksKvSnapshot(env);
+  }
+
+  if (lastSparksKvWriteTime > 0 && sig && sig === lastSparksKvSig && refNow - lastSparksKvWriteTime < SNAPSHOT_KV_UNCHANGED_TTL_S) {
+    recordKvSkip('sparksSnapshot', 'unchanged');
     return false;
   }
-  if (!forceWrite && lastSparksKvWriteTime > 0 && now - lastSparksKvWriteTime < 280) {
+  const minInterval = hasPriceCoordinator(env) ? SPARKS_KV_MIN_INTERVAL_WITH_DO_S : SPARKS_KV_MIN_INTERVAL_NO_DO_S;
+  if (!forceWrite && lastSparksKvWriteTime > 0 && refNow - lastSparksKvWriteTime < minInterval) {
+    recordKvSkip('sparksSnapshot', 'throttled');
     return false;
   }
   try {
-    await env.PRICES_KV.put(SPARKS_SNAPSHOT_KEY, JSON.stringify(normalized));
-    lastSparksKvWriteTime = now;
+    const payload = { ...normalized, cacheVersion: isolateCacheVersion, kvWrittenAt: refNow };
+    await env.PRICES_KV.put(SPARKS_SNAPSHOT_KEY, JSON.stringify(payload));
+    recordKvPut('sparksSnapshot');
+    lastSparksKvWriteTime = refNow;
     lastSparksKvSig = sig;
     return true;
   } catch (e) {
@@ -351,6 +454,9 @@ export const getSparks = async (env, opts = {}) => {
       const coordRes = await stub.fetch(new Request('https://price-coordinator.internal/sparks', { method: 'GET' }));
       if (coordRes && coordRes.ok) {
         const body = await coordRes.json();
+        if (Number.isFinite(Number(body?.cacheVersion))) {
+          syncIsolateCacheVersion(body.cacheVersion, t);
+        }
         if (body && body.cooldowns && typeof body.cooldowns === 'object') {
           inMemorySparksCooldowns = body.cooldowns;
         }
@@ -448,6 +554,7 @@ export function buildPublicSparksResponse(sparksObj, env, now = nowS(), extraHea
   const snapshotHeaders = {
     etag,
     'x-darayi-cached-at': String(now),
+    'x-darayi-cache-ver': String(isolateCacheVersion),
     'x-darayi-sparks-at': String(snapCheckedAt),
     'x-darayi-sparks-id': String(out.snapshotId || 'none'),
     'x-darayi-sparks-seq': String(out.snapshotSeq || 0),
@@ -534,6 +641,7 @@ export function buildPublicPricesResponse(pricesObj, env, now = nowS(), extraHea
   const forceNoStore = Boolean(options && options.noStore);
   const snapshotHeaders = {
     'x-darayi-cached-at': String(now),
+    'x-darayi-cache-ver': String(isolateCacheVersion),
     'x-darayi-snapshot-at': String(snapCheckedAt),
     'x-darayi-snapshot-id': String(out.snapshotId || 'none'),
     'x-darayi-snapshot-seq': String(out.snapshotSeq || 0),
@@ -592,6 +700,9 @@ export const getPrices = async (env, opts = {}) => {
       const coordRes = await stub.fetch('https://price-coordinator.internal/snapshot', { method: 'GET' });
       if (coordRes && coordRes.ok) {
         const body = await coordRes.json();
+        if (Number.isFinite(Number(body?.cacheVersion))) {
+          syncIsolateCacheVersion(body.cacheVersion, t);
+        }
         if (body && body.snapshot && body.snapshot.items && Object.keys(body.snapshot.items).length > 0) {
           syncIsolateSnapshot(body.snapshot);
           return inMemoryPrices;

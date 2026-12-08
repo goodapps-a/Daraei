@@ -13,6 +13,7 @@ import {
 import { nowS, json, IN_FLIGHT_WAIT_MS, isInFlightStateActive, waitForCoordinationState } from '../http.js';
 import { kvGet, hasPricesKv } from '../services/settings.js';
 import {
+  CACHE_VERSION_KEY,
   getPriceFreshnessS,
   emptyCanonicalSnapshot,
   normalizeSnapshotMeta,
@@ -31,7 +32,9 @@ import {
 } from '../market/history.js';
 import { refreshPricesLocal } from '../market/refresh.js';
 
-const MAX_DO_HISTORY_CACHE_ENTRIES = 150;
+export const MAX_DO_HISTORY_CACHE_ENTRIES = 150;
+export const HISTORY_CACHE_LRU_KEY = 'hist_cache:lru:v1';
+const HISTORY_CACHE_PREFIX = 'hist_cache:v1:';
 
 export class PriceCoordinator {
   constructor(state, env) {
@@ -49,10 +52,30 @@ export class PriceCoordinator {
     this.historyBundleLoaded = false;
     this.historyCache = new Map();
     this.historyCacheOrder = [];
+    this.historyLruLoaded = false;
+    this._historyLruLoadPromise = null;
+    this._historyLruQueue = Promise.resolve();
     this.historyInFlight = new Map();
     this.historyFailState = new Map();
     this.inFlightState = null;
     this.lastFailureAt = 0;
+    this.cacheVersion = 0;
+    this.cacheVersionLoaded = false;
+  }
+
+  async _ensureCacheVersionLoaded() {
+    if (this.cacheVersionLoaded) return this.cacheVersion;
+    this.cacheVersionLoaded = true;
+    try {
+      if (this.ctx && this.ctx.storage) {
+        const stored = await this.ctx.storage.get(CACHE_VERSION_KEY);
+        const n = typeof stored === 'number' ? stored : Number(stored?.v ?? stored?.version ?? 0);
+        if (Number.isFinite(n) && n > this.cacheVersion) {
+          this.cacheVersion = Math.floor(n);
+        }
+      }
+    } catch {}
+    return this.cacheVersion;
   }
 
   async _ensureLoaded() {
@@ -243,47 +266,8 @@ export class PriceCoordinator {
     }
 
     // ۲. پاک‌کردن مشروط dirtySince فقط پس از ذخیره موفق اسنپ‌شات و تنها زمانی که ts و rev تغییر نکرده باشند
-    if (clearDirtyInput && this.sparksDirtySince && Object.keys(this.sparksDirtySince).length > 0) {
-      let dirtyChanged = false;
-      const nextDirty = { ...this.sparksDirtySince };
-      const nextRevByAsset = { ...(this.sparksDirtyMeta?.revByAsset || {}) };
-      if (Array.isArray(clearDirtyInput)) {
-        for (const id of clearDirtyInput) {
-          if (Object.prototype.hasOwnProperty.call(nextDirty, id)) {
-            delete nextDirty[id];
-            delete nextRevByAsset[id];
-            dirtyChanged = true;
-          }
-        }
-      } else if (typeof clearDirtyInput === 'object') {
-        for (const [id, expected] of Object.entries(clearDirtyInput)) {
-          if (!Object.prototype.hasOwnProperty.call(nextDirty, id)) continue;
-          const expectedTs = Math.floor(Number(expected?.ts || 0));
-          const expectedRev = Number(expected?.rev || 0);
-          const curTs = Math.floor(Number(nextDirty[id] || 0));
-          const curRev = Number(nextRevByAsset[id] || 0);
-          if (expectedTs > 0 && curTs === expectedTs && curRev === expectedRev) {
-            delete nextDirty[id];
-            delete nextRevByAsset[id];
-            dirtyChanged = true;
-          }
-        }
-      }
-      if (dirtyChanged) {
-        const nextMeta = { seq: Number(this.sparksDirtyMeta?.seq || 0), revByAsset: nextRevByAsset };
-        try {
-          if (this.ctx && this.ctx.storage) {
-            await Promise.all([
-              this.ctx.storage.put('sparks:dirty:v1', nextDirty),
-              this.ctx.storage.put('sparks:dirty:meta:v1', nextMeta)
-            ]);
-          }
-          this.sparksDirtySince = nextDirty;
-          this.sparksDirtyMeta = nextMeta;
-        } catch (e) {
-          console.error('PriceCoordinator sparks dirty put error:', e?.message);
-        }
-      }
+    if (clearDirtyInput) {
+      await this._applyClearDirtyTokens(clearDirtyInput);
     }
 
     return {
@@ -293,6 +277,76 @@ export class PriceCoordinator {
       dirtySince: this.sparksDirtySince || {},
       dirtyRev: this.sparksDirtyMeta?.revByAsset || {}
     };
+  }
+
+  async _applyClearDirtyTokens(clearDirtyInput) {
+    if (!clearDirtyInput || !this.sparksDirtySince || Object.keys(this.sparksDirtySince).length === 0) {
+      return {
+        ok: true,
+        cleared: [],
+        dirtySince: this.sparksDirtySince || {},
+        dirtyRev: this.sparksDirtyMeta?.revByAsset || {}
+      };
+    }
+    const cleared = [];
+    const nextDirty = { ...this.sparksDirtySince };
+    const nextRevByAsset = { ...(this.sparksDirtyMeta?.revByAsset || {}) };
+    if (Array.isArray(clearDirtyInput)) {
+      for (const id of clearDirtyInput) {
+        if (Object.prototype.hasOwnProperty.call(nextDirty, id)) {
+          delete nextDirty[id];
+          delete nextRevByAsset[id];
+          cleared.push(id);
+        }
+      }
+    } else if (typeof clearDirtyInput === 'object') {
+      for (const [id, expected] of Object.entries(clearDirtyInput)) {
+        if (!Object.prototype.hasOwnProperty.call(nextDirty, id)) continue;
+        const expectedTs = Math.floor(Number(expected?.ts || 0));
+        const expectedRev = Number(expected?.rev || 0);
+        const curTs = Math.floor(Number(nextDirty[id] || 0));
+        const curRev = Number(nextRevByAsset[id] || 0);
+        if (expectedTs > 0 && curTs === expectedTs && curRev === expectedRev) {
+          delete nextDirty[id];
+          delete nextRevByAsset[id];
+          cleared.push(id);
+        }
+      }
+    }
+    if (cleared.length === 0) {
+      return {
+        ok: true,
+        cleared: [],
+        dirtySince: this.sparksDirtySince || {},
+        dirtyRev: this.sparksDirtyMeta?.revByAsset || {}
+      };
+    }
+    const nextMeta = { seq: Number(this.sparksDirtyMeta?.seq || 0), revByAsset: nextRevByAsset };
+    try {
+      if (this.ctx && this.ctx.storage) {
+        await Promise.all([
+          this.ctx.storage.put('sparks:dirty:v1', nextDirty),
+          this.ctx.storage.put('sparks:dirty:meta:v1', nextMeta)
+        ]);
+      }
+      this.sparksDirtySince = nextDirty;
+      this.sparksDirtyMeta = nextMeta;
+      return {
+        ok: true,
+        cleared,
+        dirtySince: this.sparksDirtySince || {},
+        dirtyRev: this.sparksDirtyMeta?.revByAsset || {}
+      };
+    } catch (e) {
+      console.error('PriceCoordinator sparks dirty put error:', e?.message);
+      return {
+        ok: false,
+        cleared: [],
+        error: e?.message || 'sparks_dirty_clear_failed',
+        dirtySince: this.sparksDirtySince || {},
+        dirtyRev: this.sparksDirtyMeta?.revByAsset || {}
+      };
+    }
   }
 
   async _ensureHistoryBundleLoaded() {
@@ -353,6 +407,68 @@ export class PriceCoordinator {
     }
   }
 
+  _enqueueHistoryLruOp(fn) {
+    const next = this._historyLruQueue.then(fn, fn);
+    this._historyLruQueue = next.catch(() => {});
+    return next;
+  }
+
+  async _ensureHistoryLruLoaded() {
+    if (this.historyLruLoaded) return this.historyCacheOrder;
+    if (this._historyLruLoadPromise) return this._historyLruLoadPromise;
+    this._historyLruLoadPromise = (async () => {
+      try {
+        if (this.ctx && this.ctx.storage) {
+          const storedLru = await this.ctx.storage.get(HISTORY_CACHE_LRU_KEY);
+          if (Array.isArray(storedLru)) {
+            const seen = new Set();
+            const deduped = [];
+            for (let i = storedLru.length - 1; i >= 0; i--) {
+              const k = storedLru[i];
+              if (typeof k === 'string' && k.includes(':') && !seen.has(k)) {
+                seen.add(k);
+                deduped.push(k);
+              }
+            }
+            deduped.reverse();
+            this.historyCacheOrder = deduped;
+            this.historyLruLoaded = true;
+            return this.historyCacheOrder;
+          }
+          // ارتقای یک‌باره از وضعیت قدیمی: اگر شاخص LRU هنوز ذخیره نشده بود، ترتیب کلیدهای موجود را از prefix بازسازی کن
+          if (typeof this.ctx.storage.list === 'function') {
+            const listed = await this.ctx.storage.list({ prefix: HISTORY_CACHE_PREFIX });
+            const items = [];
+            if (listed && typeof listed.entries === 'function') {
+              for (const [storageKey, val] of listed.entries()) {
+                if (typeof storageKey === 'string' && storageKey.startsWith(HISTORY_CACHE_PREFIX)) {
+                  const cacheKey = storageKey.slice(HISTORY_CACHE_PREFIX.length);
+                  if (cacheKey.includes(':')) {
+                    items.push({ cacheKey, at: Number(val?.at || 0) });
+                  }
+                }
+              }
+            }
+            items.sort((a, b) => a.at - b.at || a.cacheKey.localeCompare(b.cacheKey));
+            this.historyCacheOrder = items.map((x) => x.cacheKey);
+            if (this.historyCacheOrder.length > 0) {
+              try {
+                await this.ctx.storage.put(HISTORY_CACHE_LRU_KEY, this.historyCacheOrder.slice());
+              } catch {}
+            }
+          }
+        }
+      } catch (e) {
+        console.error('PriceCoordinator history LRU load error:', e?.message);
+      } finally {
+        this.historyLruLoaded = true;
+        this._historyLruLoadPromise = null;
+      }
+      return this.historyCacheOrder;
+    })();
+    return this._historyLruLoadPromise;
+  }
+
   _touchHistoryCacheKey(cacheKey) {
     const idx = this.historyCacheOrder.indexOf(cacheKey);
     if (idx !== -1) this.historyCacheOrder.splice(idx, 1);
@@ -360,49 +476,84 @@ export class PriceCoordinator {
   }
 
   async _getHistoryCacheEntry(id, range) {
+    await this._ensureHistoryLruLoaded();
     const cacheKey = `${id}:${range}`;
+    let found = null;
     if (this.historyCache.has(cacheKey)) {
-      this._touchHistoryCacheKey(cacheKey);
-      return this.historyCache.get(cacheKey);
-    }
-    const storageKey = getSharedHistoryCacheKey(id, range);
-    try {
-      if (this.ctx && this.ctx.storage) {
-        const stored = await this.ctx.storage.get(storageKey);
-        if (stored && stored.payload && Array.isArray(stored.payload.points)) {
-          this.historyCache.set(cacheKey, stored);
-          this._touchHistoryCacheKey(cacheKey);
-          return stored;
+      found = this.historyCache.get(cacheKey);
+    } else {
+      const storageKey = getSharedHistoryCacheKey(id, range);
+      try {
+        if (this.ctx && this.ctx.storage) {
+          const stored = await this.ctx.storage.get(storageKey);
+          if (stored && stored.payload && Array.isArray(stored.payload.points)) {
+            this.historyCache.set(cacheKey, stored);
+            found = stored;
+          }
         }
-      }
-    } catch {}
-    return null;
+      } catch {}
+    }
+    if (!found) return null;
+    const alreadyTail =
+      this.historyCacheOrder.length > 0 &&
+      this.historyCacheOrder[this.historyCacheOrder.length - 1] === cacheKey;
+    if (!alreadyTail) {
+      await this._enqueueHistoryLruOp(async () => {
+        await this._ensureHistoryLruLoaded();
+        if (
+          this.historyCacheOrder.length > 0 &&
+          this.historyCacheOrder[this.historyCacheOrder.length - 1] === cacheKey
+        ) {
+          return;
+        }
+        this._touchHistoryCacheKey(cacheKey);
+        try {
+          if (this.ctx && this.ctx.storage) {
+            await this.ctx.storage.put(HISTORY_CACHE_LRU_KEY, this.historyCacheOrder.slice());
+          }
+        } catch {}
+      });
+    }
+    return found;
   }
 
   async _putHistoryCacheEntry(id, range, entry) {
-    const cacheKey = `${id}:${range}`;
-    const storageKey = getSharedHistoryCacheKey(id, range);
-    this.historyCache.set(cacheKey, entry);
-    this._touchHistoryCacheKey(cacheKey);
-    while (this.historyCacheOrder.length > MAX_DO_HISTORY_CACHE_ENTRIES) {
-      const oldest = this.historyCacheOrder.shift();
-      if (oldest && oldest !== cacheKey) {
-        this.historyCache.delete(oldest);
-        const sep = oldest.indexOf(':');
-        if (sep > 0 && this.ctx?.storage) {
-          const oldStorageKey = getSharedHistoryCacheKey(oldest.slice(0, sep), oldest.slice(sep + 1));
-          this.ctx.storage.delete(oldStorageKey).catch(() => {});
+    return this._enqueueHistoryLruOp(async () => {
+      await this._ensureHistoryLruLoaded();
+      const cacheKey = `${id}:${range}`;
+      const storageKey = getSharedHistoryCacheKey(id, range);
+      this.historyCache.set(cacheKey, entry);
+      this._touchHistoryCacheKey(cacheKey);
+
+      const evictedStorageKeys = [];
+      while (this.historyCacheOrder.length > MAX_DO_HISTORY_CACHE_ENTRIES) {
+        const oldest = this.historyCacheOrder.shift();
+        if (oldest && oldest !== cacheKey) {
+          this.historyCache.delete(oldest);
+          const sep = oldest.indexOf(':');
+          if (sep > 0) {
+            const oldStorageKey = getSharedHistoryCacheKey(oldest.slice(0, sep), oldest.slice(sep + 1));
+            if (oldStorageKey !== storageKey) {
+              evictedStorageKeys.push(oldStorageKey);
+            }
+          }
         }
       }
-    }
-    try {
-      if (this.ctx && this.ctx.storage) {
-        await this.ctx.storage.put(storageKey, entry);
-      }
-    } catch {}
+
+      try {
+        if (this.ctx && this.ctx.storage) {
+          await this.ctx.storage.put(storageKey, entry);
+          if (evictedStorageKeys.length > 0) {
+            await Promise.allSettled(evictedStorageKeys.map((k) => this.ctx.storage.delete(k)));
+          }
+          await this.ctx.storage.put(HISTORY_CACHE_LRU_KEY, this.historyCacheOrder.slice());
+        }
+      } catch {}
+    });
   }
 
   async _resolveHistoryInDo({ id, range, liveItem = null, pricesItems = null, fallbackPayload = null, nowSec = nowS() }) {
+    await this._ensureCacheVersionLoaded();
     const t = Number.isFinite(nowSec) ? Math.floor(nowSec) : nowS();
     const cacheKey = `${id}:${range}`;
     const ttlSec = range === '1H' || range === '1D' ? 60 : 900;
@@ -489,16 +640,18 @@ export class PriceCoordinator {
         const wroteKv = await writeSharedHistoryCacheKv(this.env, id, range, resolved.payload, t, {
           prevKvWrittenAt: Number(latestEntry?.kvWrittenAt || 0),
           prevKvSig: String(latestEntry?.sig || ''),
+          cacheVersion: this.cacheVersion,
           allowDbKv: false
         }).catch(() => false);
         const nextEntry = {
           at: t,
           sig,
+          cacheVersion: this.cacheVersion,
           kvWrittenAt: wroteKv ? t : Number(latestEntry?.kvWrittenAt || 0),
           payload: resolved.payload
         };
         await this._putHistoryCacheEntry(id, range, nextEntry);
-        const okOut = { ok: true, payload: resolved.payload };
+        const okOut = { ok: true, cacheVersion: this.cacheVersion, payload: resolved.payload };
         jobState.result = okOut;
         jobState.done = true;
         return okOut;
@@ -548,6 +701,13 @@ export class PriceCoordinator {
     const now = nowS();
 
     if (url.pathname === '/clear' && req.method === 'POST') {
+      await this._ensureCacheVersionLoaded();
+      let body = {};
+      try {
+        body = await req.json();
+      } catch {}
+      const requestedMin = Math.floor(Number(body?.minCacheVersion || 0));
+      const nextCacheVersion = Math.max(this.cacheVersion + 1, requestedMin);
       const oldOrder = this.historyCacheOrder.slice();
       this.snapshot = null;
       this.loaded = false;
@@ -561,38 +721,85 @@ export class PriceCoordinator {
       this.historyBundleLoaded = false;
       this.historyCache.clear();
       this.historyCacheOrder = [];
+      this.historyLruLoaded = false;
+      this._historyLruLoadPromise = null;
       this.historyInFlight.clear();
       this.historyFailState.clear();
       this.inFlightState = null;
       this.lastFailureAt = 0;
+      const failedOps = [];
+      let deletedCount = 0;
+      let versionPersisted = true;
       try {
+        await this._enqueueHistoryLruOp(async () => {
+          this.historyCache.clear();
+          this.historyCacheOrder = [];
+          this.historyLruLoaded = false;
+          this._historyLruLoadPromise = null;
+        });
         if (this.ctx && this.ctx.storage) {
-          const delJobs = [
-            this.ctx.storage.delete(KV_SNAPSHOT_KEY),
-            this.ctx.storage.delete(SPARKS_SNAPSHOT_KEY),
-            this.ctx.storage.delete(HISTORY_BUNDLE_KEY),
-            this.ctx.storage.delete('sparks:cooldowns:v1'),
-            this.ctx.storage.delete('sparks:dirty:v1'),
-            this.ctx.storage.delete('sparks:dirty:meta:v1')
-          ];
+          const keysToDelete = new Set([
+            KV_SNAPSHOT_KEY,
+            SPARKS_SNAPSHOT_KEY,
+            HISTORY_BUNDLE_KEY,
+            'sparks:cooldowns:v1',
+            'sparks:dirty:v1',
+            'sparks:dirty:meta:v1',
+            HISTORY_CACHE_LRU_KEY
+          ]);
           for (const ck of oldOrder) {
             const sep = ck.indexOf(':');
             if (sep > 0) {
-              delJobs.push(this.ctx.storage.delete(getSharedHistoryCacheKey(ck.slice(0, sep), ck.slice(sep + 1))));
+              keysToDelete.add(getSharedHistoryCacheKey(ck.slice(0, sep), ck.slice(sep + 1)));
             }
           }
           if (typeof this.ctx.storage.list === 'function') {
             try {
-              const listed = await this.ctx.storage.list({ prefix: 'hist_cache:v1:' });
+              const listed = await this.ctx.storage.list({ prefix: HISTORY_CACHE_PREFIX });
               if (listed && typeof listed.keys === 'function') {
-                for (const k of listed.keys()) delJobs.push(this.ctx.storage.delete(k));
+                for (const k of listed.keys()) keysToDelete.add(k);
               }
-            } catch {}
+            } catch (e) {
+              failedOps.push({ op: 'list_hist_cache', error: e?.message || 'list_failed' });
+            }
           }
-          await Promise.allSettled(delJobs);
+          const keyList = Array.from(keysToDelete);
+          const delResults = await Promise.allSettled(keyList.map((k) => this.ctx.storage.delete(k)));
+          for (let i = 0; i < delResults.length; i++) {
+            if (delResults[i].status === 'rejected') {
+              failedOps.push({ op: 'delete', key: keyList[i], error: delResults[i].reason?.message || 'delete_failed' });
+            } else {
+              deletedCount++;
+            }
+          }
+          try {
+            await this.ctx.storage.put(CACHE_VERSION_KEY, { v: nextCacheVersion, updatedAt: now });
+            this.cacheVersion = nextCacheVersion;
+          } catch (e) {
+            versionPersisted = false;
+            failedOps.push({ op: 'put_cache_version', error: e?.message || 'put_failed' });
+          }
+        } else {
+          this.cacheVersion = nextCacheVersion;
         }
-      } catch {}
-      return json({ ok: true });
+      } catch (e) {
+        versionPersisted = false;
+        failedOps.push({ op: 'clear_storage', error: e?.message || 'clear_failed' });
+      }
+      if (!versionPersisted || failedOps.length > 0) {
+        return json(
+          {
+            ok: false,
+            partialFailure: true,
+            cacheVersion: this.cacheVersion,
+            deletedCount,
+            failedCount: failedOps.length,
+            errors: failedOps
+          },
+          500
+        );
+      }
+      return json({ ok: true, cacheVersion: this.cacheVersion, deletedCount });
     }
 
     if (url.pathname === '/sparks-dirty' && req.method === 'POST') {
@@ -647,11 +854,36 @@ export class PriceCoordinator {
       });
     }
 
-    if (url.pathname === '/sparks') {
+    if (url.pathname === '/sparks-dirty-clear' && req.method === 'POST') {
       await this._ensureSparksLoaded();
+      let body = {};
+      try {
+        body = await req.json();
+      } catch {}
+      const fromCron = Boolean(body && body.fromCron === true);
+      const source = typeof body?.source === 'string' ? body.source : fromCron ? 'cron' : '';
+      if (!(fromCron || source === 'cron' || source === 'admin')) {
+        return json({ ok: false, blocked: true, error: 'server_scheduled_only' }, 403);
+      }
+      const clearArg =
+        body.clearDirtyTokens && typeof body.clearDirtyTokens === 'object' && !Array.isArray(body.clearDirtyTokens)
+          ? body.clearDirtyTokens
+          : Array.isArray(body.clearDirtyIds)
+            ? body.clearDirtyIds
+            : null;
+      const result = await this._applyClearDirtyTokens(clearArg);
+      if (!result.ok) {
+        return json(result, 500);
+      }
+      return json(result);
+    }
+
+    if (url.pathname === '/sparks') {
+      await Promise.all([this._ensureSparksLoaded(), this._ensureCacheVersionLoaded()]);
       if (req.method === 'GET') {
         return json({
           ok: true,
+          cacheVersion: this.cacheVersion,
           snapshot: this.sparksSnapshot ? normalizeSparksSnapshotMeta(this.sparksSnapshot) : emptySparksSnapshot(),
           cooldowns: this.sparksCooldowns || {},
           dirtySince: this.sparksDirtySince || {},
@@ -720,10 +952,11 @@ export class PriceCoordinator {
     }
 
     if (url.pathname === '/history-bundle') {
-      await this._ensureHistoryBundleLoaded();
+      await Promise.all([this._ensureHistoryBundleLoaded(), this._ensureCacheVersionLoaded()]);
       if (req.method === 'GET') {
         return json({
           ok: true,
+          cacheVersion: this.cacheVersion,
           bundle: this.historyBundle ? normalizeHistoryBundleMeta(this.historyBundle) : emptyHistoryBundle()
         });
       }
@@ -776,11 +1009,12 @@ export class PriceCoordinator {
       return json(out);
     }
 
-    await this._ensureLoaded();
+    await Promise.all([this._ensureLoaded(), this._ensureCacheVersionLoaded()]);
 
     if (url.pathname === '/snapshot' && req.method === 'GET') {
       return json({
         ok: true,
+        cacheVersion: this.cacheVersion,
         snapshot: this.snapshot ? normalizeSnapshotMeta(this.snapshot) : emptyCanonicalSnapshot()
       });
     }

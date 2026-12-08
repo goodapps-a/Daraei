@@ -1,15 +1,23 @@
 // Cloudflare Cron scheduled jobs: periodic market refresh, sparkline persistence, alerts, and daily cleanup
 import { KV_SNAPSHOT_KEY } from '../../shared/market/index.js';
+import { PRECOMPUTED_HISTORY_ASSET_IDS } from '../../shared/history/index.js';
 import { nowS } from '../http.js';
 import { isSchemaMigrationsEnsured, ensureDatabaseMigrations, ensureTableColumns } from '../db/migrations.js';
 import { kvPut, hasPricesKv } from '../services/settings.js';
 import { checkAlerts } from '../services/alerts.js';
-import { serializeLastHistoryMap } from '../market/d1-history.js';
+import {
+  serializeLastHistoryMap,
+  clearSparksDirtySinceIfUnchanged,
+  hydrateDirtySparksSince,
+  clearDirtySparksInCoordinator
+} from '../market/d1-history.js';
 import {
   PRICES_EDGE_CACHE_KEY,
   syncIsolateSnapshot,
+  syncIsolateSparksDirtyState,
   getIsolatePricesSnapshot,
   getIsolateSparksSnapshot,
+  hasPriceCoordinator,
   writePricesKvSnapshot,
   buildPublicPricesResponse,
   recordD1DomesticHistory
@@ -40,9 +48,16 @@ export async function runCron(env, opts = {}) {
   }
   // ۲. آماده‌سازی و ذخیره مرکزی نمودارهای کوچک (Sparklines) تمام ارزها روی سرور قبل از انتشار متادیتای اسنپ‌شات قیمت‌ها
   let sparksSnap = null;
+  let deferredDirtyInfo = null;
   if (updatedCount > 0 && currentPrices && Object.keys(currentPrices.items || {}).length) {
     try {
-      sparksSnap = await buildAndPersistServerSparks(env, currentPrices, t, opts);
+      sparksSnap = await buildAndPersistServerSparks(env, currentPrices, t, {
+        ...opts,
+        deferDirtyClearForIds: PRECOMPUTED_HISTORY_ASSET_IDS,
+        onDirtyConsumed: (info) => {
+          deferredDirtyInfo = info;
+        }
+      });
     } catch (e) {
       console.error('buildAndPersistServerSparks error:', e?.message);
     }
@@ -50,7 +65,7 @@ export async function runCron(env, opts = {}) {
   // ۳. ذخیره Snapshot مرکزی معتبر قیمت‌ها در Cloudflare KV یا D1 (در صورت خطا، آخرین اسنپ‌شات معتبر قبلی دست‌نخورده می‌ماند)
   if (updatedCount > 0 && currentPrices && Object.keys(currentPrices.items || {}).length) {
     if (hasPricesKv(env)) {
-      await writePricesKvSnapshot(env, currentPrices, true);
+      await writePricesKvSnapshot(env, currentPrices, Boolean(opts?.force || source === 'admin'));
     } else if (env && env.DB) {
       currentPrices.lastHistory = serializeLastHistoryMap(currentPrices.lastHistory);
       await kvPut(env, KV_SNAPSHOT_KEY, currentPrices, t);
@@ -74,14 +89,45 @@ export async function runCron(env, opts = {}) {
   const sent = updatedCount > 0 ? await checkAlerts(env, items) : 0;
   // ۵. آماده‌سازی زمان‌بندی‌شده تمام بازه‌های نمودار دلار و تتر در حافظه مشترک (بدون نیاز به محاسبه در درخواست کاربر)
   let historyBundle = null;
+  let bundlePersistResult = null;
+  const deferredDirtyIds = Array.from(
+    new Set([
+      ...Object.keys(deferredDirtyInfo?.deferredDoTokens || {}),
+      ...Object.keys(deferredDirtyInfo?.deferredLocalTokens || {})
+    ])
+  );
   if (currentPrices && Object.keys(currentPrices.items || {}).length) {
     try {
       historyBundle = await buildAndPersistServerHistoryBundle(env, currentPrices, t, {
         ...opts,
-        updatedIds: refreshed?.updated || []
+        updatedIds: refreshed?.updated || [],
+        dirtyAssetIds: deferredDirtyIds,
+        onPersistResult: (res) => {
+          bundlePersistResult = res;
+        }
       });
     } catch (e) {
+      bundlePersistResult = { ok: false, reason: e?.message || 'history_bundle_exception' };
       console.error('buildAndPersistServerHistoryBundle error:', e?.message);
+    }
+  }
+  // ۶. پاک‌کردن مشروط dirtySince دارایی‌های پیش‌محاسبه‌شده (usd/usdt) فقط پس از موفقیت هم‌زمان اسپارک‌ها و بسته نمودارها
+  if (deferredDirtyInfo?.sparksSucceeded === true && bundlePersistResult?.ok === true) {
+    const doTokens = deferredDirtyInfo.deferredDoTokens || {};
+    const localTokens = deferredDirtyInfo.deferredLocalTokens || {};
+    if (hasPriceCoordinator(env) && Object.keys(doTokens).length > 0) {
+      const clearRes = await clearDirtySparksInCoordinator(env, doTokens, { source });
+      if (clearRes && clearRes.ok) {
+        if (clearRes.dirtySince && typeof clearRes.dirtySince === 'object') {
+          syncIsolateSparksDirtyState(clearRes.dirtySince, clearRes.dirtyRev || {});
+          hydrateDirtySparksSince(clearRes.dirtySince);
+        }
+        if (Object.keys(localTokens).length > 0) {
+          clearSparksDirtySinceIfUnchanged(localTokens);
+        }
+      }
+    } else if (Object.keys(localTokens).length > 0) {
+      clearSparksDirtySinceIfUnchanged(localTokens);
     }
   }
   const currentSparks = getIsolateSparksSnapshot();

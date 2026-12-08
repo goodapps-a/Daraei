@@ -25,7 +25,7 @@ import {
   resolveExchangeCryptoHistory
 } from '../../shared/history/index.js';
 import { nowS, json, HttpError, IN_FLIGHT_WAIT_MS, isInFlightStateActive, waitForCoordinationState } from '../http.js';
-import { kvGet, kvPut, hasPricesKv } from '../services/settings.js';
+import { kvGet, kvPut, hasPricesKv, recordKvPut, recordKvSkip } from '../services/settings.js';
 import {
   getDomesticIntradayTicks,
   getDirtySparksSinceMap,
@@ -37,6 +37,10 @@ import {
   ASSETS,
   getPrices,
   getSnapshotStaleS,
+  getIsolateCacheVersion,
+  syncIsolateCacheVersion,
+  readCacheVersion,
+  getIsolateSparksDirtySince,
   hasPriceCoordinator,
   getPriceCoordinatorStub
 } from './snapshots.js';
@@ -60,6 +64,12 @@ const WALLEX_MEMO_TTL_S = 30;
 const BUNDLE_INTRADAY_TTL_MIN_S = 360;
 const BUNDLE_MULTIDAY_TTL_S = 1800;
 const BUNDLE_MULTIDAY_BUILD_INTERVAL_S = 900;
+export const BUNDLE_KV_MIN_INTERVAL_WITH_DO_S = 600;
+export const BUNDLE_KV_MIN_INTERVAL_NO_DO_S = 240;
+export const BUNDLE_KV_UNCHANGED_TTL_S = 1800;
+export const SHARED_HIST_KV_INTRADAY_INTERVAL_WITH_DO_S = 900;
+export const SHARED_HIST_KV_MULTIDAY_INTERVAL_WITH_DO_S = 3600;
+export const SHARED_HIST_KV_UNCHANGED_TTL_S = 3600;
 
 export function clearHistoryCaches() {
   dailyArchiveMemCache.clear();
@@ -82,13 +92,30 @@ export function getSharedHistoryCacheKey(id, range) {
   return `hist_cache:v1:${id}:${range}`;
 }
 
-export async function readHistoryBundleKv(env) {
+export function getEdgeHistoryCacheUrl(id, range, cacheVersion = 0) {
+  const ver = Math.max(0, Math.floor(Number(cacheVersion) || 0));
+  return `https://edge.darayi.local/api/history?id=${encodeURIComponent(id)}&range=${encodeURIComponent(range)}&v=${ver}`;
+}
+
+export async function readHistoryBundleKv(env, minCacheVersion = getIsolateCacheVersion()) {
+  const minVer = Math.max(0, Math.floor(Number(minCacheVersion) || 0));
   if (hasPricesKv(env)) {
     try {
       const saved = await env.PRICES_KV.get(HISTORY_BUNDLE_KEY, { type: 'json', cacheTtl: 60 });
       if (saved && typeof saved === 'object' && saved.assets && Object.keys(saved.assets).length > 0) {
+        const savedVer = Math.floor(Number(saved.cacheVersion || 0));
+        if (minVer > 0 && savedVer < minVer) return null;
         const normalized = normalizeHistoryBundleMeta(saved);
-        if (normalized.bundleId) return normalized;
+        if (normalized.bundleId) {
+          const persistedAt = Math.floor(Number(saved.kvWrittenAt || normalized.checkedAt || normalized.updatedAt || 0));
+          if (persistedAt > lastBundleKvWriteTime) {
+            lastBundleKvWriteTime = persistedAt;
+            if (normalized.sig) lastBundleKvSig = normalized.sig;
+          } else if (!lastBundleKvSig && normalized.sig) {
+            lastBundleKvSig = normalized.sig;
+          }
+          return normalized;
+        }
       }
     } catch {}
   }
@@ -98,6 +125,8 @@ export async function readHistoryBundleKv(env) {
       if (row && row.v) {
         const parsed = typeof row.v === 'string' ? JSON.parse(row.v) : row.v;
         if (parsed && typeof parsed === 'object' && parsed.assets && Object.keys(parsed.assets).length > 0) {
+          const savedVer = Math.floor(Number(parsed.cacheVersion || 0));
+          if (minVer > 0 && savedVer < minVer) return null;
           const normalized = normalizeHistoryBundleMeta(parsed);
           if (normalized.bundleId) return normalized;
         }
@@ -109,49 +138,72 @@ export async function readHistoryBundleKv(env) {
 
 async function writeHistoryBundleKv(env, bundle, forceWrite = false, allowDbFallback = false) {
   const normalized = normalizeHistoryBundleMeta(bundle);
-  if (!normalized.bundleId) return false;
-  const now = nowS();
+  if (!normalized.bundleId) return { ok: false, written: false, reason: 'invalid_bundle' };
+  const now = Math.max(nowS(), Math.floor(Number(normalized.checkedAt || normalized.updatedAt || 0)));
+  if (hasPricesKv(env) && lastBundleKvWriteTime === 0) {
+    await readHistoryBundleKv(env);
+  }
   if (
     lastBundleKvWriteTime > 0 &&
     normalized.sig &&
     normalized.sig === lastBundleKvSig &&
-    now - lastBundleKvWriteTime < 1500
+    now - lastBundleKvWriteTime < BUNDLE_KV_UNCHANGED_TTL_S
   ) {
-    return false;
+    recordKvSkip('historyBundle', 'unchanged');
+    return { ok: true, written: false, skipped: 'unchanged' };
   }
-  if (!forceWrite && lastBundleKvWriteTime > 0 && now - lastBundleKvWriteTime < 240 && normalized.sig === lastBundleKvSig) {
-    return false;
+  const minInterval = hasPriceCoordinator(env) ? BUNDLE_KV_MIN_INTERVAL_WITH_DO_S : BUNDLE_KV_MIN_INTERVAL_NO_DO_S;
+  if (!forceWrite && lastBundleKvWriteTime > 0 && now - lastBundleKvWriteTime < minInterval) {
+    recordKvSkip('historyBundle', 'throttled');
+    return { ok: true, written: false, skipped: 'throttled' };
   }
+  const cacheVersion = getIsolateCacheVersion();
+  const payloadToStore = { ...normalized, cacheVersion, kvWrittenAt: now };
   if (hasPricesKv(env)) {
     try {
-      await env.PRICES_KV.put(HISTORY_BUNDLE_KEY, JSON.stringify(normalized), { expirationTtl: 21600 });
+      await env.PRICES_KV.put(HISTORY_BUNDLE_KEY, JSON.stringify(payloadToStore), { expirationTtl: 21600 });
+      recordKvPut('historyBundle');
       lastBundleKvWriteTime = now;
       lastBundleKvSig = normalized.sig;
-      return true;
-    } catch {
-      return false;
+      return { ok: true, written: true };
+    } catch (e) {
+      return { ok: false, written: false, error: e?.message || 'kv_put_failed' };
     }
   }
   if (allowDbFallback && env && env.DB) {
     try {
-      await kvPut(env, HISTORY_BUNDLE_KEY, normalized, now);
+      await kvPut(env, HISTORY_BUNDLE_KEY, payloadToStore, now);
       lastBundleKvWriteTime = now;
       lastBundleKvSig = normalized.sig;
-      return true;
-    } catch {}
+      return { ok: true, written: true };
+    } catch (e) {
+      return { ok: false, written: false, error: e?.message || 'db_kv_put_failed' };
+    }
   }
-  return false;
+  return { ok: true, written: false, skipped: 'no_store' };
 }
 
-export async function getSharedHistoryCacheKv(env, id, range) {
+export async function getSharedHistoryCacheKv(env, id, range, expectedCacheVersion = getIsolateCacheVersion()) {
   const key = getSharedHistoryCacheKey(id, range);
+  const expectedVer = Math.max(0, Math.floor(Number(expectedCacheVersion) || 0));
   if (hasPricesKv(env)) {
     try {
       const saved = await env.PRICES_KV.get(key, { type: 'json', cacheTtl: 60 });
       if (saved && saved.payload && Array.isArray(saved.payload.points) && saved.payload.points.length >= 2) {
+        const savedVer = Math.floor(Number(saved.cacheVersion || 0));
+        if (expectedVer > 0 && savedVer < expectedVer) return null;
+        const savedAt = Number(saved.at) || 0;
+        const savedSig = typeof saved.sig === 'string' ? saved.sig : '';
+        if (savedAt > 0) {
+          const prevLocal = sharedKvWriteMeta.get(key);
+          if (!prevLocal || savedAt > Number(prevLocal.at || 0)) {
+            setBoundedMapEntry(sharedKvWriteMeta, key, { at: savedAt, sig: savedSig }, 400);
+          }
+        }
         return {
-          at: Number(saved.at) || 0,
-          sig: typeof saved.sig === 'string' ? saved.sig : '',
+          at: savedAt,
+          sig: savedSig,
+          cacheVersion: savedVer,
           payload: saved.payload
         };
       }
@@ -163,9 +215,12 @@ export async function getSharedHistoryCacheKv(env, id, range) {
       if (row && row.v) {
         const parsed = typeof row.v === 'string' ? JSON.parse(row.v) : row.v;
         if (parsed && parsed.payload && Array.isArray(parsed.payload.points) && parsed.payload.points.length >= 2) {
+          const savedVer = Math.floor(Number(parsed.cacheVersion || 0));
+          if (expectedVer > 0 && savedVer < expectedVer) return null;
           return {
             at: Number(parsed.at) || 0,
             sig: typeof parsed.sig === 'string' ? parsed.sig : '',
+            cacheVersion: savedVer,
             payload: parsed.payload
           };
         }
@@ -180,19 +235,43 @@ export async function writeSharedHistoryCacheKv(env, id, range, payload, nowSec 
   const key = getSharedHistoryCacheKey(id, range);
   const sig = computeSingleChartSignature(payload);
   const localMeta = sharedKvWriteMeta.get(key);
-  const prevAt = Math.max(Number(opts.prevKvWrittenAt || 0), Number(localMeta?.at || 0));
-  const prevSig = String(opts.prevKvSig || localMeta?.sig || '');
-  const minInterval = range === '1H' || range === '1D' ? 240 : 900;
+  let prevAt = Math.max(Number(opts.prevKvWrittenAt || 0), Number(localMeta?.at || 0));
+  let prevSig = String(opts.prevKvSig || localMeta?.sig || '');
 
-  if (prevAt > 0) {
-    if (prevSig && prevSig === sig && nowSec - prevAt < 900) return false;
-    if (nowSec - prevAt < minInterval) return false;
+  // بازیابی متادیتای آخرین نوشتن KV پس از Cold Start برای جلوگیری از نوشتن تکراری
+  if (prevAt === 0 && hasPricesKv(env)) {
+    const existing = await getSharedHistoryCacheKv(env, id, range);
+    if (existing && existing.at > 0) {
+      prevAt = existing.at;
+      prevSig = existing.sig || prevSig;
+    }
   }
 
-  const record = { at: nowSec, sig, payload };
+  const withDo = hasPriceCoordinator(env);
+  const minInterval =
+    range === '1H' || range === '1D'
+      ? (withDo ? SHARED_HIST_KV_INTRADAY_INTERVAL_WITH_DO_S : 600)
+      : (withDo ? SHARED_HIST_KV_MULTIDAY_INTERVAL_WITH_DO_S : 1800);
+
+  if (prevAt > 0) {
+    if (prevSig && prevSig === sig && nowSec - prevAt < SHARED_HIST_KV_UNCHANGED_TTL_S) {
+      recordKvSkip('historyItem', 'unchanged');
+      return false;
+    }
+    if (nowSec - prevAt < minInterval) {
+      recordKvSkip('historyItem', 'throttled');
+      return false;
+    }
+  }
+
+  const cacheVersion = Number.isFinite(Number(opts.cacheVersion))
+    ? Math.max(0, Math.floor(Number(opts.cacheVersion)))
+    : getIsolateCacheVersion();
+  const record = { at: nowSec, sig, cacheVersion, payload };
   if (hasPricesKv(env)) {
     try {
       await env.PRICES_KV.put(key, JSON.stringify(record), { expirationTtl: 21600 });
+      recordKvPut('historyItem');
       setBoundedMapEntry(sharedKvWriteMeta, key, { at: nowSec, sig }, 400);
       return true;
     } catch {
@@ -675,11 +754,37 @@ export async function buildAndPersistServerHistoryBundle(env, pricesSnap, nowSec
   const prevAssets = prevBundle.assets && typeof prevBundle.assets === 'object' ? prevBundle.assets : {};
   const items = pricesSnap && pricesSnap.items && typeof pricesSnap.items === 'object' ? pricesSnap.items : {};
 
+  const reportPersistResult = (result) => {
+    if (typeof opts.onPersistResult === 'function') {
+      try {
+        opts.onPersistResult(result);
+      } catch {}
+    }
+  };
+
   if (!Object.keys(items).length && !Object.keys(prevAssets).length) {
+    reportPersistResult({ ok: false, reason: 'empty_inputs' });
     return prevBundle;
   }
 
+  const dirtyAssetSet = new Set();
   const dirtyMap = getDirtySparksSinceMap();
+  if (dirtyMap instanceof Map) {
+    for (const [id, ts] of dirtyMap.entries()) {
+      if (id && Number(ts) > 1500000000) dirtyAssetSet.add(id);
+    }
+  }
+  const doDirtyObj = getIsolateSparksDirtySince();
+  if (doDirtyObj && typeof doDirtyObj === 'object') {
+    for (const [id, ts] of Object.entries(doDirtyObj)) {
+      if (id && Number(ts) > 1500000000) dirtyAssetSet.add(id);
+    }
+  }
+  if (Array.isArray(opts.dirtyAssetIds)) {
+    for (const id of opts.dirtyAssetIds) {
+      if (id) dirtyAssetSet.add(id);
+    }
+  }
   const forceAll = Boolean(opts.force || opts.source === 'admin');
   const updatedSet = new Set(Array.isArray(opts.updatedIds) ? opts.updatedIds : []);
 
@@ -692,10 +797,10 @@ export async function buildAndPersistServerHistoryBundle(env, pricesSnap, nowSec
     const age = Math.max(0, t - Number(prevEntry.cachedAt || prevBundle.checkedAt || 0));
     if (isIntraday) {
       if (updatedSet.has(assetId)) return true;
-      if (dirtyMap.has(assetId)) return true;
+      if (dirtyAssetSet.has(assetId)) return true;
       return age >= 240;
     }
-    if (dirtyMap.has(assetId)) return true;
+    if (dirtyAssetSet.has(assetId)) return true;
     return age >= BUNDLE_MULTIDAY_BUILD_INTERVAL_S;
   };
 
@@ -764,6 +869,7 @@ export async function buildAndPersistServerHistoryBundle(env, pricesSnap, nowSec
 
   const nextAssets = {};
   let anyUpdated = false;
+  const dirtyFailedAssets = new Set();
 
   for (const assetId of PRECOMPUTED_HISTORY_ASSET_IDS) {
     const prevAssetRanges = prevAssets[assetId] && typeof prevAssets[assetId] === 'object' ? prevAssets[assetId] : {};
@@ -820,18 +926,23 @@ export async function buildAndPersistServerHistoryBundle(env, pricesSnap, nowSec
           data: resolved.payload
         };
         anyUpdated = true;
-      } else if (prevEntry?.data?.points?.length >= 2) {
-        // در صورت خطای موقت منبع، داده معتبر قبلی هرگز با داده ناقص یا خالی جایگزین نمی‌شود
-        nextAssetRanges[range] = {
-          cachedAt: Number(prevEntry.cachedAt) || Number(prevBundle.checkedAt) || t,
-          data: {
-            ...prevEntry.data,
-            stale: true,
-            cachedFallback: true,
-            dataStatus: prevEntry.data.isDomestic ? 'archived' : 'published',
-            sourceError: resolved.reason || 'upstream_unavailable'
-          }
-        };
+      } else {
+        if (dirtyAssetSet.has(assetId) && prevEntry?.data?.points?.length >= 2) {
+          dirtyFailedAssets.add(assetId);
+        }
+        if (prevEntry?.data?.points?.length >= 2) {
+          // در صورت خطای موقت منبع، داده معتبر قبلی هرگز با داده ناقص یا خالی جایگزین نمی‌شود
+          nextAssetRanges[range] = {
+            cachedAt: Number(prevEntry.cachedAt) || Number(prevBundle.checkedAt) || t,
+            data: {
+              ...prevEntry.data,
+              stale: true,
+              cachedFallback: true,
+              dataStatus: prevEntry.data.isDomestic ? 'archived' : 'published',
+              sourceError: resolved.reason || 'upstream_unavailable'
+            }
+          };
+        }
       }
     }
 
@@ -841,14 +952,22 @@ export async function buildAndPersistServerHistoryBundle(env, pricesSnap, nowSec
   }
 
   if (!Object.keys(nextAssets).length) {
+    reportPersistResult({ ok: false, reason: 'no_valid_assets' });
     return prevBundle;
   }
 
   const nextSig = computeHistoryBundleSignature(nextAssets);
   const sigChanged = !prevBundle.bundleId || nextSig !== prevBundle.sig;
   const ageSinceCheck = Math.max(0, t - Number(prevBundle.checkedAt || 0));
+  const hasDirtyFailure = dirtyFailedAssets.size > 0;
 
   if (!sigChanged && ageSinceCheck < 300 && !forceAll) {
+    reportPersistResult({
+      ok: !hasDirtyFailure,
+      unchanged: true,
+      dirtyFailedAssets: Array.from(dirtyFailedAssets),
+      reason: hasDirtyFailure ? 'dirty_resolve_failed' : 'unchanged'
+    });
     return prevBundle;
   }
 
@@ -866,6 +985,9 @@ export async function buildAndPersistServerHistoryBundle(env, pricesSnap, nowSec
   });
 
   const useCoordinator = hasPriceCoordinator(env);
+  let doSaved = false;
+  let doRejected = false;
+  let doError = null;
   if (useCoordinator) {
     try {
       const stub = getPriceCoordinatorStub(env);
@@ -882,32 +1004,67 @@ export async function buildAndPersistServerHistoryBundle(env, pricesSnap, nowSec
       );
       if (res) {
         const body = await res.json().catch(() => null);
-        if ((res.status === 409 || body?.rejected) && body?.bundle?.bundleId) {
-          const canonical = normalizeHistoryBundleMeta(body.bundle);
-          inMemoryHistoryBundle = canonical;
-          inMemoryBundleLoadedAt = nowS();
+        if (res.status === 409 || body?.rejected) {
+          doRejected = true;
+          const canonical = body?.bundle?.bundleId ? normalizeHistoryBundleMeta(body.bundle) : prevBundle;
+          if (canonical && canonical.bundleId) {
+            inMemoryHistoryBundle = { ...canonical, cacheVersion: getIsolateCacheVersion() };
+            inMemoryBundleLoadedAt = nowS();
+          }
+          reportPersistResult({ ok: false, persisted: false, rejected: true, reason: 'stale_history_bundle' });
           return canonical;
         }
-        if (res.ok && body?.bundle?.bundleId) {
-          nextBundle = normalizeHistoryBundleMeta(body.bundle);
+        if (res.ok && body?.ok !== false && body?.stored !== false) {
+          doSaved = true;
+          if (body?.bundle?.bundleId) {
+            nextBundle = normalizeHistoryBundleMeta(body.bundle);
+          }
+        } else {
+          doError = body?.error || `do_http_${res.status}`;
         }
+      } else {
+        doError = 'do_no_response';
       }
-    } catch {}
+    } catch (e) {
+      doError = e?.message || 'do_persist_exception';
+    }
+    if (!doSaved && !doRejected) {
+      // وقتی DO فعال است اما ذخیره شکست می‌خورد، هرگز بسته تأییدنشده را روی KV نمی‌نویسیم و به وضعیت معتبر قبلی برمی‌گردیم
+      reportPersistResult({ ok: false, persisted: false, error: doError || 'do_persist_failed', reason: doError || 'do_persist_failed' });
+      return prevBundle;
+    }
   }
 
-  await writeHistoryBundleKv(env, nextBundle, Boolean(forceAll || sigChanged), !useCoordinator);
+  const forceKvBundle = Boolean(!useCoordinator || forceAll || opts?.source === 'admin' || (dirtyAssetSet.size > 0 && sigChanged));
+  const kvRes = await writeHistoryBundleKv(env, nextBundle, forceKvBundle, !useCoordinator);
+  if (!useCoordinator && !kvRes.ok) {
+    reportPersistResult({ ok: false, persisted: false, error: kvRes.error || 'kv_write_failed', reason: kvRes.error || 'kv_write_failed' });
+    return prevBundle;
+  }
 
-  inMemoryHistoryBundle = nextBundle;
+  const bundleCacheVer = getIsolateCacheVersion();
+  inMemoryHistoryBundle = { ...nextBundle, cacheVersion: bundleCacheVer };
   inMemoryBundleLoadedAt = nowS();
   for (const aid of Object.keys(nextBundle.assets)) {
     for (const r of Object.keys(nextBundle.assets[aid])) {
       const entry = nextBundle.assets[aid][r];
       if (entry?.data?.points?.length >= 2) {
-        setBoundedMapEntry(historyMemCache, `${aid}:${r}`, { at: Number(entry.cachedAt) || t, data: entry.data }, 400);
+        setBoundedMapEntry(
+          historyMemCache,
+          `${aid}:${r}`,
+          { at: Number(entry.cachedAt) || t, cacheVersion: bundleCacheVer, data: entry.data },
+          400
+        );
       }
     }
   }
 
+  reportPersistResult({
+    ok: !hasDirtyFailure,
+    persisted: true,
+    dirtyFailedAssets: Array.from(dirtyFailedAssets),
+    reason: hasDirtyFailure ? 'dirty_resolve_failed' : 'persisted'
+  });
   return nextBundle;
 }
 
@@ -927,12 +1084,14 @@ export async function history(env, url, ctx = null) {
     : ttlSec;
   const readFreshLimitSec = isPrecomputed ? bundleReadTtlSec : ttlSec;
 
+  const cacheVer = await readCacheVersion(env);
   const makeCacheHeaders = (payload, ageBaseTs = t) => {
     const isStaleFallback = Boolean(payload?.stale);
     return {
       'access-control-allow-origin': '*',
       'cache-control': isStaleFallback ? 'public, max-age=15' : `public, max-age=${ttlSec}`,
-      'x-darayi-cached-at': String(ageBaseTs)
+      'x-darayi-cached-at': String(ageBaseTs),
+      'x-darayi-cache-ver': String(cacheVer)
     };
   };
 
@@ -945,33 +1104,38 @@ export async function history(env, url, ctx = null) {
 
   // ۱. بررسی کش حافظه Isolate (شامل باندل آماده سرور و کش هر نمودار)
   const mem = historyMemCache.get(cacheKey);
-  if (mem && mem.data?.points?.length >= 2) {
+  if (mem && mem.data?.points?.length >= 2 && Number(mem.cacheVersion || 0) === cacheVer) {
     recordStaleCandidate(mem.data);
     if (!mem.data.stale && t - mem.at < readFreshLimitSec) {
       return json(mem.data, 200, makeCacheHeaders(mem.data, mem.at));
     }
   }
 
-  if (isPrecomputed && inMemoryHistoryBundle?.assets?.[id]?.[range]?.data?.points?.length >= 2) {
+  if (
+    isPrecomputed &&
+    inMemoryHistoryBundle?.assets?.[id]?.[range]?.data?.points?.length >= 2 &&
+    Number(inMemoryHistoryBundle.cacheVersion || 0) >= cacheVer
+  ) {
     const bundleEntry = inMemoryHistoryBundle.assets[id][range];
     const entryAt = Number(bundleEntry.cachedAt || inMemoryHistoryBundle.checkedAt || 0);
     recordStaleCandidate(bundleEntry.data);
     if (!bundleEntry.data.stale && entryAt > 0 && t - entryAt < bundleReadTtlSec) {
-      setBoundedMapEntry(historyMemCache, cacheKey, { at: entryAt, data: bundleEntry.data }, 400);
+      setBoundedMapEntry(historyMemCache, cacheKey, { at: entryAt, cacheVersion: cacheVer, data: bundleEntry.data }, 400);
       return json(bundleEntry.data, 200, makeCacheHeaders(bundleEntry.data, entryAt));
     }
   }
 
-  // ۲. بررسی اختیاری Cloudflare Cache API (در دامنه‌های *.workers.dev ممکن است همیشه miss بدهد، پس متکی بر آن نیستیم)
+  // ۲. بررسی اختیاری Cloudflare Cache API با کلید نسخه‌دار (cacheVersion) تا ابطال کش در O(1) انجام شود
   let edgeCache = null;
-  const edgeHistoryUrl = `https://edge.darayi.local/api/history?id=${encodeURIComponent(id)}&range=${encodeURIComponent(range)}`;
+  const edgeHistoryUrl = getEdgeHistoryCacheUrl(id, range, cacheVer);
   try {
     if (typeof caches !== 'undefined' && caches.default) {
       edgeCache = caches.default;
       const cachedRes = await edgeCache.match(edgeHistoryUrl);
       if (cachedRes) {
         const cachedAt = Number(cachedRes.headers.get('x-darayi-cached-at') || 0);
-        if (cachedAt > 0 && t - cachedAt <= readFreshLimitSec) {
+        const cachedVer = Math.floor(Number(cachedRes.headers.get('x-darayi-cache-ver') || 0));
+        if (cachedVer === cacheVer && cachedAt > 0 && t - cachedAt <= readFreshLimitSec) {
           return cachedRes;
         }
       }
@@ -981,7 +1145,7 @@ export async function history(env, url, ctx = null) {
   const warmIsolateAndEdge = (payload, entryAt = t) => {
     if (!payload || !Array.isArray(payload.points) || payload.points.length < 2) return;
     if (!payload.stale) {
-      setBoundedMapEntry(historyMemCache, cacheKey, { at: entryAt, data: payload }, 400);
+      setBoundedMapEntry(historyMemCache, cacheKey, { at: entryAt, cacheVersion: cacheVer, data: payload }, 400);
       if (edgeCache && ctx && ctx.waitUntil) {
         try {
           ctx.waitUntil(edgeCache.put(edgeHistoryUrl, json(payload, 200, makeCacheHeaders(payload, entryAt))));
@@ -993,10 +1157,10 @@ export async function history(env, url, ctx = null) {
   // ۳. بررسی مخزن مشترک بین تمام Isolateها (KV و باندل در DO)
   if (isPrecomputed) {
     try {
-      const kvBundle = await readHistoryBundleKv(env);
+      const kvBundle = await readHistoryBundleKv(env, cacheVer);
       const kvEntry = kvBundle?.assets?.[id]?.[range];
       if (kvEntry?.data?.points?.length >= 2) {
-        inMemoryHistoryBundle = kvBundle;
+        inMemoryHistoryBundle = { ...kvBundle, cacheVersion: cacheVer };
         inMemoryBundleLoadedAt = t;
         recordStaleCandidate(kvEntry.data);
         const entryAt = Number(kvEntry.cachedAt || kvBundle.checkedAt || 0);
@@ -1013,10 +1177,13 @@ export async function history(env, url, ctx = null) {
         const doRes = await stub.fetch('https://price-coordinator.internal/history-bundle', { method: 'GET' });
         if (doRes && doRes.ok) {
           const doBody = await doRes.json();
+          if (Number.isFinite(Number(doBody?.cacheVersion))) {
+            syncIsolateCacheVersion(doBody.cacheVersion, t);
+          }
           const doBundle = normalizeHistoryBundleMeta(doBody?.bundle);
           const doEntry = doBundle.assets?.[id]?.[range];
           if (doEntry?.data?.points?.length >= 2) {
-            inMemoryHistoryBundle = doBundle;
+            inMemoryHistoryBundle = { ...doBundle, cacheVersion: getIsolateCacheVersion() };
             inMemoryBundleLoadedAt = t;
             recordStaleCandidate(doEntry.data);
             const entryAt = Number(doEntry.cachedAt || doBundle.checkedAt || 0);
@@ -1031,7 +1198,7 @@ export async function history(env, url, ctx = null) {
   }
 
   try {
-    const sharedKvHit = await getSharedHistoryCacheKv(env, id, range);
+    const sharedKvHit = await getSharedHistoryCacheKv(env, id, range, cacheVer);
     if (sharedKvHit?.payload?.points?.length >= 2) {
       recordStaleCandidate(sharedKvHit.payload);
       if (!sharedKvHit.payload.stale && sharedKvHit.at > 0 && t - sharedKvHit.at < ttlSec) {
@@ -1099,6 +1266,9 @@ export async function history(env, url, ctx = null) {
         );
         if (doResolveRes && doResolveRes.ok) {
           const doBody = await doResolveRes.json();
+          if (Number.isFinite(Number(doBody?.cacheVersion))) {
+            syncIsolateCacheVersion(doBody.cacheVersion, t);
+          }
           if (doBody?.ok && doBody?.payload) {
             const p = doBody.payload;
             const headers = p.points?.length >= 2 ? makeCacheHeaders(p, t) : {};

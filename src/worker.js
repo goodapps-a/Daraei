@@ -39,6 +39,7 @@ export { checkAlerts } from './worker/services/alerts.js';
 export { rateLimit } from './worker/db/rate-limit.js';
 export { sendMail } from './worker/services/mail.js';
 export { ensureDatabaseMigrations, getDatabaseMigrationStatus } from './worker/db/migrations.js';
+export { getKvMetrics, resetKvMetrics } from './worker/services/settings.js';
 export { runCron, refreshMeta } from './worker/cron/scheduled.js';
 export {
   cleanData,

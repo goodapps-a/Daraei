@@ -158,6 +158,8 @@ CREATE TABLE IF NOT EXISTS price_history_hourly (
   samples INTEGER NOT NULL DEFAULT 1,
   src TEXT NOT NULL DEFAULT '',
   updated_at INTEGER NOT NULL DEFAULT 0,
+  open_ts INTEGER NOT NULL DEFAULT 0,
+  close_ts INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (asset_id, bucket_ts, src)
 );
 CREATE INDEX IF NOT EXISTS idx_phh_bucket ON price_history_hourly(bucket_ts);
@@ -172,6 +174,8 @@ CREATE TABLE IF NOT EXISTS price_history_daily (
   samples INTEGER NOT NULL DEFAULT 1,
   src TEXT NOT NULL DEFAULT '',
   updated_at INTEGER NOT NULL DEFAULT 0,
+  open_ts INTEGER NOT NULL DEFAULT 0,
+  close_ts INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (asset_id, day_ts, src)
 );
 CREATE INDEX IF NOT EXISTS idx_phd_day ON price_history_daily(day_ts);

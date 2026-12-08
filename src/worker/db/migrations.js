@@ -14,8 +14,8 @@ export const REQUIRED_SCHEMA_COLUMNS = {
   kv: ['k', 'v', 'updated_at'],
   price_history: ['asset_id', 't', 'price'],
   price_history_v2: ['asset_id', 't', 'price', 'src'],
-  price_history_hourly: ['asset_id', 'bucket_ts', 'price', 'open_price', 'high_price', 'low_price', 'samples', 'src', 'updated_at'],
-  price_history_daily: ['asset_id', 'day_ts', 'price', 'open_price', 'high_price', 'low_price', 'samples', 'src', 'updated_at'],
+  price_history_hourly: ['asset_id', 'bucket_ts', 'price', 'open_price', 'high_price', 'low_price', 'samples', 'src', 'updated_at', 'open_ts', 'close_ts'],
+  price_history_daily: ['asset_id', 'day_ts', 'price', 'open_price', 'high_price', 'low_price', 'samples', 'src', 'updated_at', 'open_ts', 'close_ts'],
   api_keys: ['key_hash', 'label', 'active', 'created_at'],
   rate_limits: ['k', 'count', 'reset_at'],
   mail_deliveries: ['delivery_id', 'status', 'updated_at'],
@@ -24,12 +24,13 @@ export const REQUIRED_SCHEMA_COLUMNS = {
   app_auth_codes: ['code_hash', 'user_id', 'session_id_hash', 'token_enc', 'expires_at', 'created_at', 'consumed_at']
 };
 
-export const CURRENT_SCHEMA_FINGERPRINT = 'v7_20t_13i_96c';
+export const CURRENT_SCHEMA_FINGERPRINT = 'v8_20t_13i_100c';
 
 let rateLimitSchemaMode = 'standard'; // 'standard' | 'legacy_altered'
 let adminRolesTableEnsured = false;
 let appAuthCodesTableEnsured = false;
 let priceHistorySrcColumnKnown = null; // null | boolean
+let rollupTimestampColumnsKnown = null; // null | boolean
 let schemaMigrationsEnsured = false;
 
 export function getRateLimitSchemaMode() {
@@ -51,6 +52,7 @@ export function resetMigrationState() {
   adminRolesTableEnsured = false;
   appAuthCodesTableEnsured = false;
   priceHistorySrcColumnKnown = null;
+  rollupTimestampColumnsKnown = null;
   schemaMigrationsEnsured = false;
 }
 
@@ -165,6 +167,22 @@ export async function hasPriceHistorySrcColumn(env) {
   }
 }
 
+export async function hasRollupTimestampColumns(env) {
+  if (!env || !env.DB) return false;
+  if (rollupTimestampColumnsKnown !== null) return rollupTimestampColumnsKnown;
+  try {
+    const [hCols, dCols] = await Promise.all([
+      getTableColumnsSet(env, 'price_history_hourly'),
+      getTableColumnsSet(env, 'price_history_daily')
+    ]);
+    rollupTimestampColumnsKnown =
+      hCols.has('open_ts') && hCols.has('close_ts') && dCols.has('open_ts') && dCols.has('close_ts');
+    return rollupTimestampColumnsKnown;
+  } catch {
+    return false;
+  }
+}
+
 export async function ensureDatabaseMigrations(env, opts = {}) {
   if (!env || !env.DB) {
     return { ok: false, healthy: false, reason: 'no_db', errors: ['no_db'], addedColumns: [], appliedMigrations: [] };
@@ -182,7 +200,7 @@ export async function ensureDatabaseMigrations(env, opts = {}) {
       missingColumns: [],
       missingIndexes: [],
       rateLimitSchemaMode,
-      appliedMigrations: ['001_fix', '002_admin_roles', '003_legacy_columns', '004_schema_reconcile', '005_android_app_auth', '006_price_history_source', '007_price_history_rollups']
+      appliedMigrations: ['001_fix', '002_admin_roles', '003_legacy_columns', '004_schema_reconcile', '005_android_app_auth', '006_price_history_source', '007_price_history_rollups', '008_rollup_timestamps']
     };
   }
 
@@ -190,7 +208,7 @@ export async function ensureDatabaseMigrations(env, opts = {}) {
   if (!force) {
     try {
       const migRow = await env.DB.prepare(
-        "SELECT version, status, details FROM schema_migrations WHERE version = '007_price_history_rollups' LIMIT 1"
+        "SELECT version, status, details FROM schema_migrations WHERE version = '008_rollup_timestamps' LIMIT 1"
       ).first();
       if (migRow && migRow.status === 'applied' && migRow.details) {
         const parsed = JSON.parse(migRow.details);
@@ -200,6 +218,7 @@ export async function ensureDatabaseMigrations(env, opts = {}) {
           }
           schemaMigrationsEnsured = true;
           priceHistorySrcColumnKnown = true;
+          rollupTimestampColumnsKnown = true;
           adminRolesTableEnsured = true;
           appAuthCodesTableEnsured = true;
           return {
@@ -213,7 +232,7 @@ export async function ensureDatabaseMigrations(env, opts = {}) {
             missingColumns: [],
             missingIndexes: [],
             rateLimitSchemaMode,
-            appliedMigrations: ['001_fix', '002_admin_roles', '003_legacy_columns', '004_schema_reconcile', '005_android_app_auth', '006_price_history_source', '007_price_history_rollups']
+            appliedMigrations: ['001_fix', '002_admin_roles', '003_legacy_columns', '004_schema_reconcile', '005_android_app_auth', '006_price_history_source', '007_price_history_rollups', '008_rollup_timestamps']
           };
         }
       }
@@ -243,8 +262,8 @@ export async function ensureDatabaseMigrations(env, opts = {}) {
     'CREATE TABLE IF NOT EXISTS mail_deliveries (delivery_id TEXT PRIMARY KEY, status TEXT NOT NULL, updated_at INTEGER NOT NULL DEFAULT 0)',
     'CREATE TABLE IF NOT EXISTS admin_roles (user_id TEXT PRIMARY KEY, email TEXT NOT NULL, role TEXT NOT NULL DEFAULT \'secondary_admin\', granted_by TEXT NOT NULL DEFAULT \'\', created_at INTEGER NOT NULL DEFAULT 0)',
     'CREATE TABLE IF NOT EXISTS app_auth_codes (code_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL, session_id_hash TEXT NOT NULL, token_enc TEXT NOT NULL, expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL DEFAULT 0, consumed_at INTEGER)',
-    "CREATE TABLE IF NOT EXISTS price_history_hourly (asset_id TEXT NOT NULL, bucket_ts INTEGER NOT NULL, price REAL NOT NULL, open_price REAL NOT NULL DEFAULT 0, high_price REAL NOT NULL DEFAULT 0, low_price REAL NOT NULL DEFAULT 0, samples INTEGER NOT NULL DEFAULT 1, src TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (asset_id, bucket_ts, src))",
-    "CREATE TABLE IF NOT EXISTS price_history_daily (asset_id TEXT NOT NULL, day_ts INTEGER NOT NULL, price REAL NOT NULL, open_price REAL NOT NULL DEFAULT 0, high_price REAL NOT NULL DEFAULT 0, low_price REAL NOT NULL DEFAULT 0, samples INTEGER NOT NULL DEFAULT 1, src TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (asset_id, day_ts, src))"
+    "CREATE TABLE IF NOT EXISTS price_history_hourly (asset_id TEXT NOT NULL, bucket_ts INTEGER NOT NULL, price REAL NOT NULL, open_price REAL NOT NULL DEFAULT 0, high_price REAL NOT NULL DEFAULT 0, low_price REAL NOT NULL DEFAULT 0, samples INTEGER NOT NULL DEFAULT 1, src TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL DEFAULT 0, open_ts INTEGER NOT NULL DEFAULT 0, close_ts INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (asset_id, bucket_ts, src))",
+    "CREATE TABLE IF NOT EXISTS price_history_daily (asset_id TEXT NOT NULL, day_ts INTEGER NOT NULL, price REAL NOT NULL, open_price REAL NOT NULL DEFAULT 0, high_price REAL NOT NULL DEFAULT 0, low_price REAL NOT NULL DEFAULT 0, samples INTEGER NOT NULL DEFAULT 1, src TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL DEFAULT 0, open_ts INTEGER NOT NULL DEFAULT 0, close_ts INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (asset_id, day_ts, src))"
   ];
 
   for (const sql of tableDdls) {
@@ -268,8 +287,8 @@ export async function ensureDatabaseMigrations(env, opts = {}) {
     ['kv', [['v', "TEXT NOT NULL DEFAULT ''"], ['updated_at', 'INTEGER NOT NULL DEFAULT 0']]],
     ['price_history', [['price', 'REAL NOT NULL DEFAULT 0']]],
     ['price_history_v2', [['price', 'REAL NOT NULL DEFAULT 0'], ['src', "TEXT NOT NULL DEFAULT ''"]]],
-    ['price_history_hourly', [['open_price', 'REAL NOT NULL DEFAULT 0'], ['high_price', 'REAL NOT NULL DEFAULT 0'], ['low_price', 'REAL NOT NULL DEFAULT 0'], ['samples', 'INTEGER NOT NULL DEFAULT 1'], ['src', "TEXT NOT NULL DEFAULT ''"], ['updated_at', 'INTEGER NOT NULL DEFAULT 0']]],
-    ['price_history_daily', [['open_price', 'REAL NOT NULL DEFAULT 0'], ['high_price', 'REAL NOT NULL DEFAULT 0'], ['low_price', 'REAL NOT NULL DEFAULT 0'], ['samples', 'INTEGER NOT NULL DEFAULT 1'], ['src', "TEXT NOT NULL DEFAULT ''"], ['updated_at', 'INTEGER NOT NULL DEFAULT 0']]],
+    ['price_history_hourly', [['open_price', 'REAL NOT NULL DEFAULT 0'], ['high_price', 'REAL NOT NULL DEFAULT 0'], ['low_price', 'REAL NOT NULL DEFAULT 0'], ['samples', 'INTEGER NOT NULL DEFAULT 1'], ['src', "TEXT NOT NULL DEFAULT ''"], ['updated_at', 'INTEGER NOT NULL DEFAULT 0'], ['open_ts', 'INTEGER NOT NULL DEFAULT 0'], ['close_ts', 'INTEGER NOT NULL DEFAULT 0']]],
+    ['price_history_daily', [['open_price', 'REAL NOT NULL DEFAULT 0'], ['high_price', 'REAL NOT NULL DEFAULT 0'], ['low_price', 'REAL NOT NULL DEFAULT 0'], ['samples', 'INTEGER NOT NULL DEFAULT 1'], ['src', "TEXT NOT NULL DEFAULT ''"], ['updated_at', 'INTEGER NOT NULL DEFAULT 0'], ['open_ts', 'INTEGER NOT NULL DEFAULT 0'], ['close_ts', 'INTEGER NOT NULL DEFAULT 0']]],
     ['api_keys', [['label', 'TEXT'], ['active', 'INTEGER NOT NULL DEFAULT 1'], ['created_at', 'INTEGER NOT NULL DEFAULT 0']]],
     ['rate_limits', [['count', 'INTEGER NOT NULL DEFAULT 0'], ['reset_at', 'INTEGER NOT NULL DEFAULT 0']]],
     ['mail_deliveries', [['status', "TEXT NOT NULL DEFAULT ''"], ['updated_at', 'INTEGER NOT NULL DEFAULT 0']]],
@@ -348,6 +367,11 @@ export async function ensureDatabaseMigrations(env, opts = {}) {
     })],
     ['007_price_history_rollups', 'Add price_history_hourly (1-year) and price_history_daily (permanent) rollup tables and indexes', JSON.stringify({
       file: '007_price_history_rollups.sql',
+      verified: isHealthy,
+      destructive: false
+    })],
+    ['008_rollup_timestamps', 'Add open_ts and close_ts columns to price_history_hourly and price_history_daily for chronological OHLC merge accuracy', JSON.stringify({
+      file: '008_rollup_timestamps.sql',
       fingerprint: CURRENT_SCHEMA_FINGERPRINT,
       verified: isHealthy,
       addedColumns,
@@ -373,6 +397,7 @@ export async function ensureDatabaseMigrations(env, opts = {}) {
   schemaMigrationsEnsured = finalOk;
   if (finalOk) {
     priceHistorySrcColumnKnown = true;
+    rollupTimestampColumnsKnown = true;
     adminRolesTableEnsured = true;
     appAuthCodesTableEnsured = true;
   }

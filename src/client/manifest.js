@@ -269,6 +269,8 @@ export const CLIENT_APP_MODULES = [
       'computePollJitterMs',
       'computeNextPricePollDelayMs',
       'shouldFetchPricesOnResume',
+      'isClientActiveForNetwork',
+      'clearSparksRetryTimer',
       'clearPricePollTimer',
       'scheduleNextPricePoll',
       'onPriceFetchSuccess',
@@ -299,6 +301,7 @@ export const CLIENT_APP_MODULES = [
       'withCurrent',
       'hasMissingVisibleSparks',
       'applyServerSparks',
+      'scheduleSparksRetry',
       'loadSparks',
       'prefetchUpcomingAssets',
       'hydrateSparks'

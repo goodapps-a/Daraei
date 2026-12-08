@@ -67,7 +67,7 @@ function updatePrivacyUI(){
 function togglePrivacy(){state.privacy=!state.privacy;persist();renderAll();updatePrivacyUI();}
 if ($('#privacyBtn')) $('#privacyBtn').onclick=togglePrivacy;
 if ($('#themeBtn')) $('#themeBtn').onclick=()=>{state.theme=state.theme==='dark'?'light':'dark';persist();renderAll()};
-if ($('#backupBtn')) $('#backupBtn').onclick=()=>download('darayi-backup.json',{version:6,exportedAt:new Date().toISOString(),state,snapshots});if ($('#exportBtn')) $('#exportBtn').onclick=$('#backupBtn').onclick;$('#importBtn').onclick=()=>$('#importFile').click();$('#importFile').onchange=async e=>{const f=e.target.files[0];if(!f)return;try{const d=JSON.parse(await f.text()),s=d.state||d;if(!Array.isArray(s.holdings)||!Array.isArray(s.watch))throw Error('invalid');const oldState=state;state={...state,...s,user:state.user,ownerEmail:state.ownerEmail};if(Array.isArray(s.featured))state.featuredCustomized=true;sanitizeState();try{ledger()}catch(e){state=oldState;throw e}if(Array.isArray(d.snapshots))snapshots=d.snapshots.filter(p=>Array.isArray(p)&&p.length===2&&p.every(Number.isFinite));saveSnapshotsFor(state.ownerEmail,snapshots);persist();renderAll();toast('پشتیبان بازیابی شد')}catch{toast('فایل پشتیبان معتبر نیست')}e.target.value=''};$('#clearData').onclick=()=>{askConfirm('همهٔ خریدها، هشدارها و تنظیمات ذخیره‌شده روی این دستگاه حذف شوند؟',()=>{const curEmail=state.ownerEmail||state.user?.email||null;setStoredAuthToken('');applying=true;try{localStorage.removeItem('darayi-v5');localStorage.removeItem('darayi-valuations-v1');localStorage.removeItem(GUEST_STATE_KEY);localStorage.removeItem(GUEST_SNAP_KEY);if(curEmail){localStorage.removeItem(acctStateKey(curEmail));localStorage.removeItem(acctSnapKey(curEmail));}}catch{}snapshots=[];clearTimeout(syncTimer);syncDirty=false;syncConflict=false;syncBlocked=false;state={ownerEmail:null,featuredCustomized:false,pendingGuestCleanup:false,dirty:false,remoteRevision:0,syncedSig:'',holdings:[],watch:[],alerts:[],featured:DEFAULT_FEATURED.slice(),homeView:'grid',theme:'light',unit:'toman',portfolioUnit:'toman',privacy:false,filter:'all',query:'',lastSync:null};saveLocalOnly();applying=false;renderAll();toast('اطلاعات این دستگاه پاک شد')})};
+if ($('#backupBtn')) $('#backupBtn').onclick=()=>download('darayi-backup.json',{version:6,exportedAt:new Date().toISOString(),state,snapshots});if ($('#exportBtn')) $('#exportBtn').onclick=$('#backupBtn').onclick;$('#importBtn').onclick=()=>$('#importFile').click();$('#importFile').onchange=async e=>{const f=e.target.files[0];if(!f)return;try{const d=JSON.parse(await f.text()),s=d.state||d;if(!Array.isArray(s.holdings)||!Array.isArray(s.watch))throw Error('invalid');const oldState=state;state={...state,...s,user:state.user,ownerEmail:state.ownerEmail};if(Array.isArray(s.featured))state.featuredCustomized=true;sanitizeState();try{ledger()}catch(e){state=oldState;throw e}if(Array.isArray(d.snapshots))snapshots=d.snapshots.filter(p=>Array.isArray(p)&&p.length===2&&p.every(Number.isFinite));saveSnapshotsFor(state.ownerEmail,snapshots);persist();renderAll();toast('پشتیبان بازیابی شد')}catch{toast('فایل پشتیبان معتبر نیست')}e.target.value=''};$('#clearData').onclick=()=>{askConfirm('همهٔ خریدها، هشدارها و تنظیمات ذخیره‌شده روی این دستگاه حذف شوند؟',()=>{const curEmail=state.ownerEmail||state.user?.email||null;setStoredAuthToken('');applying=true;try{localStorage.removeItem('darayi-v5');localStorage.removeItem('darayi-valuations-v1');localStorage.removeItem(GUEST_STATE_KEY);localStorage.removeItem(GUEST_SNAP_KEY);if(curEmail){localStorage.removeItem(acctStateKey(curEmail));localStorage.removeItem(acctSnapKey(curEmail));}}catch{}snapshots=[];clearTimeout(syncTimer);clearTimeout(afterLoginTimer);clearAccountPollTimer();syncDirty=false;syncConflict=false;syncBlocked=false;state={ownerEmail:null,featuredCustomized:false,pendingGuestCleanup:false,dirty:false,remoteRevision:0,syncedSig:'',holdings:[],watch:[],alerts:[],featured:DEFAULT_FEATURED.slice(),homeView:'grid',theme:'light',unit:'toman',portfolioUnit:'toman',privacy:false,filter:'all',query:'',lastSync:null};saveLocalOnly();applying=false;renderAll();toast('اطلاعات این دستگاه پاک شد')})};
 const cardObserver=new MutationObserver(()=>{hydrateSparks()});['#marketGrid','#featuredGrid','#winners','#losers'].forEach(sel=>{const el=$(sel);if(el)cardObserver.observe(el,{childList:true});});loadPriceCache();loadCryptoIconsOnce();setupFeaturedDrag();setupDragToScroll();renderAll();goto('home');
 let splashPending = false;
 let statusIntroTimer = 0;
@@ -120,24 +120,33 @@ api('/api/auth/config').then(j=>{window.authConfig=j}).catch(()=>{});
 setInterval(()=>{if(!document.hidden){updateTrust();snapshot();}},30000);
 addEventListener('online',()=>{
   updateTrust();
+  if(document.hidden)return;
   if(needsAfterLoginRetry){afterLogin();}else{pushRemote();}
   if(serverConnected===false||shouldFetchPricesOnResume()){loadPrices();}else{scheduleNextPricePoll();}
+  if(!sparksJob&&(serverSparksIncomplete||serverSparksUnavailable||!serverSparksLoadedOnce)){loadSparks(true);}
   if(!needsAfterLoginRetry&&shouldPollRemoteOnResume()){pollRemote();}else{scheduleNextAccountPoll();}
 });
 addEventListener('offline',()=>{
   serverConnected=false;
   clearPricePollTimer();
   clearAccountPollTimer();
+  clearSparksRetryTimer();
+  clearTimeout(syncTimer);
+  clearTimeout(afterLoginTimer);
   updateTrust();
 });
 document.addEventListener('visibilitychange',()=>{
   if(document.hidden){
     clearPricePollTimer();
     clearAccountPollTimer();
+    clearSparksRetryTimer();
+    clearTimeout(afterLoginTimer);
     return;
   }
   updateTrust();
+  if(navigator.onLine===false)return;
   if(shouldFetchPricesOnResume()){loadPrices();}else{scheduleNextPricePoll();}
+  if(!sparksJob&&(serverSparksIncomplete||serverSparksUnavailable||!serverSparksLoadedOnce)){loadSparks(true);}
   if(needsAfterLoginRetry){afterLogin();}
   else if(shouldPollRemoteOnResume()){pollRemote();}
   else{scheduleNextAccountPoll();}

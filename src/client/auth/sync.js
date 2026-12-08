@@ -32,7 +32,7 @@ function clearAccountPollTimer(){
 function scheduleNextAccountPoll(delayMs=null){
   clearAccountPollTimer();
   if(!state.user?.remote)return 0;
-  if(typeof document!=='undefined'&&document.hidden)return 0;
+  if((typeof document!=='undefined'&&document.hidden)||(typeof navigator!=='undefined'&&navigator.onLine===false))return 0;
   const nowMs=Date.now();
   let waitMs=Number(delayMs);
   if(!Number.isFinite(waitMs)||waitMs<=0){
@@ -42,7 +42,7 @@ function scheduleNextAccountPoll(delayMs=null){
   waitMs=Math.min(ACCOUNT_POLL_INTERVAL_MS,Math.max(15000,Math.round(waitMs)));
   accountPollTimer=setTimeout(()=>{
     accountPollTimer=0;
-    if(typeof document!=='undefined'&&document.hidden)return;
+    if((typeof document!=='undefined'&&document.hidden)||(typeof navigator!=='undefined'&&navigator.onLine===false))return;
     pollRemote();
   },waitMs);
   return waitMs;
@@ -246,6 +246,7 @@ function switchAccountContext(u){
   }
   clearTimeout(syncTimer);
   clearTimeout(afterLoginTimer);
+  clearAccountPollTimer();
   syncConflict=false;
   syncBlocked=false;
   needsAfterLoginRetry=false;
@@ -462,7 +463,9 @@ async function pushRemote(){
       syncWarned=true;
       toast(e.status===503?'سرور موقتاً در دسترس نیست؛ همگام‌سازی دوباره تلاش می‌شود.':'همگام‌سازی انجام نشد؛ اطلاعات روی دستگاه حفظ شد.');
     }
-    syncTimer=setTimeout(pushRemote,waitMs);
+    if((typeof navigator==='undefined'||navigator.onLine!==false)&&(typeof document==='undefined'||!document.hidden)){
+      syncTimer=setTimeout(pushRemote,waitMs);
+    }
     return false;
   }finally{
     syncJob=null;
@@ -592,7 +595,10 @@ async function afterLogin(){
     needsAfterLoginRetry=true;
     clearTimeout(syncTimer);
     syncDirty=!!state.dirty;
-    afterLoginTimer=setTimeout(()=>{if(state.user?.remote&&needsAfterLoginRetry&&navigator.onLine!==false)afterLogin();},15000);
+    clearTimeout(afterLoginTimer);
+    if((typeof navigator==='undefined'||navigator.onLine!==false)&&(typeof document==='undefined'||!document.hidden)){
+      afterLoginTimer=setTimeout(()=>{if(state.user?.remote&&needsAfterLoginRetry&&(typeof navigator==='undefined'||navigator.onLine!==false)&&(typeof document==='undefined'||!document.hidden))afterLogin();},15000);
+    }
     toast('خطا در دریافت اطلاعات حساب از سرور؛ تلاش مجدد به‌صورت خودکار انجام می‌شود.');
     renderAll();
   }

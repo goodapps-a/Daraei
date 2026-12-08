@@ -16,7 +16,8 @@ import {
   getDirtySparksSinceMap,
   snapshotDirtySparksTokens,
   hydrateDirtySparksSince,
-  clearSparksDirtySinceIfUnchanged
+  clearSparksDirtySinceIfUnchanged,
+  clearDirtySparksInCoordinator
 } from './d1-history.js';
 import {
   SPARKS_EDGE_CACHE_KEY,
@@ -340,6 +341,7 @@ export async function buildAndPersistServerSparks(env, pricesSnap, now = nowS(),
   const plan = planD1SparkHydration(prevSnap, items, now, opts);
   const domesticSeriesMap = new Map();
   let useSrcCol = null;
+  let d1QueryFailed = false;
 
   if (env && env.DB && plan.hydrate1dIds.length > 0) {
     useSrcCol = await hasPriceHistorySrcColumn(env);
@@ -364,6 +366,7 @@ export async function buildAndPersistServerSparks(env, pricesSnap, now = nowS(),
         }
       }
     } catch (e) {
+      d1QueryFailed = true;
       console.error('sparks D1 1D query error:', e?.message);
     }
 
@@ -459,6 +462,7 @@ export async function buildAndPersistServerSparks(env, pricesSnap, now = nowS(),
         });
       }
     } catch (e) {
+      d1QueryFailed = true;
       console.error('sparks D1 delta query error:', e?.message);
     }
   }
@@ -498,27 +502,70 @@ export async function buildAndPersistServerSparks(env, pricesSnap, now = nowS(),
     }
   });
 
-  if (!builtSparks.changed) {
-    return builtSparks.snapshot;
-  }
-
-  const nextSnap = builtSparks.snapshot;
-  const dirtyConsumedIds = Array.isArray(plan.dirtyConsumedIds) ? plan.dirtyConsumedIds : [];
-  const clearDoTokens = {};
-  const clearLocalTokens = {};
+  const dirtyConsumedIds = !d1QueryFailed && Array.isArray(plan.dirtyConsumedIds) ? plan.dirtyConsumedIds : [];
+  const deferSet = new Set(Array.isArray(opts.deferDirtyClearForIds) ? opts.deferDirtyClearForIds : []);
+  const immediateDoTokens = {};
+  const immediateLocalTokens = {};
+  const deferredDoTokens = {};
+  const deferredLocalTokens = {};
   for (const id of dirtyConsumedIds) {
+    const isDeferred = deferSet.has(id);
     if (Number(doDirtySnap[id] || 0) > 1500000000) {
-      clearDoTokens[id] = {
+      const tok = {
         ts: Math.floor(Number(doDirtySnap[id])),
         rev: Number(doRevSnap[id] || 0)
       };
+      if (isDeferred) deferredDoTokens[id] = tok;
+      else immediateDoTokens[id] = tok;
     }
     if (localDirtyAtStart[id]) {
-      clearLocalTokens[id] = localDirtyAtStart[id];
+      if (isDeferred) deferredLocalTokens[id] = localDirtyAtStart[id];
+      else immediateLocalTokens[id] = localDirtyAtStart[id];
     }
   }
 
   const useCoordinator = hasPriceCoordinator(env);
+  const reportDirtyOutcome = (sparksSucceeded, changed) => {
+    if (typeof opts.onDirtyConsumed === 'function') {
+      try {
+        opts.onDirtyConsumed({
+          consumedIds: sparksSucceeded ? dirtyConsumedIds : [],
+          deferredDoTokens: sparksSucceeded ? deferredDoTokens : {},
+          deferredLocalTokens: sparksSucceeded ? deferredLocalTokens : {},
+          sparksSucceeded: Boolean(sparksSucceeded),
+          changed: Boolean(changed)
+        });
+      } catch {}
+    }
+  };
+
+  if (!builtSparks.changed) {
+    if (d1QueryFailed) {
+      reportDirtyOutcome(false, false);
+      return builtSparks.snapshot;
+    }
+    let unchangedClearOk = true;
+    if (useCoordinator && Object.keys(immediateDoTokens).length > 0) {
+      const clearedRes = await clearDirtySparksInCoordinator(env, immediateDoTokens, { source: opts?.source || 'cron' });
+      if (clearedRes && clearedRes.ok) {
+        if (clearedRes.dirtySince && typeof clearedRes.dirtySince === 'object') {
+          syncIsolateSparksDirtyState(clearedRes.dirtySince, clearedRes.dirtyRev || {});
+          hydrateDirtySparksSince(clearedRes.dirtySince);
+        }
+        if (Object.keys(immediateLocalTokens).length > 0) {
+          clearSparksDirtySinceIfUnchanged(immediateLocalTokens);
+        }
+      } else {
+        unchangedClearOk = false;
+      }
+    } else if (Object.keys(immediateLocalTokens).length > 0) {
+      clearSparksDirtySinceIfUnchanged(immediateLocalTokens);
+    }
+    reportDirtyOutcome(unchangedClearOk, false);
+    return builtSparks.snapshot;
+  }
+
+  const nextSnap = builtSparks.snapshot;
   let doSaved = false;
   let doRejected = false;
   let canonicalFromDo = null;
@@ -535,7 +582,7 @@ export async function buildAndPersistServerSparks(env, pricesSnap, now = nowS(),
             source: opts?.source || 'cron',
             snapshot: nextSnap,
             cooldowns: exportSparksCooldowns(now),
-            ...(Object.keys(clearDoTokens).length > 0 ? { clearDirtyTokens: clearDoTokens } : {})
+            ...(Object.keys(immediateDoTokens).length > 0 ? { clearDirtyTokens: immediateDoTokens } : {})
           })
         })
       );
@@ -559,6 +606,7 @@ export async function buildAndPersistServerSparks(env, pricesSnap, now = nowS(),
       syncIsolateSparksDirtyState(doBodyAfter.dirtySince, doBodyAfter.dirtyRev || {});
       hydrateDirtySparksSince(doBodyAfter.dirtySince);
     }
+    reportDirtyOutcome(false, true);
     if (canonicalFromDo) {
       syncIsolateSparks(canonicalFromDo);
       return canonicalFromDo;
@@ -568,12 +616,17 @@ export async function buildAndPersistServerSparks(env, pricesSnap, now = nowS(),
 
   if (useCoordinator && !doSaved) {
     // اگر ذخیره در Durable Object با خطا مواجه شود، dirtySince نباید پاک شود تا اجرای بعدی نقطه را از دست ندهد
+    reportDirtyOutcome(false, true);
     return prevSnap || emptySparksSnapshot();
   }
 
   let kvSaved = false;
   if (hasPricesKv(env)) {
-    kvSaved = await writeSparksKvSnapshot(env, nextSnap, true);
+    kvSaved = await writeSparksKvSnapshot(
+      env,
+      nextSnap,
+      Boolean(!useCoordinator || opts?.force || opts?.source === 'admin' || dirtyConsumedIds.length > 0)
+    );
   } else if (env && env.DB) {
     try {
       await kvPut(env, SPARKS_SNAPSHOT_KEY, nextSnap, now);
@@ -583,11 +636,12 @@ export async function buildAndPersistServerSparks(env, pricesSnap, now = nowS(),
 
   const persistedOk = useCoordinator ? doSaved : kvSaved;
   if (!persistedOk) {
+    reportDirtyOutcome(false, true);
     return prevSnap || emptySparksSnapshot();
   }
 
-  if (Object.keys(clearLocalTokens).length > 0) {
-    clearSparksDirtySinceIfUnchanged(clearLocalTokens);
+  if (Object.keys(immediateLocalTokens).length > 0) {
+    clearSparksDirtySinceIfUnchanged(immediateLocalTokens);
   }
   if (useCoordinator) {
     if (doBodyAfter?.dirtySince && typeof doBodyAfter.dirtySince === 'object') {
@@ -609,5 +663,6 @@ export async function buildAndPersistServerSparks(env, pricesSnap, now = nowS(),
     }
   } catch {}
 
+  reportDirtyOutcome(true, true);
   return nextSnap;
 }

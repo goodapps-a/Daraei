@@ -2876,3 +2876,1265 @@ test('worker-modules (Stage 5): admin overview/feeds honestly report f_nobitex_w
   assert.equal(addWsRes.status, 400);
 });
 
+test('worker-modules (Fix A): clear-cache stays strictly within Cache API/KV subrequest caps, invalidates old entries via cacheVersion, handles repeated clears, and reports partial failures honestly', async () => {
+  __resetWorkerStateForTests();
+  const schemaSql = fs.readFileSync(path.join(rootDir, 'schema.sql'), 'utf8');
+  const { raw: db, DB } = createInstrumentedD1(schemaSql);
+  const now = Math.floor(Date.now() / 1000);
+
+  const kvMap = new Map();
+  let kvDeleteCalls = 0;
+  let kvPutCalls = 0;
+  let kvListCalls = 0;
+  let failKvDeleteKey = null;
+  let failKvVersionPut = false;
+
+  // Seed 60 per-asset history entries (> 50!) + canonical snapshots to test large invalidation list
+  kvMap.set('prices:snapshot:v1', JSON.stringify({ version: 1, cacheVersion: 0, snapshotId: 'snap_old', updatedAt: now, checkedAt: now, items: { usd: { price: 90000, unit: 'IRT' } } }));
+  kvMap.set('sparks:snapshot:v1', JSON.stringify({ version: 1, cacheVersion: 0, snapshotId: 'sp_old', updatedAt: now, checkedAt: now, sparks: { usd: { r: '1D', p: [[now - 60, 90000], [now, 90100]] } } }));
+  kvMap.set('charts:bundle:v1', JSON.stringify({ version: 1, cacheVersion: 0, bundleId: 'hb_old', updatedAt: now, checkedAt: now, assets: { usd: { '1D': { cachedAt: now, data: { id: 'usd', range: '1D', points: [[now - 60, 90000], [now, 90100]] } } } } }));
+  for (let i = 0; i < 60; i++) {
+    kvMap.set(`hist_cache:v1:coin${i}:1D`, JSON.stringify({
+      at: now,
+      sig: `sig_${i}`,
+      cacheVersion: 0,
+      payload: { id: `coin${i}`, range: '1D', currency: 'USDT', points: [[now - 60, 100 + i], [now, 101 + i]] }
+    }));
+  }
+
+  const doStorageMap = new Map();
+  let failDoClear = false;
+  let doInstance = null;
+  const doState = {
+    storage: {
+      async get(k) { return doStorageMap.get(k); },
+      async put(k, v) {
+        if (failDoClear && k === 'cache:version:v1') throw new Error('do_storage_write_failed');
+        doStorageMap.set(k, v);
+      },
+      async delete(k) {
+        if (failDoClear && k === 'prices:snapshot:v1') throw new Error('do_delete_failed');
+        return doStorageMap.delete(k);
+      },
+      async list({ prefix = '' } = {}) {
+        const m = new Map();
+        for (const [k, v] of doStorageMap.entries()) {
+          if (k.startsWith(prefix)) m.set(k, v);
+        }
+        return m;
+      }
+    }
+  };
+
+  const env = {
+    DB,
+    ADMIN_EMAIL: 'admin@darayi.example',
+    ADMIN_PASSWORD: 'StrongPassword123!',
+    AUTH_SECRET: 'fix-a-clear-cache-secret-key-32-chars!',
+    PRICES_KV: {
+      async get(k, opts) {
+        const raw = kvMap.get(k);
+        if (raw === undefined) return null;
+        return opts?.type === 'json' ? JSON.parse(raw) : raw;
+      },
+      async put(k, v) {
+        kvPutCalls++;
+        if (failKvVersionPut && k === 'cache:version:v1') throw new Error('kv_quota_exceeded');
+        kvMap.set(k, v);
+      },
+      async delete(k) {
+        kvDeleteCalls++;
+        if (failKvDeleteKey && k === failKvDeleteKey) throw new Error(`kv_delete_failed:${k}`);
+        kvMap.delete(k);
+      },
+      async list({ prefix = '', limit = 1000 } = {}) {
+        kvListCalls++;
+        const keys = [];
+        for (const k of kvMap.keys()) {
+          if (k.startsWith(prefix)) {
+            keys.push({ name: k });
+            if (keys.length >= limit) break;
+          }
+        }
+        return { keys, list_complete: keys.length < limit };
+      }
+    },
+    PRICE_COORDINATOR: {
+      idFromName(name) { return name; },
+      get() {
+        if (!doInstance) doInstance = new PriceCoordinator(doState, env);
+        return { fetch: (req) => doInstance.fetch(typeof req === 'string' ? new Request(req) : req) };
+      }
+    }
+  };
+
+  await ensureDatabaseMigrations(env, { force: true });
+
+  const loginRes = await worker.fetch(new Request('https://darayi.example/api/auth/login', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ email: 'admin@darayi.example', password: 'StrongPassword123!' })
+  }), env, { waitUntil() {} });
+  const cookie = (loginRes.headers.get('set-cookie') || '').split(';')[0];
+  const authHeaders = { cookie, origin: 'https://darayi.example', 'content-type': 'application/json' };
+
+  // Mock caches.default with 100 old history entries + prices/sparks entries
+  const edgeStore = new Map();
+  let edgeDeleteCalls = 0;
+  let failEdgeDelete = false;
+  edgeStore.set('https://edge.darayi.local/api/prices', new Response(JSON.stringify({ ok: true, items: { usd: { price: 90000 } } }), {
+    status: 200,
+    headers: {
+      'content-type': 'application/json',
+      'x-darayi-cached-at': String(now),
+      'x-darayi-cache-ver': '0',
+      'x-darayi-snapshot-at': String(now),
+      'x-darayi-snapshot-status': 'fresh'
+    }
+  }));
+  edgeStore.set('https://edge.darayi.local/api/history?id=coin55&range=1D&v=0', new Response(JSON.stringify({
+    id: 'coin55', range: '1D', points: [[now - 60, 155], [now, 156]]
+  }), {
+    status: 200,
+    headers: { 'content-type': 'application/json', 'x-darayi-cached-at': String(now), 'x-darayi-cache-ver': '0' }
+  }));
+
+  const origCaches = globalThis.caches;
+  globalThis.caches = {
+    default: {
+      async match(k) {
+        const hit = edgeStore.get(String(k));
+        return hit ? hit.clone() : undefined;
+      },
+      async put(k, res) { edgeStore.set(String(k), res.clone()); },
+      async delete(k) {
+        edgeDeleteCalls++;
+        if (failEdgeDelete && String(k).includes('/api/prices')) throw new Error('edge_cache_delete_failed');
+        return edgeStore.delete(String(k));
+      }
+    }
+  };
+
+  try {
+    // 1. Complete success on large cache list -> strictly <= 50 Cache API calls (in fact 2!) & bounded KV ops
+    const res1 = await worker.fetch(new Request('https://darayi.example/api/admin/clear-cache', {
+      method: 'POST', headers: authHeaders, body: '{}'
+    }), env, { waitUntil() {} });
+    assert.equal(res1.status, 200);
+    const body1 = await res1.json();
+    assert.equal(body1.ok, true);
+    assert.equal(body1.partialFailure, false);
+    assert.equal(body1.cacheVersion, 1);
+    assert.equal(edgeDeleteCalls, 2, 'clear-cache must only issue 2 Edge Cache deletes (never 218!)');
+    assert.ok(kvDeleteCalls <= 25, `Expected bounded KV deletes <= 25, got ${kvDeleteCalls}`);
+    assert.equal(kvPutCalls, 1, 'Expected exactly 1 KV put for cache:version:v1');
+    assert.equal(kvListCalls, 1);
+
+    // 2. Old KV entry beyond physical delete cap (coin55 with cacheVersion: 0) AND old Edge Cache entry (v=0) must NOT be served as current, even after cold Isolate restart!
+    assert.ok(kvMap.has('hist_cache:v1:coin55:1D'), 'coin55 remains physically in KV beyond cap=20');
+    __resetWorkerStateForTests();
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async () => new Response('{}', { status: 503 });
+    try {
+      const coin55Res = await history(env, new URL('https://darayi.example/api/history?id=coin55&range=1D'), { waitUntil() {} });
+      const coin55Body = await coin55Res.json();
+      assert.equal(coin55Body.points.length, 0, 'Old version=0 KV & Edge entries must be rejected after cacheVersion bump to 1');
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+
+    // 3. Repeated invalidation bumps cacheVersion monotonically (1 -> 2 -> 3)
+    const res2 = await worker.fetch(new Request('https://darayi.example/api/admin/clear-cache', {
+      method: 'POST', headers: authHeaders, body: '{}'
+    }), env, { waitUntil() {} });
+    assert.equal(res2.status, 200);
+    assert.equal((await res2.json()).cacheVersion, 2);
+
+    const res3 = await worker.fetch(new Request('https://darayi.example/api/admin/clear-cache', {
+      method: 'POST', headers: authHeaders, body: '{}'
+    }), env, { waitUntil() {} });
+    assert.equal(res3.status, 200);
+    assert.equal((await res3.json()).cacheVersion, 3);
+
+    // 4. Partial deletion failure (Edge Cache delete failure) -> must NOT return ok:true!
+    failEdgeDelete = true;
+    const edgeFailRes = await worker.fetch(new Request('https://darayi.example/api/admin/clear-cache', {
+      method: 'POST', headers: authHeaders, body: '{}'
+    }), env, { waitUntil() {} });
+    assert.equal(edgeFailRes.status, 500);
+    const edgeFailBody = await edgeFailRes.json();
+    assert.equal(edgeFailBody.ok, false);
+    assert.equal(edgeFailBody.partialFailure, true);
+    assert.equal(edgeFailBody.details.edgeCache.failed, 1);
+    failEdgeDelete = false;
+
+    // 5. Partial failure on KV delete / KV version put -> must NOT return ok:true!
+    failKvDeleteKey = 'prices:snapshot:v1';
+    const kvFailRes = await worker.fetch(new Request('https://darayi.example/api/admin/clear-cache', {
+      method: 'POST', headers: authHeaders, body: '{}'
+    }), env, { waitUntil() {} });
+    assert.equal(kvFailRes.status, 500);
+    const kvFailBody = await kvFailRes.json();
+    assert.equal(kvFailBody.ok, false);
+    assert.equal(kvFailBody.partialFailure, true);
+    assert.ok(kvFailBody.details.kv.failed >= 1);
+    failKvDeleteKey = null;
+
+    // 6. Partial failure on DO /clear -> must NOT return ok:true!
+    failDoClear = true;
+    const doFailRes = await worker.fetch(new Request('https://darayi.example/api/admin/clear-cache', {
+      method: 'POST', headers: authHeaders, body: '{}'
+    }), env, { waitUntil() {} });
+    assert.equal(doFailRes.status, 500);
+    const doFailBody = await doFailRes.json();
+    assert.equal(doFailBody.ok, false);
+    assert.equal(doFailBody.partialFailure, true);
+    assert.equal(doFailBody.details.coordinator.ok, false);
+    failDoClear = false;
+  } finally {
+    globalThis.caches = origCaches;
+  }
+});
+
+test('worker-modules (Fix B): KV write budget prevents redundant writes for unchanged snapshots, enforces DO-aware cadences across repeated Crons and cold starts, and records categorized metrics', async () => {
+  __resetWorkerStateForTests();
+  const { getKvMetrics, resetKvMetrics } = await import('../src/worker.js');
+  const { writePricesKvSnapshot, writeSparksKvSnapshot } = await import('../src/worker/market/snapshots.js');
+  const { writeSharedHistoryCacheKv } = await import('../src/worker/market/history.js');
+
+  const schemaSql = fs.readFileSync(path.join(rootDir, 'schema.sql'), 'utf8');
+  const dbRaw = new DatabaseSync(':memory:');
+  dbRaw.exec(schemaSql);
+  const { env, counts, kvMap } = createStage4InstrumentedEnv(dbRaw);
+
+  const origDateNow = Date.now;
+  let fakeNowMs = Math.floor(Date.now() / 1000) * 1000;
+  let sourceUpdatedMs = fakeNowMs;
+  Date.now = () => fakeNowMs;
+
+  let liveUsd = 91000;
+  let liveUsdt = 91200;
+  let liveBtc = 95000;
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (input) => {
+    const u = String(input);
+    const srcSec = Math.floor(sourceUpdatedMs / 1000);
+    const iso = new Date(sourceUpdatedMs).toISOString();
+    if (u.includes('nerkhara.com/api/v1/latest')) {
+      return new Response(JSON.stringify({
+        stale: false,
+        generated_utc: iso,
+        items: [
+          { id: 'usd', price: liveUsd, unit: 'IRT', updated_utc: iso },
+          { id: 'usdt', price: liveUsdt, unit: 'IRT', updated_utc: iso }
+        ]
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (u === 'https://api.kucoin.com/api/v1/market/allTickers') {
+      return new Response(JSON.stringify({
+        data: { time: sourceUpdatedMs, ticker: [{ symbol: 'BTC-USDT', last: String(liveBtc), changeRate: '0.01', volValue: '500000' }] }
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (u.startsWith('https://api.kucoin.com/api/v1/market/candles?')) {
+      return new Response(JSON.stringify({
+        data: [
+          [String(srcSec - 7200), String(liveBtc - 50), String(liveBtc - 20)],
+          [String(srcSec - 3600), String(liveBtc - 20), String(liveBtc)]
+        ]
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (u.startsWith('https://api.wallex.ir/v1/udf/history?')) {
+      return new Response(JSON.stringify({
+        s: 'ok',
+        t: [srcSec - 3600, srcSec - 1800, srcSec - 600],
+        c: [liveUsdt - 40, liveUsdt - 20, liveUsdt]
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    return new Response('{}', { status: 404 });
+  };
+
+  try {
+    // 1. Initial Cron populates prices, sparks, and bundle in KV (3 puts)
+    resetKvMetrics();
+    counts.reset();
+    await runCron(env);
+    assert.equal(counts.kvPuts, 3, 'Initial cold Cron should write prices, sparks, and history bundle once each');
+    const m1 = getKvMetrics();
+    assert.equal(m1.puts.pricesSnapshot, 1);
+    assert.equal(m1.puts.sparksSnapshot, 1);
+    assert.equal(m1.puts.historyBundle, 1);
+
+    // 2. Simulated COLD START + truly unchanged upstream prices/timestamps 5 minutes later -> 0 KV puts!
+    fakeNowMs += 300 * 1000;
+    __resetWorkerStateForTests();
+    counts.reset();
+    await runCron(env);
+    assert.equal(counts.kvPuts, 0, 'Cold-start Cron with unchanged prices/sparks/bundle must write 0 times to KV');
+    const m2 = getKvMetrics();
+    assert.ok(m2.skipped.total >= 1, 'Expected skipped KV counter to increment');
+
+    // 3. Simulated COLD START + CHANGED prices at +10m (+600s): historyBundle (600s) & sparks (280s) write, prices (900s) is throttled!
+    fakeNowMs += 300 * 1000;
+    sourceUpdatedMs = fakeNowMs;
+    liveUsd = 91500;
+    liveUsdt = 91650;
+    liveBtc = 95500;
+    __resetWorkerStateForTests();
+    counts.reset();
+    await runCron(env);
+    assert.equal(counts.kvPuts, 2, 'At +10m with DO active, historyBundle (600s) and sparks (280s) write while prices (900s) stays throttled');
+    const m3 = getKvMetrics();
+    assert.equal(m3.puts.historyBundle, 1);
+    assert.equal(m3.puts.sparksSnapshot, 1);
+    assert.equal(m3.puts.pricesSnapshot, 0);
+    assert.ok(m3.skipped.throttled >= 1, 'Prices should be throttled cleanly at +10m');
+
+    // 4. Advance to +15m (+900s) with changed prices + cold start -> prices & sparks write, bundle throttled (only 5m since +10m write)
+    fakeNowMs += 300 * 1000;
+    sourceUpdatedMs = fakeNowMs;
+    liveUsd = 91900;
+    liveUsdt = 92050;
+    liveBtc = 96000;
+    __resetWorkerStateForTests();
+    counts.reset();
+    await runCron(env);
+    assert.equal(counts.kvPuts, 2, 'At +15m with DO active, prices & sparks write while bundle is throttled until +20m');
+
+    // 5. Simulate 12 consecutive 5-minute Crons (1 full hour) with changing prices AND cold start every single tick:
+    // Max KV puts in 1 hour with DO: prices <= 4, bundle <= 6, sparks <= 12 => <= 22/hr (<= 528/day, well below 1000/day Free limit!)
+    let hourlyKvPuts = 0;
+    for (let step = 1; step <= 12; step++) {
+      fakeNowMs += 300 * 1000;
+      sourceUpdatedMs = fakeNowMs;
+      liveUsd += 10;
+      liveUsdt += 10;
+      liveBtc += 25;
+      __resetWorkerStateForTests();
+      counts.reset();
+      await runCron(env);
+      hourlyKvPuts += counts.kvPuts;
+    }
+    assert.ok(
+      hourlyKvPuts <= 22,
+      `12 cold-start changing Crons (1 hour) must stay <= 22 KV puts (projected <= 528/day), got ${hourlyKvPuts}`
+    );
+
+    // 6. Per-asset shared history KV cache: cold start with unchanged/recent chart must NOT rewrite KV
+    const nowSec = Math.floor(fakeNowMs / 1000);
+    const chartPayload = { id: 'eth', range: '1D', currency: 'USDT', points: [[nowSec - 3600, 3100], [nowSec, 3150]] };
+    __resetWorkerStateForTests();
+    const firstWrite = await writeSharedHistoryCacheKv(env, 'eth', '1D', chartPayload, nowSec);
+    assert.equal(firstWrite, true);
+    assert.ok(kvMap.has('hist_cache:v1:eth:1D'));
+
+    // Cold Isolate 5 minutes later with identical chart -> 0 KV puts
+    __resetWorkerStateForTests();
+    const secondWrite = await writeSharedHistoryCacheKv(env, 'eth', '1D', chartPayload, nowSec + 300);
+    assert.equal(secondWrite, false, 'Cold Isolate must not rewrite unchanged hist_cache:v1:* entry');
+    assert.equal(getKvMetrics().skipped.unchanged, 1);
+
+    // Cold Isolate 5 minutes later with changed chart -> still throttled (< 900s with DO)
+    const changedChart = { id: 'eth', range: '1D', currency: 'USDT', points: [[nowSec - 3600, 3100], [nowSec + 300, 3200]] };
+    __resetWorkerStateForTests();
+    const thirdWrite = await writeSharedHistoryCacheKv(env, 'eth', '1D', changedChart, nowSec + 300);
+    assert.equal(thirdWrite, false, 'Cold Isolate must respect 900s per-chart KV write throttle');
+    assert.equal(getKvMetrics().skipped.throttled, 1);
+
+    // Unchanged direct writePricesKvSnapshot / writeSparksKvSnapshot after cold start must also skip
+    __resetWorkerStateForTests();
+    const existingPriceSnap = JSON.parse(kvMap.get('prices:snapshot:v1'));
+    const skippedPrice = await writePricesKvSnapshot(env, existingPriceSnap, true);
+    assert.equal(skippedPrice, false, 'Unchanged price snapshot must skip KV write even after cold start');
+    const existingSparksSnap = JSON.parse(kvMap.get('sparks:snapshot:v1'));
+    const skippedSparks = await writeSparksKvSnapshot(env, existingSparksSnap, true);
+    assert.equal(skippedSparks, false, 'Unchanged sparks snapshot must skip KV write even after cold start');
+  } finally {
+    Date.now = origDateNow;
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('worker-modules (Fix C): dirtySince stays coordinated across sparks and prepared charts under changed/unchanged/failure/concurrent runs', async () => {
+  __resetWorkerStateForTests();
+  const { upsertD1HistoricalPoint, getDirtySparksSinceMap } = await import('../src/worker/market/d1-history.js');
+  const schemaSql = fs.readFileSync(path.join(rootDir, 'schema.sql'), 'utf8');
+  const dbRaw = new DatabaseSync(':memory:');
+  dbRaw.exec(schemaSql);
+  const { env, doStore } = createStage4InstrumentedEnv(dbRaw);
+
+  const origDateNow = Date.now;
+  const origFetch = globalThis.fetch;
+  const baseSec = Math.floor(Date.now() / 1000);
+  let fakeNowMs = baseSec * 1000;
+  Date.now = () => fakeNowMs;
+
+  let usdLive = 91000;
+  let eurLive = 99000;
+  let usdtLive = 91200;
+  let sourceUpdatedMs = fakeNowMs;
+
+  // Seed 5 days of USD and 1 day of EUR history so both 1D and 1W/3D charts exist cleanly
+  const seedRaw = (id, t, price, src) => {
+    dbRaw.exec(`INSERT OR REPLACE INTO price_history_v2 (asset_id, t, price, src) VALUES ('${id}', ${t}, ${price}, '${src}')`);
+  };
+  for (let d = 5; d >= 1; d--) {
+    seedRaw('usd', baseSec - d * 86400, 88000 + (5 - d) * 400, 'nerkhara');
+  }
+  for (let h = 12; h >= 1; h--) {
+    seedRaw('usd', baseSec - h * 3600, 90000 + (12 - h) * 80, 'nerkhara');
+    seedRaw('eur', baseSec - h * 3600, 98000 + (12 - h) * 80, 'nerkhara');
+    seedRaw('usdt', baseSec - h * 3600, 90200 + (12 - h) * 80, 'nerkhara');
+  }
+
+  let d1DeltaReads = 0;
+  const origPrepare = env.DB.prepare.bind(env.DB);
+  env.DB.prepare = (sql) => {
+    const stmt = origPrepare(sql);
+    const origAll = stmt.all.bind(stmt);
+    stmt.all = async (...args) => {
+      if (/FROM\s+price_history_v2\s+WHERE\s+asset_id\s+IN/i.test(sql)) {
+        d1DeltaReads++;
+      }
+      return origAll(...args);
+    };
+    return stmt;
+  };
+
+  let failDoSparksPost = false;
+  let failDoBundlePost = false;
+  let midBundleEditHook = null;
+  const origDoGet = env.PRICE_COORDINATOR.get.bind(env.PRICE_COORDINATOR);
+  env.PRICE_COORDINATOR.get = (id) => {
+    const stub = origDoGet(id);
+    const origFetchFn = stub.fetch.bind(stub);
+    return {
+      async fetch(reqOrUrl, init) {
+        const req = reqOrUrl instanceof Request ? reqOrUrl : new Request(reqOrUrl, init);
+        const pathname = new URL(req.url).pathname;
+        if (pathname === '/sparks' && req.method === 'POST' && failDoSparksPost) {
+          return new Response(JSON.stringify({ ok: false, stored: false, error: 'injected_sparks_do_fail' }), {
+            status: 500,
+            headers: { 'content-type': 'application/json' }
+          });
+        }
+        if (pathname === '/history-bundle' && req.method === 'POST') {
+          if (typeof midBundleEditHook === 'function') {
+            const hook = midBundleEditHook;
+            midBundleEditHook = null;
+            await hook();
+          }
+          if (failDoBundlePost) {
+            return new Response(JSON.stringify({ ok: false, stored: false, error: 'injected_bundle_do_fail' }), {
+              status: 500,
+              headers: { 'content-type': 'application/json' }
+            });
+          }
+        }
+        return origFetchFn(req);
+      }
+    };
+  };
+
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    const iso = new Date(sourceUpdatedMs).toISOString();
+    if (u.includes('nerkhara.com/api/v1/latest')) {
+      return new Response(JSON.stringify({
+        stale: false,
+        generated_utc: iso,
+        items: [
+          { id: 'usd', price: usdLive, unit: 'IRT', updated_utc: iso },
+          { id: 'eur', price: eurLive, unit: 'IRT', updated_utc: iso },
+          { id: 'usdt', price: usdtLive, unit: 'IRT', updated_utc: iso }
+        ]
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (u.includes('wallex.ir')) {
+      const nowSec = Math.floor(fakeNowMs / 1000);
+      const ts = [];
+      const cs = [];
+      for (let i = 7; i >= 0; i--) {
+        ts.push(nowSec - i * 3600);
+        cs.push(usdtLive - i * 10);
+      }
+      return new Response(JSON.stringify({ s: 'ok', t: ts, c: cs }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      });
+    }
+    return new Response('{}', { status: 404 });
+  };
+
+  try {
+    // Initial warm-up Cron so snapshots, sparks, and history bundle exist cleanly
+    await runCron(env);
+    assert.deepEqual(doStore.get('sparks:dirty:v1') || {}, {});
+
+    // 1. Sparks changed + chart bundle succeeded: historical USD correction inside 1D updates BOTH sparks & precomputed bundle and clears dirtySince
+    fakeNowMs += 300 * 1000;
+    sourceUpdatedMs = fakeNowMs;
+    const corrected1dTs = baseSec - 3 * 3600;
+    await upsertD1HistoricalPoint(env, { id: 'usd', t: corrected1dTs, price: 93456, src: 'nerkhara' });
+    assert.equal(doStore.get('sparks:dirty:v1')?.usd, corrected1dTs);
+
+    await runCron(env);
+    const doSparks1 = doStore.get('sparks:snapshot:v1');
+    const doBundle1 = doStore.get('charts:bundle:v1');
+    assert.ok(
+      doSparks1?.sparks?.usd?.p?.some((pt) => pt[0] === corrected1dTs && pt[1] === 93456),
+      'Sparks must contain corrected historical USD point'
+    );
+    assert.ok(
+      doBundle1?.assets?.usd?.['1D']?.data?.points?.some((pt) => pt[0] === corrected1dTs && pt[1] === 93456),
+      'Prepared 1D chart bundle must ALSO contain corrected historical USD point'
+    );
+    assert.ok(
+      doBundle1?.assets?.usd?.['1W']?.data?.points?.some((pt) => pt[0] === corrected1dTs && pt[1] === 93456),
+      'Prepared 1W multi-day chart bundle must ALSO rebuild and contain corrected USD point'
+    );
+    assert.equal(doStore.get('sparks:dirty:v1')?.usd, undefined, 'USD dirtySince must clear after BOTH sparks and bundle succeed');
+    assert.equal(getDirtySparksSinceMap().has('usd'), false);
+
+    // 2. Sparks unchanged (changed === false) + chart bundle succeeded (older 3-day-old USD correction & unchanged EUR correction):
+    //    both must clear cleanly AND next Cron must run 0 D1 delta queries!
+    fakeNowMs += 300 * 1000;
+    const old3dTs = baseSec - 3 * 86400;
+    await upsertD1HistoricalPoint(env, { id: 'usd', t: old3dTs, price: 89123, src: 'nerkhara' });
+    // Also mark EUR with an old >24h point so EUR sparkline is unchanged too
+    await upsertD1HistoricalPoint(env, { id: 'eur', t: old3dTs, price: 97777, src: 'nerkhara' });
+
+    // Run sparks + bundle with identical live prices & timestamps so sparks.changed === false
+    await runCron(env);
+    const doBundle2 = doStore.get('charts:bundle:v1');
+    assert.ok(
+      doBundle2?.assets?.usd?.['1W']?.data?.points?.some((pt) => pt[0] === old3dTs && pt[1] === 89123),
+      'Prepared 1W bundle must incorporate 3-day-old USD correction even when 1D sparkline is unchanged'
+    );
+    assert.equal(doStore.get('sparks:dirty:v1')?.usd, undefined, 'USD dirtySince must clear even when sparks snapshot was unchanged');
+    assert.equal(doStore.get('sparks:dirty:v1')?.eur, undefined, 'Non-precomputed EUR dirtySince must clear when sparks snapshot was unchanged');
+    assert.equal(getDirtySparksSinceMap().size, 0);
+
+    // 7. Repeated Cron after successful consumption: 0 D1 delta reads!
+    fakeNowMs += 180 * 1000;
+    d1DeltaReads = 0;
+    await runCron(env);
+    assert.equal(d1DeltaReads, 0, 'Next Cron after dirty consumption must perform 0 D1 delta queries (no endless re-scanning)');
+
+    // 3. Sparks succeeded + chart bundle FAILED -> dirtySince MUST be preserved for next Cron!
+    fakeNowMs += 300 * 1000;
+    sourceUpdatedMs = fakeNowMs;
+    const failBundleTs = baseSec - 2 * 86400;
+    await upsertD1HistoricalPoint(env, { id: 'usd', t: failBundleTs, price: 89555, src: 'nerkhara' });
+    failDoBundlePost = true;
+    await runCron(env);
+    failDoBundlePost = false;
+    assert.equal(
+      doStore.get('sparks:dirty:v1')?.usd,
+      failBundleTs,
+      'USD dirtySince MUST remain preserved in DO when chart bundle persistence fails'
+    );
+    assert.equal(getDirtySparksSinceMap().get('usd'), failBundleTs, 'USD dirtySince MUST remain in local map when bundle fails');
+
+    // Recovery Cron: now bundle succeeds -> updates 1W chart and clears dirtySince!
+    fakeNowMs += 300 * 1000;
+    sourceUpdatedMs = fakeNowMs;
+    await runCron(env);
+    assert.ok(
+      doStore.get('charts:bundle:v1')?.assets?.usd?.['1W']?.data?.points?.some((pt) => pt[0] === failBundleTs && pt[1] === 89555),
+      'Recovery Cron must rebuild and persist previously failed USD dirty correction into 1W chart'
+    );
+    assert.equal(doStore.get('sparks:dirty:v1')?.usd, undefined, 'Recovery Cron must clear USD dirtySince once bundle succeeds');
+
+    // 4. Sparks FAILED -> dirtySince MUST be preserved!
+    fakeNowMs += 300 * 1000;
+    sourceUpdatedMs = fakeNowMs;
+    usdLive += 50;
+    const failSparksTs = baseSec - 2 * 3600;
+    await upsertD1HistoricalPoint(env, { id: 'usd', t: failSparksTs, price: 93999, src: 'nerkhara' });
+    failDoSparksPost = true;
+    await runCron(env);
+    failDoSparksPost = false;
+    assert.equal(
+      doStore.get('sparks:dirty:v1')?.usd,
+      failSparksTs,
+      'USD dirtySince MUST remain preserved when sparks DO save fails'
+    );
+
+    // Next Cron recovers sparks + bundle and clears dirtySince
+    fakeNowMs += 300 * 1000;
+    sourceUpdatedMs = fakeNowMs;
+    await runCron(env);
+    assert.equal(doStore.get('sparks:dirty:v1')?.usd, undefined, 'USD dirtySince clears once sparks recovery succeeds');
+
+    // 5. New dirty marker arrives mid-processing (during Step 5 bundle persist) -> MUST NOT be erased!
+    fakeNowMs += 300 * 1000;
+    sourceUpdatedMs = fakeNowMs;
+    const firstMidTs = baseSec - 4 * 3600;
+    const secondMidTs = baseSec - 5 * 3600;
+    await upsertD1HistoricalPoint(env, { id: 'usd', t: firstMidTs, price: 92111, src: 'nerkhara' });
+    midBundleEditHook = async () => {
+      await upsertD1HistoricalPoint(env, { id: 'usd', t: secondMidTs, price: 92222, src: 'nerkhara' });
+    };
+    await runCron(env);
+    assert.equal(
+      doStore.get('sparks:dirty:v1')?.usd,
+      secondMidTs,
+      'Newer dirtySince arriving mid-bundle-build MUST survive compare-and-clear'
+    );
+    assert.equal(getDirtySparksSinceMap().get('usd'), secondMidTs);
+
+    // 6. Concurrent Cron processing: two overlapping Crons run while secondMidTs is dirty; neither loses a newer marker
+    fakeNowMs += 300 * 1000;
+    sourceUpdatedMs = fakeNowMs;
+    usdLive += 25;
+    await Promise.all([runCron(env), runCron(env)]);
+    assert.equal(doStore.get('sparks:dirty:v1')?.usd, undefined, 'Overlapping Crons without newer edit settle cleanly with cleared dirtySince');
+    assert.ok(
+      doStore.get('charts:bundle:v1')?.assets?.usd?.['1D']?.data?.points?.some((pt) => pt[0] === secondMidTs && pt[1] === 92222),
+      'Mid-flight historical edit must appear in prepared bundle after follow-up Cron'
+    );
+  } finally {
+    Date.now = origDateNow;
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('worker-modules (Fix D): hourly and daily rollups determine open/close strictly by timestamp and handle legacy summaries safely', async () => {
+  __resetWorkerStateForTests();
+  const {
+    aggregateRawTicksToHourly,
+    aggregateHourlyRowsToDaily,
+    mergeWithExistingSummary
+  } = await import('../src/worker/market/history-rollup.js');
+
+  const dayTs = Math.floor(1775200000 / 86400) * 86400;
+  const h10 = dayTs + 10 * 3600;
+  const h14 = dayTs + 14 * 3600;
+  const h22 = dayTs + 22 * 3600;
+
+  // 1. Multiple out-of-order points in one hourly bucket -> sorted chronologically
+  const multiAgg = aggregateRawTicksToHourly([
+    { assetId: 'usd', t: h10 + 40 * 60, price: 91000, src: 'nerkhara' },
+    { assetId: 'usd', t: h10 + 5 * 60, price: 89500, src: 'nerkhara' },
+    { assetId: 'usd', t: h10 + 55 * 60, price: 92500, src: 'nerkhara' },
+    { assetId: 'usd', t: h10 + 20 * 60, price: 94000, src: 'nerkhara' }
+  ]);
+  assert.equal(multiAgg.length, 1);
+  assert.equal(multiAgg[0].openPrice, 89500);
+  assert.equal(multiAgg[0].openTs, h10 + 5 * 60);
+  assert.equal(multiAgg[0].highPrice, 94000);
+  assert.equal(multiAgg[0].lowPrice, 89500);
+  assert.equal(multiAgg[0].closePrice, 92500);
+  assert.equal(multiAgg[0].closeTs, h10 + 55 * 60);
+  assert.equal(multiAgg[0].samples, 4);
+
+  // 2. Older delayed point arriving AFTER a newer summary -> MUST NOT overwrite newer closePrice!
+  const existingSummary = {
+    assetId: 'usd',
+    bucketTs: h10,
+    src: 'nerkhara',
+    openPrice: 90000,
+    highPrice: 92000,
+    lowPrice: 90000,
+    closePrice: 92000,
+    openTs: h10 + 10 * 60,
+    closeTs: h10 + 50 * 60,
+    samples: 10
+  };
+  const olderEarly = mergeWithExistingSummary(
+    {
+      assetId: 'usd',
+      bucketTs: h10,
+      src: 'nerkhara',
+      openPrice: 88000,
+      highPrice: 88000,
+      lowPrice: 88000,
+      closePrice: 88000,
+      openTs: h10 + 5 * 60,
+      closeTs: h10 + 5 * 60,
+      samples: 1
+    },
+    existingSummary
+  );
+  assert.equal(olderEarly.closePrice, 92000, 'Older delayed point must NEVER overwrite newer closePrice');
+  assert.equal(olderEarly.closeTs, h10 + 50 * 60);
+  assert.equal(olderEarly.openPrice, 88000, 'Earlier delayed point updates openPrice');
+  assert.equal(olderEarly.openTs, h10 + 5 * 60);
+  assert.equal(olderEarly.lowPrice, 88000);
+  assert.equal(olderEarly.samples, 11);
+
+  // Interior delayed point (between openTs and closeTs) also preserves closePrice & openPrice
+  const olderMid = mergeWithExistingSummary(
+    {
+      assetId: 'usd',
+      bucketTs: h10,
+      src: 'nerkhara',
+      openPrice: 95000,
+      highPrice: 95000,
+      lowPrice: 95000,
+      closePrice: 95000,
+      openTs: h10 + 30 * 60,
+      closeTs: h10 + 30 * 60,
+      samples: 1
+    },
+    existingSummary
+  );
+  assert.equal(olderMid.openPrice, 90000);
+  assert.equal(olderMid.closePrice, 92000, 'Interior delayed point must NOT overwrite closePrice');
+  assert.equal(olderMid.highPrice, 95000);
+
+  // 3 & 4. Newer point arriving normally EVEN WHEN existing summary has more samples -> timestamp wins!
+  const newerSingle = mergeWithExistingSummary(
+    {
+      assetId: 'usd',
+      bucketTs: h10,
+      src: 'nerkhara',
+      openPrice: 93500,
+      highPrice: 93500,
+      lowPrice: 93500,
+      closePrice: 93500,
+      openTs: h10 + 55 * 60,
+      closeTs: h10 + 55 * 60,
+      samples: 1
+    },
+    existingSummary
+  );
+  assert.equal(newerSingle.closePrice, 93500, 'Newer timestamp must update closePrice even when samples=1 < prev.samples=10');
+  assert.equal(newerSingle.closeTs, h10 + 55 * 60);
+  assert.equal(newerSingle.openPrice, 90000);
+  assert.equal(newerSingle.openTs, h10 + 10 * 60);
+  assert.equal(newerSingle.highPrice, 93500);
+  assert.equal(newerSingle.samples, 11);
+
+  // 5. Equal timestamp handling is deterministic (incoming updated close wins and repeat is idempotent)
+  const equalTs = mergeWithExistingSummary(
+    {
+      assetId: 'usd',
+      bucketTs: h10,
+      src: 'nerkhara',
+      openPrice: 92444,
+      highPrice: 92444,
+      lowPrice: 92444,
+      closePrice: 92444,
+      openTs: h10 + 50 * 60,
+      closeTs: h10 + 50 * 60,
+      samples: 1
+    },
+    existingSummary
+  );
+  assert.equal(equalTs.closePrice, 92444);
+  assert.equal(equalTs.closeTs, h10 + 50 * 60);
+  assert.equal(equalTs.changed, true);
+  const equalRepeat = mergeWithExistingSummary(
+    {
+      assetId: 'usd',
+      bucketTs: h10,
+      src: 'nerkhara',
+      openPrice: 92444,
+      highPrice: 92444,
+      lowPrice: 92444,
+      closePrice: 92444,
+      openTs: h10 + 50 * 60,
+      closeTs: h10 + 50 * 60,
+      samples: 1
+    },
+    equalTs
+  );
+  assert.equal(equalRepeat.changed, false, 'Re-merging identical equal-timestamp update is idempotent');
+
+  // 6. Legacy summary WITHOUT openTs/closeTs (openTs=0, closeTs=0): partial delayed point must NOT clobber closePrice
+  const legacyPrev = {
+    assetId: 'usd',
+    bucketTs: h10,
+    src: 'nerkhara',
+    openPrice: 90000,
+    highPrice: 92000,
+    lowPrice: 89500,
+    closePrice: 91800,
+    openTs: 0,
+    closeTs: 0,
+    samples: 12
+  };
+  const partialOnLegacy = mergeWithExistingSummary(
+    {
+      assetId: 'usd',
+      bucketTs: h10,
+      src: 'nerkhara',
+      openPrice: 88500,
+      highPrice: 88500,
+      lowPrice: 88500,
+      closePrice: 88500,
+      openTs: h10 + 3 * 60,
+      closeTs: h10 + 3 * 60,
+      samples: 1
+    },
+    legacyPrev
+  );
+  assert.equal(partialOnLegacy.closePrice, 91800, 'Partial batch on legacy summary without timestamps must preserve existing closePrice');
+  assert.equal(partialOnLegacy.lowPrice, 88500);
+
+  // Full recompute (>= samples) on legacy summary upgrades it with timestamps cleanly
+  const fullOnLegacy = mergeWithExistingSummary(
+    {
+      assetId: 'usd',
+      bucketTs: h10,
+      src: 'nerkhara',
+      openPrice: 90000,
+      highPrice: 92500,
+      lowPrice: 89500,
+      closePrice: 92100,
+      openTs: h10 + 5 * 60,
+      closeTs: h10 + 55 * 60,
+      samples: 12
+    },
+    legacyPrev
+  );
+  assert.equal(fullOnLegacy.closePrice, 92100);
+  assert.equal(fullOnLegacy.openTs, h10 + 5 * 60);
+  assert.equal(fullOnLegacy.closeTs, h10 + 55 * 60);
+
+  // 7. End-to-end D1 hourly + daily rollup: delayed older point arriving after pruned/rolled bucket never corrupts hourly or daily closePrice
+  const schemaSql = fs.readFileSync(path.join(rootDir, 'schema.sql'), 'utf8');
+  const db = new DatabaseSync(':memory:');
+  db.exec(schemaSql);
+  const { env } = createStage4InstrumentedEnv(db);
+  await ensureDatabaseMigrations(env, { force: true });
+
+  const now = dayTs + 10 * 86400; // dayTs is 10 days old (>7d raw cutoff)
+  // Step A: Roll up initial expired ticks in h10 (10:15 -> 90000, 10:50 -> 92000) and h22 (22:40 -> 94500)
+  db.prepare('INSERT INTO price_history_v2 (asset_id, t, price, src) VALUES (?, ?, ?, ?)').run('usd', h10 + 15 * 60, 90000, 'nerkhara');
+  db.prepare('INSERT INTO price_history_v2 (asset_id, t, price, src) VALUES (?, ?, ?, ?)').run('usd', h10 + 50 * 60, 92000, 'nerkhara');
+  db.prepare('INSERT INTO price_history_v2 (asset_id, t, price, src) VALUES (?, ?, ?, ?)').run('usd', h22 + 40 * 60, 94500, 'nerkhara');
+
+  const r1 = await rollupAndPrunePriceHistory(env, { nowSec: now });
+  assert.equal(r1.ok, true);
+  assert.equal(r1.deletedRaw, 3);
+  const h10Row1 = db.prepare("SELECT price, open_price, open_ts, close_ts, samples FROM price_history_hourly WHERE asset_id='usd' AND bucket_ts=?").get(h10);
+  assert.equal(h10Row1.price, 92000);
+  assert.equal(h10Row1.close_ts, h10 + 50 * 60);
+  const dRow1 = db.prepare("SELECT price, open_price, high_price, low_price, open_ts, close_ts FROM price_history_daily WHERE asset_id='usd' AND day_ts=?").get(dayTs);
+  assert.equal(dRow1.open_price, 90000);
+  assert.equal(dRow1.price, 94500);
+  assert.equal(dRow1.close_ts, h22 + 40 * 60);
+
+  // Step B: Delayed older tick arrives at 10:05 (87000) AND delayed tick in h14 (14:20 -> 88500) AFTER h10 & h22 raw ticks were already pruned!
+  db.prepare('INSERT INTO price_history_v2 (asset_id, t, price, src) VALUES (?, ?, ?, ?)').run('usd', h10 + 5 * 60, 87000, 'nerkhara');
+  db.prepare('INSERT INTO price_history_v2 (asset_id, t, price, src) VALUES (?, ?, ?, ?)').run('usd', h14 + 20 * 60, 88500, 'nerkhara');
+
+  const r2 = await rollupAndPrunePriceHistory(env, { nowSec: now });
+  assert.equal(r2.ok, true);
+  assert.equal(r2.deletedRaw, 2);
+
+  // Verify h10 closePrice is STILL 92000 (10:50), NOT overwritten by 87000 (10:05)!
+  const h10Row2 = db.prepare("SELECT price, open_price, low_price, open_ts, close_ts, samples FROM price_history_hourly WHERE asset_id='usd' AND bucket_ts=?").get(h10);
+  assert.equal(h10Row2.price, 92000, 'D1 hourly closePrice must remain 92000 after delayed 10:05 tick');
+  assert.equal(h10Row2.close_ts, h10 + 50 * 60);
+  assert.equal(h10Row2.open_price, 87000, 'D1 hourly openPrice must update to earlier 10:05 tick');
+  assert.equal(h10Row2.open_ts, h10 + 5 * 60);
+  assert.equal(h10Row2.low_price, 87000);
+  assert.equal(h10Row2.samples, 3);
+
+  // Verify daily summary inherited 10:05 open (87000) and preserved 22:40 close (94500)!
+  const dRow2 = db.prepare("SELECT price, open_price, high_price, low_price, open_ts, close_ts FROM price_history_daily WHERE asset_id='usd' AND day_ts=?").get(dayTs);
+  assert.equal(dRow2.open_price, 87000);
+  assert.equal(dRow2.open_ts, h10 + 5 * 60);
+  assert.equal(dRow2.low_price, 87000);
+  assert.equal(dRow2.high_price, 94500);
+  assert.equal(dRow2.price, 94500, 'D1 daily closePrice must remain 94500 (22:40), not overwritten by 14:20 or 10:05');
+  assert.equal(dRow2.close_ts, h22 + 40 * 60);
+
+  // Verify hourly-to-daily aggregation directly with mixed timestamps
+  const directDaily = aggregateHourlyRowsToDaily([
+    { assetId: 'usd', bucketTs: h22, src: 'nerkhara', openPrice: 93000, highPrice: 95000, lowPrice: 92500, closePrice: 94800, openTs: h22 + 10, closeTs: h22 + 3000, samples: 4 },
+    { assetId: 'usd', bucketTs: h10, src: 'nerkhara', openPrice: 89000, highPrice: 91000, lowPrice: 88500, closePrice: 90500, openTs: h10 + 60, closeTs: h10 + 2500, samples: 6 }
+  ]);
+  assert.equal(directDaily.length, 1);
+  assert.equal(directDaily[0].openPrice, 89000);
+  assert.equal(directDaily[0].closePrice, 94800);
+  assert.equal(directDaily[0].closeTs, h22 + 3000);
+});
+
+test('worker-modules (Fix F): history bundle persistence enforces DO-first consistency on 500, exception, 409 stale rejection, and recovery', async () => {
+  __resetWorkerStateForTests();
+  const { buildAndPersistServerHistoryBundle } = await import('../src/worker/market/history.js');
+  const schemaSql = fs.readFileSync(path.join(rootDir, 'schema.sql'), 'utf8');
+  const dbRaw = new DatabaseSync(':memory:');
+  dbRaw.exec(schemaSql);
+  const { env, kvMap, doStore, counts } = createStage4InstrumentedEnv(dbRaw);
+
+  const origDateNow = Date.now;
+  const origFetch = globalThis.fetch;
+  const baseSec = Math.floor(Date.now() / 1000);
+  let fakeNowMs = baseSec * 1000;
+  Date.now = () => fakeNowMs;
+
+  let usdLive = 91000;
+  let usdtLive = 91200;
+  for (let h = 10; h >= 1; h--) {
+    dbRaw.exec(`INSERT OR REPLACE INTO price_history_v2 (asset_id, t, price, src) VALUES ('usd', ${baseSec - h * 3600}, ${90000 + (10 - h) * 80}, 'nerkhara')`);
+  }
+
+  let doMode = 'ok'; // 'ok' | 'http_500' | 'throw'
+  const origDoGet = env.PRICE_COORDINATOR.get.bind(env.PRICE_COORDINATOR);
+  env.PRICE_COORDINATOR.get = (id) => {
+    const stub = origDoGet(id);
+    const origFetchFn = stub.fetch.bind(stub);
+    return {
+      async fetch(reqOrUrl, init) {
+        const req = reqOrUrl instanceof Request ? reqOrUrl : new Request(reqOrUrl, init);
+        const pathname = new URL(req.url).pathname;
+        if (pathname === '/history-bundle' && req.method === 'POST') {
+          if (doMode === 'http_500') {
+            return new Response(JSON.stringify({ ok: false, stored: false, error: 'do_storage_write_failed' }), {
+              status: 500,
+              headers: { 'content-type': 'application/json' }
+            });
+          }
+          if (doMode === 'throw') {
+            throw new Error('simulated_do_network_timeout');
+          }
+        }
+        return origFetchFn(req);
+      }
+    };
+  };
+
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    if (u.includes('wallex.ir')) {
+      const nowSec = Math.floor(fakeNowMs / 1000);
+      return new Response(JSON.stringify({
+        s: 'ok',
+        t: [nowSec - 14400, nowSec - 7200, nowSec],
+        c: [usdtLive - 40, usdtLive - 20, usdtLive]
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    return new Response('{}', { status: 404 });
+  };
+
+  const makePricesSnap = (tsSec) => ({
+    items: {
+      usd: { price: usdLive, t: tsSec, sourceTimestamp: tsSec, unit: 'IRT', src: 'nerkhara', kind: 'domestic' },
+      usdt: { price: usdtLive, t: tsSec, sourceTimestamp: tsSec, unit: 'IRT', src: 'wallex', kind: 'domestic' }
+    }
+  });
+
+  try {
+    // 1. Successful DO save + KV write
+    let persistRes1 = null;
+    const b1 = await buildAndPersistServerHistoryBundle(env, makePricesSnap(baseSec), baseSec, {
+      force: true,
+      onPersistResult: (r) => { persistRes1 = r; }
+    });
+    assert.equal(persistRes1?.ok, true);
+    assert.equal(persistRes1?.persisted, true);
+    assert.ok(b1.bundleId);
+    assert.equal(doStore.get('charts:bundle:v1')?.bundleId, b1.bundleId);
+    assert.equal(JSON.parse(kvMap.get('charts:bundle:v1')).bundleId, b1.bundleId);
+
+    // 2. DO returns HTTP 500 failure -> MUST NOT write unverified bundle to KV and MUST return previous canonical bundle!
+    fakeNowMs += 700 * 1000;
+    const t2 = Math.floor(fakeNowMs / 1000);
+    usdLive = 95500;
+    usdtLive = 95700;
+    dbRaw.exec(`INSERT OR REPLACE INTO price_history_v2 (asset_id, t, price, src) VALUES ('usd', ${t2}, ${usdLive}, 'nerkhara')`);
+    counts.reset();
+    doMode = 'http_500';
+    let persistRes2 = null;
+    const b2 = await buildAndPersistServerHistoryBundle(env, makePricesSnap(t2), t2, {
+      force: true,
+      onPersistResult: (r) => { persistRes2 = r; }
+    });
+    assert.equal(persistRes2?.ok, false, 'DO 500 failure must be reported as ok:false');
+    assert.equal(persistRes2?.persisted, false);
+    assert.equal(counts.kvPuts, 0, 'Unverified bundle MUST NOT be written to KV when DO returns 500');
+    assert.equal(b2.bundleId, b1.bundleId, 'Must fall back to previous canonical bundle');
+    assert.equal(JSON.parse(kvMap.get('charts:bundle:v1')).bundleId, b1.bundleId);
+
+    // 3. DO throws exception -> MUST NOT write unverified bundle to KV!
+    fakeNowMs += 300 * 1000;
+    const t3 = Math.floor(fakeNowMs / 1000);
+    counts.reset();
+    doMode = 'throw';
+    let persistRes3 = null;
+    const b3 = await buildAndPersistServerHistoryBundle(env, makePricesSnap(t3), t3, {
+      force: true,
+      onPersistResult: (r) => { persistRes3 = r; }
+    });
+    assert.equal(persistRes3?.ok, false, 'DO thrown exception must be reported as ok:false');
+    assert.equal(counts.kvPuts, 0, 'Unverified bundle MUST NOT be written to KV when DO throws');
+    assert.equal(b3.bundleId, b1.bundleId);
+
+    // 5. Recovery after temporary DO failure -> DO comes back online, persists cleanly to both DO & KV!
+    doMode = 'ok';
+    fakeNowMs += 300 * 1000;
+    const t4 = Math.floor(fakeNowMs / 1000);
+    counts.reset();
+    let persistRes4 = null;
+    const b4 = await buildAndPersistServerHistoryBundle(env, makePricesSnap(t4), t4, {
+      force: true,
+      onPersistResult: (r) => { persistRes4 = r; }
+    });
+    assert.equal(persistRes4?.ok, true, 'Recovery after temporary DO outage must succeed');
+    assert.notEqual(b4.bundleId, b1.bundleId);
+    assert.equal(doStore.get('charts:bundle:v1')?.bundleId, b4.bundleId);
+    assert.equal(JSON.parse(kvMap.get('charts:bundle:v1')).bundleId, b4.bundleId);
+    assert.equal(counts.kvPuts, 1);
+
+    // 4. Older bundle arriving after newer bundle (DO 409 rejection) -> adopt canonical DO bundle and NEVER overwrite KV!
+    counts.reset();
+    let persistRes5 = null;
+    const olderTs = t4 - 600;
+    const b5 = await buildAndPersistServerHistoryBundle(env, makePricesSnap(olderTs), olderTs, {
+      force: true,
+      onPersistResult: (r) => { persistRes5 = r; }
+    });
+    assert.equal(persistRes5?.ok, false);
+    assert.equal(persistRes5?.rejected, true, 'Older bundle must be rejected with 409 by DO');
+    assert.equal(b5.bundleId, b4.bundleId, 'Must return canonical newer DO bundle');
+    assert.equal(counts.kvPuts, 0, 'Older rejected bundle MUST NOT overwrite KV');
+    assert.equal(JSON.parse(kvMap.get('charts:bundle:v1')).bundleId, b4.bundleId);
+  } finally {
+    Date.now = origDateNow;
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('worker-modules (Fix G): Durable Object history-cache LRU persists across restarts, upgrades legacy storage, and stays bounded under concurrency', async () => {
+  const { MAX_DO_HISTORY_CACHE_ENTRIES, HISTORY_CACHE_LRU_KEY } = await import('../src/worker/coordinator/price-coordinator.js');
+  const doStore = new Map();
+  let listCalls = 0;
+  let lruPutCalls = 0;
+
+  const makeState = () => ({
+    storage: {
+      async get(key) {
+        return doStore.has(key) ? structuredClone(doStore.get(key)) : undefined;
+      },
+      async put(key, val) {
+        if (key === HISTORY_CACHE_LRU_KEY) lruPutCalls++;
+        doStore.set(key, structuredClone(val));
+      },
+      async delete(key) {
+        return doStore.delete(key);
+      },
+      async list(opts = {}) {
+        listCalls++;
+        const prefix = opts?.prefix || '';
+        const out = new Map();
+        for (const [k, v] of doStore.entries()) {
+          if (!prefix || k.startsWith(prefix)) {
+            out.set(k, structuredClone(v));
+          }
+        }
+        return out;
+      }
+    }
+  });
+
+  const makeEntry = (id, range, at) => ({
+    at,
+    sig: `${id}:${range}:${at}`,
+    cacheVersion: 1,
+    kvWrittenAt: 0,
+    payload: { id, range, currency: 'USDT', points: [{ t: at - 60, v: 100 }, { t: at, v: 101 }] }
+  });
+
+  const countHistKeys = () => Array.from(doStore.keys()).filter((k) => k.startsWith('hist_cache:v1:')).length;
+
+  // 1. Fill exactly MAX_DO_HISTORY_CACHE_ENTRIES (150) entries
+  const do1 = new PriceCoordinator(makeState(), {});
+  const baseTs = 1775600000;
+  for (let i = 0; i < MAX_DO_HISTORY_CACHE_ENTRIES; i++) {
+    const id = `asset_${String(i).padStart(3, '0')}`;
+    await do1._putHistoryCacheEntry(id, '1D', makeEntry(id, '1D', baseTs + i));
+  }
+  assert.equal(countHistKeys(), MAX_DO_HISTORY_CACHE_ENTRIES);
+  assert.equal(doStore.get(HISTORY_CACHE_LRU_KEY)?.length, MAX_DO_HISTORY_CACHE_ENTRIES);
+
+  // 2. Touch the oldest entry (asset_000:1D) so it moves to tail; repeated read at tail does 0 extra LRU puts
+  const hit1 = await do1._getHistoryCacheEntry('asset_000', '1D');
+  assert.ok(hit1?.payload?.points?.length === 2);
+  const lruAfterTouch = doStore.get(HISTORY_CACHE_LRU_KEY);
+  assert.equal(lruAfterTouch[lruAfterTouch.length - 1], 'asset_000:1D');
+  const putsBeforeSecondRead = lruPutCalls;
+  await do1._getHistoryCacheEntry('asset_000', '1D');
+  assert.equal(lruPutCalls, putsBeforeSecondRead, 'Reading tail key again must not incur extra LRU storage write');
+
+  // 3. Simulate DO restart (fresh PriceCoordinator instance backed by same doStore)
+  listCalls = 0;
+  const do2 = new PriceCoordinator(makeState(), {});
+  for (let i = 150; i < 155; i++) {
+    const id = `asset_${String(i).padStart(3, '0')}`;
+    await do2._putHistoryCacheEntry(id, '1D', makeEntry(id, '1D', baseTs + i));
+  }
+  assert.equal(listCalls, 0, 'Restart with persisted LRU index must NOT scan all storage keys via storage.list()');
+  assert.equal(countHistKeys(), MAX_DO_HISTORY_CACHE_ENTRIES, 'Storage keys must remain strictly bounded after restart');
+  assert.equal(doStore.has('hist_cache:v1:asset_000:1D'), true, 'Recently touched asset_000 must survive eviction across restart');
+  for (let i = 1; i <= 5; i++) {
+    const id = `asset_${String(i).padStart(3, '0')}`;
+    assert.equal(doStore.has(`hist_cache:v1:${id}:1D`), false, `Oldest untouched key ${id} must be evicted from persistent storage`);
+  }
+  for (let i = 150; i < 155; i++) {
+    const id = `asset_${String(i).padStart(3, '0')}`;
+    assert.equal(doStore.has(`hist_cache:v1:${id}:1D`), true, `Newly written key ${id} must remain in storage`);
+  }
+
+  // 4. Legacy upgrade: DO restarts with > cap hist_cache:v1:* keys and NO persisted hist_cache:lru:v1
+  doStore.clear();
+  for (let i = 0; i < MAX_DO_HISTORY_CACHE_ENTRIES + 5; i++) {
+    const id = `legacy_${String(i).padStart(3, '0')}`;
+    doStore.set(`hist_cache:v1:${id}:1D`, makeEntry(id, '1D', baseTs + i * 10));
+  }
+  listCalls = 0;
+  const doLegacy = new PriceCoordinator(makeState(), {});
+  await doLegacy._putHistoryCacheEntry('legacy_new', '1D', makeEntry('legacy_new', '1D', baseTs + 99999));
+  assert.equal(listCalls, 1, 'Legacy upgrade reconstructs LRU index once via storage.list()');
+  assert.equal(countHistKeys(), MAX_DO_HISTORY_CACHE_ENTRIES, 'Legacy excess entries must be evicted down to cap');
+  assert.equal(doStore.has('hist_cache:v1:legacy_000:1D'), false, 'Oldest legacy entry must be evicted');
+  assert.equal(doStore.has('hist_cache:v1:legacy_005:1D'), false, '6th oldest legacy entry must be evicted');
+  assert.equal(doStore.has('hist_cache:v1:legacy_006:1D'), true, 'Newer legacy entry must remain');
+  assert.equal(doStore.has('hist_cache:v1:legacy_new:1D'), true, 'Freshly written entry must remain');
+  assert.equal(doStore.get(HISTORY_CACHE_LRU_KEY)?.length, MAX_DO_HISTORY_CACHE_ENTRIES);
+
+  // 5. Concurrent writes near cap must stay consistent and never delete freshly written keys
+  const concurrentIds = Array.from({ length: 10 }, (_, idx) => `conc_${String(idx).padStart(2, '0')}`);
+  await Promise.all(
+    concurrentIds.map((id, idx) =>
+      doLegacy._putHistoryCacheEntry(id, '1D', makeEntry(id, '1D', baseTs + 200000 + idx))
+    )
+  );
+  assert.equal(countHistKeys(), MAX_DO_HISTORY_CACHE_ENTRIES, 'Concurrent writes must stay strictly at cap');
+  assert.equal(doStore.get(HISTORY_CACHE_LRU_KEY)?.length, MAX_DO_HISTORY_CACHE_ENTRIES);
+  for (const id of concurrentIds) {
+    assert.equal(doStore.has(`hist_cache:v1:${id}:1D`), true, `Concurrent key ${id} must not be lost`);
+  }
+
+  // 6. /clear removes both hist_cache:v1:* entries and hist_cache:lru:v1
+  const clearRes = await doLegacy.fetch(new Request('https://do.internal/clear', { method: 'POST', body: '{}' }));
+  assert.equal(clearRes.status, 200);
+  assert.equal(countHistKeys(), 0);
+  assert.equal(doStore.has(HISTORY_CACHE_LRU_KEY), false);
+});
+
+test('worker-modules (Fix I): daily cleanup clears full 7,776-row peak day in one default run, resumes partial backlog cleanly, is idempotent, and preserves 7d/365d/permanent boundaries', async () => {
+  __resetWorkerStateForTests();
+  const dbRaw = new DatabaseSync(':memory:');
+  dbRaw.exec(fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'schema.sql'), 'utf8'));
+  const { env } = createStage4InstrumentedEnv(dbRaw);
+  await ensureDatabaseMigrations(env);
+
+  const now = 1775606400; // exact UTC midnight
+  const DAY = 86400;
+  const dayMinus8Start = now - 8 * DAY; // expired raw (>7d)
+  const dayMinus3Ts = now - 3 * DAY + 3600; // recent raw (<=7d, must stay)
+  const dayMinus370Start = now - 370 * DAY; // expired hourly (>365d, must roll to daily & prune)
+  const dayMinus30Start = now - 30 * DAY; // active hourly (<=365d, must stay)
+
+  assert.equal(D1_HISTORY_ASSET_IDS.length, 27, 'Expected 27 D1 history assets (usdt + 26 domestic)');
+
+  // 1. Seed a FULL peak day of 27 assets × 288 5-minute ticks = 7,776 expired raw rows + 27 recent raw rows
+  dbRaw.exec('BEGIN');
+  const insRaw = dbRaw.prepare('INSERT INTO price_history_v2 (asset_id, t, price, src) VALUES (?, ?, ?, ?)');
+  for (let aIdx = 0; aIdx < D1_HISTORY_ASSET_IDS.length; aIdx++) {
+    const id = D1_HISTORY_ASSET_IDS[aIdx];
+    const basePrice = 10000 + aIdx * 1000;
+    for (let tick = 0; tick < 288; tick++) {
+      const ts = dayMinus8Start + tick * 300;
+      insRaw.run(id, ts, basePrice + tick, 'nerkhara');
+    }
+    insRaw.run(id, dayMinus3Ts, basePrice + 5000, 'nerkhara');
+  }
+  // Seed expired hourly (>365d) & active hourly (<=365d)
+  const insHr = dbRaw.prepare(
+    'INSERT INTO price_history_hourly (asset_id, bucket_ts, price, open_price, high_price, low_price, samples, src, updated_at, open_ts, close_ts) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+  );
+  for (let aIdx = 0; aIdx < D1_HISTORY_ASSET_IDS.length; aIdx++) {
+    const id = D1_HISTORY_ASSET_IDS[aIdx];
+    const basePrice = 10000 + aIdx * 1000;
+    insHr.run(id, dayMinus370Start + 3600, basePrice + 50, basePrice, basePrice + 80, basePrice - 10, 12, 'nerkhara', now - 370 * DAY, dayMinus370Start + 3600, dayMinus370Start + 6900);
+    insHr.run(id, dayMinus30Start + 3600, basePrice + 150, basePrice + 100, basePrice + 180, basePrice + 90, 12, 'nerkhara', now - 30 * DAY, dayMinus30Start + 3600, dayMinus30Start + 6900);
+  }
+  dbRaw.exec('COMMIT');
+
+  // 2. Run ONE default daily cleanup (must clear all 7,776 expired raw rows + 27 expired hourly rows!)
+  const run1 = await rollupAndPrunePriceHistory(env, { nowSec: now });
+  assert.equal(run1.ok, true, `Default daily cleanup must succeed: ${JSON.stringify(run1.errors)}`);
+  assert.equal(run1.deletedRaw, 7776, 'Single default run must clear full 7,776-row peak day');
+  assert.equal(run1.hasMoreRaw, false, 'No expired raw backlog should remain after single default peak-day run');
+  assert.equal(run1.deletedHourly, 27, 'Expired hourly rows (>365d) must be pruned after daily verification');
+  assert.equal(run1.hasMoreHourly, false);
+
+  // Verify retention boundaries in SQLite
+  const remExpiredRaw = dbRaw.prepare('SELECT COUNT(*) AS c FROM price_history_v2 WHERE t < ?').get(now - 7 * DAY).c;
+  const remRecentRaw = dbRaw.prepare('SELECT COUNT(*) AS c FROM price_history_v2 WHERE t >= ?').get(now - 7 * DAY).c;
+  const day8Hourly = dbRaw.prepare('SELECT COUNT(*) AS c FROM price_history_hourly WHERE bucket_ts >= ? AND bucket_ts < ?').get(dayMinus8Start, dayMinus8Start + DAY).c;
+  const day8Daily = dbRaw.prepare('SELECT COUNT(*) AS c FROM price_history_daily WHERE day_ts = ?').get(dayMinus8Start).c;
+  const day370Hourly = dbRaw.prepare('SELECT COUNT(*) AS c FROM price_history_hourly WHERE bucket_ts < ?').get(now - 365 * DAY).c;
+  const day30Hourly = dbRaw.prepare('SELECT COUNT(*) AS c FROM price_history_hourly WHERE bucket_ts >= ? AND bucket_ts < ?').get(dayMinus30Start, dayMinus30Start + DAY).c;
+  const day370Daily = dbRaw.prepare('SELECT COUNT(*) AS c FROM price_history_daily WHERE day_ts = ?').get(dayMinus370Start).c;
+  assert.equal(remExpiredRaw, 0, 'All expired raw rows (>7d) must be deleted');
+  assert.equal(remRecentRaw, 27, 'Recent raw rows (<=7d) must be preserved');
+  assert.equal(day8Hourly, 27 * 24, 'All 648 hourly summaries for day -8 must exist');
+  assert.equal(day8Daily, 27, 'All 27 daily summaries for day -8 must exist');
+  assert.equal(day370Hourly, 0, 'Expired hourly rows (>365d) must be deleted');
+  assert.equal(day30Hourly, 27, 'Active hourly rows (<=365d) must be preserved');
+  assert.equal(day370Daily, 27, 'Permanent daily summaries for day -370 must be preserved');
+
+  // Verify exact open/close for usd on day -8 (tick 0 = 11000, tick 287 = 11287)
+  const usdIdx = D1_HISTORY_ASSET_IDS.indexOf('usd');
+  const usdBase = 10000 + usdIdx * 1000;
+  const usdDay8 = dbRaw.prepare("SELECT open_price, high_price, low_price, price, open_ts, close_ts, samples FROM price_history_daily WHERE asset_id = 'usd' AND day_ts = ?").get(dayMinus8Start);
+  assert.equal(usdDay8.open_price, usdBase);
+  assert.equal(usdDay8.price, usdBase + 287);
+  assert.equal(usdDay8.high_price, usdBase + 287);
+  assert.equal(usdDay8.low_price, usdBase);
+  assert.equal(usdDay8.open_ts, dayMinus8Start);
+  assert.equal(usdDay8.close_ts, dayMinus8Start + 287 * 300);
+  assert.equal(usdDay8.samples, 288);
+
+  // 3. Idempotent re-run performs zero redundant writes/deletes
+  const runRepeat = await rollupAndPrunePriceHistory(env, { nowSec: now });
+  assert.equal(runRepeat.ok, true);
+  assert.equal(runRepeat.deletedRaw, 0);
+  assert.equal(runRepeat.deletedHourly, 0);
+  assert.equal(runRepeat.rolledHourly, 0);
+  assert.equal(runRepeat.rolledDaily, 0);
+  assert.equal(runRepeat.hasMoreRaw, false);
+  assert.equal(runRepeat.hasMoreHourly, false);
+
+  // 4. Partial / interrupted cleanup resumes cleanly without data loss
+  const dayMinus9Start = now - 9 * DAY;
+  dbRaw.exec('BEGIN');
+  for (let aIdx = 0; aIdx < D1_HISTORY_ASSET_IDS.length; aIdx++) {
+    const id = D1_HISTORY_ASSET_IDS[aIdx];
+    const basePrice = 9000 + aIdx * 500;
+    for (let tick = 0; tick < 120; tick++) {
+      insRaw.run(id, dayMinus9Start + tick * 300, basePrice + tick, 'nerkhara');
+    }
+  }
+  dbRaw.exec('COMMIT');
+  // 27 * 120 = 3,240 expired rows; limit to 2 small batches to simulate partial run
+  const partialRun = await rollupAndPrunePriceHistory(env, { nowSec: now, batchLimit: 500, maxBatches: 2 });
+  assert.equal(partialRun.ok, true);
+  assert.ok(partialRun.deletedRaw > 0 && partialRun.deletedRaw < 3240, `Expected partial cleanup, deleted ${partialRun.deletedRaw}`);
+  assert.equal(partialRun.hasMoreRaw, true, 'Partial run must report hasMoreRaw=true when backlog remains');
+
+  // Resume with default settings -> finishes remaining backlog cleanly
+  const resumeRun = await rollupAndPrunePriceHistory(env, { nowSec: now });
+  assert.equal(resumeRun.ok, true);
+  assert.equal(partialRun.deletedRaw + resumeRun.deletedRaw, 3240, 'Resumed run must clear exact remaining rows');
+  assert.equal(resumeRun.hasMoreRaw, false);
+  const remDay9Raw = dbRaw.prepare('SELECT COUNT(*) AS c FROM price_history_v2 WHERE t < ?').get(now - 7 * DAY).c;
+  const day9Daily = dbRaw.prepare('SELECT COUNT(*) AS c FROM price_history_daily WHERE day_ts = ?').get(dayMinus9Start).c;
+  assert.equal(remDay9Raw, 0);
+  assert.equal(day9Daily, 27, 'All 27 daily summaries for resumed day -9 must exist');
+});
+
+
+
+
+
+
+
+

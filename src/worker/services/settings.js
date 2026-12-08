@@ -16,6 +16,77 @@ let inMemoryAdminStatsTime = 0;
 let hasActiveAlertsCache = null;
 let hasActiveAlertsCacheTime = 0;
 
+function createEmptyKvMetrics() {
+  return {
+    puts: {
+      total: 0,
+      pricesSnapshot: 0,
+      sparksSnapshot: 0,
+      historyBundle: 0,
+      historyItem: 0,
+      legacyUsdtHistory: 0,
+      cacheVersion: 0,
+      broadcast: 0,
+      backup: 0,
+      other: 0
+    },
+    deletes: {
+      total: 0,
+      adminClear: 0,
+      other: 0
+    },
+    skipped: {
+      total: 0,
+      unchanged: 0,
+      throttled: 0,
+      byCategory: {}
+    }
+  };
+}
+
+let kvMetrics = createEmptyKvMetrics();
+
+export function recordKvPut(category = 'other') {
+  kvMetrics.puts.total += 1;
+  const key = Object.prototype.hasOwnProperty.call(kvMetrics.puts, category) ? category : 'other';
+  kvMetrics.puts[key] += 1;
+}
+
+export function recordKvDelete(category = 'other') {
+  kvMetrics.deletes.total += 1;
+  const key = Object.prototype.hasOwnProperty.call(kvMetrics.deletes, category) ? category : 'other';
+  kvMetrics.deletes[key] += 1;
+}
+
+export function recordKvSkip(category = 'other', reason = 'throttled') {
+  kvMetrics.skipped.total += 1;
+  if (reason === 'unchanged') kvMetrics.skipped.unchanged += 1;
+  else kvMetrics.skipped.throttled += 1;
+  const cur = kvMetrics.skipped.byCategory[category] || { unchanged: 0, throttled: 0 };
+  if (reason === 'unchanged') cur.unchanged += 1;
+  else cur.throttled += 1;
+  kvMetrics.skipped.byCategory[category] = cur;
+}
+
+export function getKvMetrics() {
+  return {
+    puts: { ...kvMetrics.puts },
+    deletes: { ...kvMetrics.deletes },
+    skipped: {
+      total: kvMetrics.skipped.total,
+      unchanged: kvMetrics.skipped.unchanged,
+      throttled: kvMetrics.skipped.throttled,
+      byCategory: Object.fromEntries(
+        Object.entries(kvMetrics.skipped.byCategory).map(([k, v]) => [k, { ...v }])
+      )
+    }
+  };
+}
+
+export function resetKvMetrics() {
+  kvMetrics = createEmptyKvMetrics();
+}
+
 export const kvGet = async (env, k) =>
   env.DB ? env.DB.prepare('SELECT v,updated_at FROM kv WHERE k=?').bind(k).first() : null;
 
@@ -133,6 +204,7 @@ export async function saveBroadcastMessage(env, message) {
   if (hasPricesKv(env)) {
     try {
       await env.PRICES_KV.put('broadcast:v1', JSON.stringify({ message, t: now }));
+      recordKvPut('broadcast');
     } catch {}
   }
   if (env && env.DB) {
@@ -188,4 +260,5 @@ export function resetSettingsState() {
   inMemoryBroadcastTime = 0;
   hasActiveAlertsCache = null;
   hasActiveAlertsCacheTime = 0;
+  resetKvMetrics();
 }

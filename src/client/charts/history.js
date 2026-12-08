@@ -329,12 +329,42 @@ function applyServerSparks(sparksMap, opts = {}) {
   if (!opts?.skipHydrate) hydrateSparks(!onlyMissing);
   return built;
 }
-async function loadSparks(manual = false) {
-  if (sparksJob) return sparksJob;
-  if (sparksRetryTimer) {
+function scheduleSparksRetry() {
+  if (typeof clearSparksRetryTimer === 'function') {
+    clearSparksRetryTimer();
+  } else if (sparksRetryTimer) {
     clearTimeout(sparksRetryTimer);
     sparksRetryTimer = 0;
   }
+  if (sparksRetryCount >= 6) return 0;
+  const active = typeof isClientActiveForNetwork === 'function'
+    ? isClientActiveForNetwork()
+    : ((typeof document === 'undefined' || !document.hidden) && (typeof navigator === 'undefined' || navigator.onLine !== false));
+  if (!active) return 0;
+  const delayMs = Math.min(12000, 1500 * Math.pow(1.6, sparksRetryCount));
+  sparksRetryCount++;
+  sparksRetryTimer = setTimeout(() => {
+    sparksRetryTimer = 0;
+    const stillActive = typeof isClientActiveForNetwork === 'function'
+      ? isClientActiveForNetwork()
+      : ((typeof document === 'undefined' || !document.hidden) && (typeof navigator === 'undefined' || navigator.onLine !== false));
+    if (!stillActive) return;
+    loadSparks(true);
+  }, delayMs);
+  return delayMs;
+}
+async function loadSparks(manual = false) {
+  if (sparksJob) return sparksJob;
+  if (typeof clearSparksRetryTimer === 'function') {
+    clearSparksRetryTimer();
+  } else if (sparksRetryTimer) {
+    clearTimeout(sparksRetryTimer);
+    sparksRetryTimer = 0;
+  }
+  const active = typeof isClientActiveForNetwork === 'function'
+    ? isClientActiveForNetwork()
+    : ((typeof document === 'undefined' || !document.hidden) && (typeof navigator === 'undefined' || navigator.onLine !== false));
+  if (!manual && !active) return 0;
   sparksJob = (async () => {
     try {
       const j = await api('/api/sparks', { cache: 'no-cache', signal: AbortSignal.timeout(20000) });
@@ -345,6 +375,9 @@ async function loadSparks(manual = false) {
       const incoming = (j && j.sparks && typeof j.sparks === 'object') ? j.sparks : null;
       const incomingCount = incoming ? Object.keys(incoming).length : 0;
       const isIncomplete = Boolean(j?.incomplete);
+      if (typeof serverSparksIncomplete !== 'undefined') {
+        serverSparksIncomplete = isIncomplete;
+      }
       serverSparksUnavailable = Boolean(j?.unavailable || incomingCount === 0);
       if (incoming && incomingCount > 0) {
         serverSparksMap = (isIncomplete && serverSparksMap && typeof serverSparksMap === 'object')
@@ -352,22 +385,22 @@ async function loadSparks(manual = false) {
           : incoming;
         if (j.snapshotId) lastSparksSnapshotId = j.snapshotId;
         applyServerSparks(serverSparksMap);
-        const needsMore = isIncomplete || hasMissingVisibleSparks();
-        if (needsMore && sparksRetryCount < 6 && typeof document !== 'undefined' && !document.hidden) {
-          const delayMs = Math.min(12000, 1500 * Math.pow(1.6, sparksRetryCount));
-          sparksRetryCount++;
-          sparksRetryTimer = setTimeout(() => { sparksRetryTimer = 0; loadSparks(true); }, delayMs);
-        } else if (!needsMore) {
+        // تنها زمانی تلاش مجدد زمان‌بندی می‌شود که سرور صراحتاً incomplete: true اعلام کرده باشد
+        if (isIncomplete) {
+          scheduleSparksRetry();
+        } else {
           sparksRetryCount = 0;
+          if (typeof clearSparksRetryTimer === 'function') {
+            clearSparksRetryTimer();
+          } else if (sparksRetryTimer) {
+            clearTimeout(sparksRetryTimer);
+            sparksRetryTimer = 0;
+          }
         }
       } else {
         serverSparksMap = serverSparksMap || {};
         hydrateSparks();
-        if (sparksRetryCount < 6 && typeof document !== 'undefined' && !document.hidden) {
-          const delayMs = Math.min(12000, 1500 * Math.pow(1.6, sparksRetryCount));
-          sparksRetryCount++;
-          sparksRetryTimer = setTimeout(() => { sparksRetryTimer = 0; loadSparks(true); }, delayMs);
-        }
+        scheduleSparksRetry();
       }
       return incomingCount;
     } catch {
@@ -376,11 +409,7 @@ async function loadSparks(manual = false) {
         serverSparksStatus = 'error';
       }
       hydrateSparks();
-      if (sparksRetryCount < 6 && typeof document !== 'undefined' && !document.hidden) {
-        const delayMs = Math.min(12000, 1500 * Math.pow(1.6, sparksRetryCount));
-        sparksRetryCount++;
-        sparksRetryTimer = setTimeout(() => { sparksRetryTimer = 0; loadSparks(true); }, delayMs);
-      }
+      scheduleSparksRetry();
       return 0;
     } finally {
       sparksJob = null;

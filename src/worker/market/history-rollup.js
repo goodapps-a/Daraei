@@ -9,13 +9,17 @@ import { nowS } from '../http.js';
 import {
   ensureDatabaseMigrations,
   hasPriceHistorySrcColumn,
+  hasRollupTimestampColumns,
   isSchemaMigrationsEnsured
 } from '../db/migrations.js';
 
 export const HOUR_SEC = 3600;
 export const DAY_SEC = 86400;
+export const DEFAULT_CLEANUP_BATCH_LIMIT = 2000;
+export const DEFAULT_CLEANUP_MAX_BATCHES = 10;
 const MIN_VALID_TS = 1500000000;
-const DB_BATCH_CHUNK = 50;
+const DB_BATCH_CHUNK = 100;
+const DELETE_IN_CHUNK = 80;
 
 export function getHourBucketTs(ts) {
   return Math.floor(Number(ts) / HOUR_SEC) * HOUR_SEC;
@@ -58,6 +62,59 @@ async function runStatementChunks(db, stmts) {
   return executed;
 }
 
+function buildGroupedRawDeleteStmts(db, rows) {
+  const byAsset = new Map();
+  for (const r of rows) {
+    let tsSet = byAsset.get(r.assetId);
+    if (!tsSet) {
+      tsSet = new Set();
+      byAsset.set(r.assetId, tsSet);
+    }
+    tsSet.add(r.t);
+  }
+  const stmts = [];
+  for (const [assetId, tsSet] of byAsset.entries()) {
+    const tsList = Array.from(tsSet);
+    for (let i = 0; i < tsList.length; i += DELETE_IN_CHUNK) {
+      const slice = tsList.slice(i, i + DELETE_IN_CHUNK);
+      const placeholders = slice.map(() => '?').join(', ');
+      stmts.push(
+        db
+          .prepare(`DELETE FROM price_history_v2 WHERE asset_id = ? AND t IN (${placeholders})`)
+          .bind(assetId, ...slice)
+      );
+    }
+  }
+  return stmts;
+}
+
+function buildGroupedHourlyDeleteStmts(db, rows) {
+  const byAssetSrc = new Map();
+  for (const r of rows) {
+    const key = `${r.assetId}\u0000${r.rawSrc}`;
+    let entry = byAssetSrc.get(key);
+    if (!entry) {
+      entry = { assetId: r.assetId, rawSrc: r.rawSrc, tsSet: new Set() };
+      byAssetSrc.set(key, entry);
+    }
+    entry.tsSet.add(r.bucketTs);
+  }
+  const stmts = [];
+  for (const { assetId, rawSrc, tsSet } of byAssetSrc.values()) {
+    const tsList = Array.from(tsSet);
+    for (let i = 0; i < tsList.length; i += DELETE_IN_CHUNK) {
+      const slice = tsList.slice(i, i + DELETE_IN_CHUNK);
+      const placeholders = slice.map(() => '?').join(', ');
+      stmts.push(
+        db
+          .prepare(`DELETE FROM price_history_hourly WHERE asset_id = ? AND src = ? AND bucket_ts IN (${placeholders})`)
+          .bind(assetId, rawSrc, ...slice)
+      );
+    }
+  }
+  return stmts;
+}
+
 function parseRawTickRow(row) {
   const assetId = String(row?.asset_id || '').trim();
   const t = Math.floor(Number(row?.t));
@@ -72,7 +129,7 @@ function parseRawTickRow(row) {
   return { assetId, t, price, src, valid };
 }
 
-function aggregateRawTicksToHourly(validTicks) {
+export function aggregateRawTicksToHourly(validTicks) {
   if (!validTicks.length) return [];
   const sorted = [...validTicks].sort((a, b) => a.t - b.t || a.assetId.localeCompare(b.assetId));
   const groups = new Map();
@@ -90,22 +147,41 @@ function aggregateRawTicksToHourly(validTicks) {
         highPrice: tick.price,
         lowPrice: tick.price,
         closePrice: tick.price,
+        openTs: tick.t,
+        closeTs: tick.t,
         samples: 1
       };
       groups.set(key, agg);
     } else {
+      if (tick.t < agg.openTs) {
+        agg.openTs = tick.t;
+        agg.openPrice = tick.price;
+      }
       if (tick.price > agg.highPrice) agg.highPrice = tick.price;
       if (tick.price < agg.lowPrice) agg.lowPrice = tick.price;
-      agg.closePrice = tick.price;
+      if (tick.t >= agg.closeTs) {
+        agg.closeTs = tick.t;
+        agg.closePrice = tick.price;
+      }
       agg.samples += 1;
     }
   }
   return [...groups.values()];
 }
 
-function aggregateHourlyRowsToDaily(hourlyRows) {
+export function aggregateHourlyRowsToDaily(hourlyRows) {
   if (!hourlyRows.length) return [];
-  const sorted = [...hourlyRows].sort((a, b) => a.bucketTs - b.bucketTs || a.assetId.localeCompare(b.assetId));
+  const rowCloseTs = (r) => {
+    const ct = Math.floor(Number(r.closeTs || 0));
+    return ct > MIN_VALID_TS ? ct : Math.floor(Number(r.bucketTs || 0));
+  };
+  const rowOpenTs = (r) => {
+    const ot = Math.floor(Number(r.openTs || 0));
+    return ot > MIN_VALID_TS ? ot : Math.floor(Number(r.bucketTs || 0));
+  };
+  const sorted = [...hourlyRows].sort(
+    (a, b) => a.bucketTs - b.bucketTs || rowCloseTs(a) - rowCloseTs(b) || a.assetId.localeCompare(b.assetId)
+  );
   const groups = new Map();
   for (const hr of sorted) {
     const dayTs = getDayBucketTs(hr.bucketTs);
@@ -114,6 +190,8 @@ function aggregateHourlyRowsToDaily(hourlyRows) {
     const highVal = hr.highPrice > 0 ? Math.max(hr.highPrice, hr.closePrice) : hr.closePrice;
     const lowVal = hr.lowPrice > 0 ? Math.min(hr.lowPrice, hr.closePrice) : hr.closePrice;
     const samples = Math.max(1, Math.floor(Number(hr.samples) || 1));
+    const hrOpenTs = rowOpenTs(hr);
+    const hrCloseTs = rowCloseTs(hr);
     let agg = groups.get(key);
     if (!agg) {
       agg = {
@@ -125,25 +203,37 @@ function aggregateHourlyRowsToDaily(hourlyRows) {
         highPrice: highVal,
         lowPrice: lowVal,
         closePrice: hr.closePrice,
+        openTs: hrOpenTs,
+        closeTs: hrCloseTs,
         samples
       };
       groups.set(key, agg);
     } else {
+      if (hrOpenTs > MIN_VALID_TS && (agg.openTs <= MIN_VALID_TS || hrOpenTs < agg.openTs)) {
+        agg.openTs = hrOpenTs;
+        agg.openPrice = openVal;
+      }
       if (highVal > agg.highPrice) agg.highPrice = highVal;
       if (lowVal < agg.lowPrice) agg.lowPrice = lowVal;
-      agg.closePrice = hr.closePrice;
+      if (hrCloseTs >= agg.closeTs) {
+        agg.closeTs = hrCloseTs;
+        agg.closePrice = hr.closePrice;
+      }
       agg.samples += samples;
     }
   }
   return [...groups.values()];
 }
 
-async function fetchExistingHourlyMap(db, bucketRanges) {
+async function fetchExistingHourlyMap(db, bucketRanges, useTsCols = true) {
   const map = new Map();
+  const cols = useTsCols
+    ? 'asset_id, bucket_ts, price, open_price, high_price, low_price, samples, src, open_ts, close_ts'
+    : 'asset_id, bucket_ts, price, open_price, high_price, low_price, samples, src';
   for (const [startTs, endTs] of bucketRanges) {
     const res = await db
       .prepare(
-        'SELECT asset_id, bucket_ts, price, open_price, high_price, low_price, samples, src FROM price_history_hourly WHERE bucket_ts >= ? AND bucket_ts < ? ORDER BY bucket_ts ASC'
+        `SELECT ${cols} FROM price_history_hourly WHERE bucket_ts >= ? AND bucket_ts < ? ORDER BY bucket_ts ASC`
       )
       .bind(startTs, endTs)
       .all();
@@ -153,6 +243,8 @@ async function fetchExistingHourlyMap(db, bucketRanges) {
       const closePrice = preservePricePrecision(r.price);
       const src = normalizeHistorySourceTag(r.src);
       const samples = Math.max(0, Math.floor(Number(r.samples) || 0));
+      const openTs = Math.floor(Number(r.open_ts || 0));
+      const closeTs = Math.floor(Number(r.close_ts || 0));
       if (!assetId || !(bucketTs > MIN_VALID_TS) || !(closePrice > 0)) continue;
       map.set(makeBucketKey(assetId, bucketTs, src), {
         assetId,
@@ -163,6 +255,8 @@ async function fetchExistingHourlyMap(db, bucketRanges) {
         openPrice: preservePricePrecision(r.open_price) || closePrice,
         highPrice: preservePricePrecision(r.high_price) || closePrice,
         lowPrice: preservePricePrecision(r.low_price) || closePrice,
+        openTs: openTs > MIN_VALID_TS ? openTs : 0,
+        closeTs: closeTs > MIN_VALID_TS ? closeTs : 0,
         samples
       });
     }
@@ -170,12 +264,15 @@ async function fetchExistingHourlyMap(db, bucketRanges) {
   return map;
 }
 
-async function fetchExistingDailyMap(db, dayRanges) {
+async function fetchExistingDailyMap(db, dayRanges, useTsCols = true) {
   const map = new Map();
+  const cols = useTsCols
+    ? 'asset_id, day_ts, price, open_price, high_price, low_price, samples, src, open_ts, close_ts'
+    : 'asset_id, day_ts, price, open_price, high_price, low_price, samples, src';
   for (const [startTs, endTs] of dayRanges) {
     const res = await db
       .prepare(
-        'SELECT asset_id, day_ts, price, open_price, high_price, low_price, samples, src FROM price_history_daily WHERE day_ts >= ? AND day_ts < ? ORDER BY day_ts ASC'
+        `SELECT ${cols} FROM price_history_daily WHERE day_ts >= ? AND day_ts < ? ORDER BY day_ts ASC`
       )
       .bind(startTs, endTs)
       .all();
@@ -185,6 +282,8 @@ async function fetchExistingDailyMap(db, dayRanges) {
       const closePrice = preservePricePrecision(r.price);
       const src = normalizeHistorySourceTag(r.src);
       const samples = Math.max(0, Math.floor(Number(r.samples) || 0));
+      const openTs = Math.floor(Number(r.open_ts || 0));
+      const closeTs = Math.floor(Number(r.close_ts || 0));
       if (!assetId || !(dayTs > MIN_VALID_TS) || !(closePrice > 0)) continue;
       map.set(makeBucketKey(assetId, dayTs, src), {
         assetId,
@@ -194,6 +293,8 @@ async function fetchExistingDailyMap(db, dayRanges) {
         openPrice: preservePricePrecision(r.open_price) || closePrice,
         highPrice: preservePricePrecision(r.high_price) || closePrice,
         lowPrice: preservePricePrecision(r.low_price) || closePrice,
+        openTs: openTs > MIN_VALID_TS ? openTs : 0,
+        closeTs: closeTs > MIN_VALID_TS ? closeTs : 0,
         samples
       });
     }
@@ -201,113 +302,266 @@ async function fetchExistingDailyMap(db, dayRanges) {
   return map;
 }
 
-function mergeWithExistingSummary(agg, prev) {
+export function mergeWithExistingSummary(agg, prev) {
+  const aggOpenTs = Math.floor(Number(agg?.openTs || 0));
+  const aggCloseTs = Math.floor(Number(agg?.closeTs || 0));
+  const normAgg = {
+    ...agg,
+    openTs: aggOpenTs > MIN_VALID_TS ? aggOpenTs : 0,
+    closeTs: aggCloseTs > MIN_VALID_TS ? aggCloseTs : 0
+  };
   if (!prev) {
-    return { ...agg, changed: true };
+    return { ...normAgg, changed: true };
   }
+
+  const prevOpenTs = Math.floor(Number(prev.openTs || 0));
+  const prevCloseTs = Math.floor(Number(prev.closeTs || 0));
+  const hasPrevTs = prevCloseTs > MIN_VALID_TS;
+  const hasAggTs = normAgg.closeTs > MIN_VALID_TS;
   let merged;
-  if (agg.samples >= prev.samples) {
-    merged = agg;
+
+  if (hasPrevTs && hasAggTs) {
+    // مقایسه دقیق زمانی برای تعیین قیمت باز (open) و قیمت بسته (close):
+    // نقطه قدیمی‌تر هرگز قیمت بسته جدیدتر را بازنویسی نمی‌کند و در زمان مساوی مقدار ورودی تازه به‌صورت قطعی اعمال می‌شود.
+    let closePrice;
+    let closeTs;
+    if (normAgg.closeTs >= prevCloseTs) {
+      closePrice = normAgg.closePrice;
+      closeTs = normAgg.closeTs;
+    } else {
+      closePrice = prev.closePrice;
+      closeTs = prevCloseTs;
+    }
+
+    let openPrice;
+    let openTs;
+    if (prevOpenTs > MIN_VALID_TS && normAgg.openTs > MIN_VALID_TS) {
+      if (normAgg.openTs <= prevOpenTs) {
+        openPrice = normAgg.openPrice;
+        openTs = normAgg.openTs;
+      } else {
+        openPrice = prev.openPrice > 0 ? prev.openPrice : normAgg.openPrice;
+        openTs = prevOpenTs;
+      }
+    } else if (normAgg.openTs > MIN_VALID_TS) {
+      openPrice = prev.openPrice > 0 ? prev.openPrice : normAgg.openPrice;
+      openTs = normAgg.openTs;
+    } else {
+      openPrice = prev.openPrice > 0 ? prev.openPrice : normAgg.openPrice;
+      openTs = prevOpenTs > MIN_VALID_TS ? prevOpenTs : 0;
+    }
+
+    const fullRecompute =
+      normAgg.samples >= prev.samples &&
+      (prevOpenTs <= MIN_VALID_TS || (normAgg.openTs > MIN_VALID_TS && normAgg.openTs <= prevOpenTs)) &&
+      normAgg.closeTs >= prevCloseTs;
+
+    if (fullRecompute) {
+      merged = {
+        ...normAgg,
+        openPrice,
+        openTs,
+        highPrice: normAgg.highPrice,
+        lowPrice: normAgg.lowPrice,
+        closePrice,
+        closeTs,
+        samples: normAgg.samples
+      };
+    } else {
+      const disjoint =
+        prevOpenTs > MIN_VALID_TS &&
+        normAgg.openTs > MIN_VALID_TS &&
+        (normAgg.closeTs < prevOpenTs || normAgg.openTs > prevCloseTs);
+      merged = {
+        ...normAgg,
+        openPrice,
+        openTs,
+        highPrice: Math.max(prev.highPrice > 0 ? prev.highPrice : normAgg.highPrice, normAgg.highPrice),
+        lowPrice: prev.lowPrice > 0 ? Math.min(prev.lowPrice, normAgg.lowPrice) : normAgg.lowPrice,
+        closePrice,
+        closeTs,
+        samples: disjoint ? prev.samples + normAgg.samples : Math.max(prev.samples, normAgg.samples)
+      };
+    }
   } else {
-    // بخش‌هایی از همین بازه قبلاً جمع‌بندی و پاک‌سازی شده است؛ بیشینه/کمینه و تعداد نمونه واقعی حفظ می‌شود
-    merged = {
-      ...agg,
-      openPrice: prev.openPrice > 0 ? prev.openPrice : agg.openPrice,
-      highPrice: Math.max(prev.highPrice, agg.highPrice),
-      lowPrice: prev.lowPrice > 0 ? Math.min(prev.lowPrice, agg.lowPrice) : agg.lowPrice,
-      closePrice: agg.closePrice,
-      samples: prev.samples
-    };
+    // سازگاری پس‌رو با خلاصه‌های قدیمی بدون open_ts / close_ts:
+    // اگر بسته جدید کامل‌تر یا برابر با تعداد نمونه قبلی باشد خلاصه را با برچسب زمانی ارتقا می‌دهیم؛
+    // در غیر این صورت (بسته جزئی/دیرهنگام روی خلاصه قدیمی‌تر) قیمت بسته قبلی حفظ می‌شود و بازنویسی کور انجام نمی‌گیرد.
+    if (normAgg.samples >= prev.samples) {
+      merged = {
+        ...normAgg,
+        openTs: normAgg.openTs || (prevOpenTs > MIN_VALID_TS ? prevOpenTs : 0),
+        closeTs: normAgg.closeTs || (prevCloseTs > MIN_VALID_TS ? prevCloseTs : 0)
+      };
+    } else {
+      merged = {
+        ...normAgg,
+        openPrice: prev.openPrice > 0 ? prev.openPrice : normAgg.openPrice,
+        highPrice: Math.max(prev.highPrice > 0 ? prev.highPrice : normAgg.highPrice, normAgg.highPrice),
+        lowPrice: prev.lowPrice > 0 ? Math.min(prev.lowPrice, normAgg.lowPrice) : normAgg.lowPrice,
+        closePrice: prev.closePrice > 0 ? prev.closePrice : normAgg.closePrice,
+        openTs: prevOpenTs > MIN_VALID_TS ? prevOpenTs : 0,
+        closeTs: prevCloseTs > MIN_VALID_TS ? prevCloseTs : 0,
+        samples: prev.samples
+      };
+    }
   }
+
   const changed =
     merged.closePrice !== prev.closePrice ||
     merged.openPrice !== prev.openPrice ||
     merged.highPrice !== prev.highPrice ||
     merged.lowPrice !== prev.lowPrice ||
-    merged.samples !== prev.samples;
+    merged.samples !== prev.samples ||
+    Number(merged.openTs || 0) !== prevOpenTs ||
+    Number(merged.closeTs || 0) !== prevCloseTs;
   return { ...merged, changed };
 }
 
-async function upsertHourlyAggregates(db, aggregates, updatedAt) {
+async function upsertHourlyAggregates(db, aggregates, updatedAt, useTsCols = true) {
   if (!aggregates.length) return 0;
   const uniqueBuckets = [...new Set(aggregates.map((a) => a.bucketTs))].sort((a, b) => a - b);
   const bucketRanges = buildContiguousRanges(uniqueBuckets, HOUR_SEC);
-  const existingMap = await fetchExistingHourlyMap(db, bucketRanges);
+  const existingMap = await fetchExistingHourlyMap(db, bucketRanges, useTsCols);
   const stmts = [];
   for (const agg of aggregates) {
     const next = mergeWithExistingSummary(agg, existingMap.get(agg.key));
     if (!next.changed) continue;
-    stmts.push(
-      db
-        .prepare(
-          `INSERT INTO price_history_hourly (asset_id, bucket_ts, price, open_price, high_price, low_price, samples, src, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-           ON CONFLICT(asset_id, bucket_ts, src) DO UPDATE SET
-             price = excluded.price,
-             open_price = excluded.open_price,
-             high_price = excluded.high_price,
-             low_price = excluded.low_price,
-             samples = excluded.samples,
-             updated_at = excluded.updated_at`
-        )
-        .bind(
-          next.assetId,
-          next.bucketTs,
-          next.closePrice,
-          next.openPrice,
-          next.highPrice,
-          next.lowPrice,
-          next.samples,
-          next.src,
-          updatedAt
-        )
-    );
+    if (useTsCols) {
+      stmts.push(
+        db
+          .prepare(
+            `INSERT INTO price_history_hourly (asset_id, bucket_ts, price, open_price, high_price, low_price, samples, src, updated_at, open_ts, close_ts)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(asset_id, bucket_ts, src) DO UPDATE SET
+               price = excluded.price,
+               open_price = excluded.open_price,
+               high_price = excluded.high_price,
+               low_price = excluded.low_price,
+               samples = excluded.samples,
+               updated_at = excluded.updated_at,
+               open_ts = excluded.open_ts,
+               close_ts = excluded.close_ts`
+          )
+          .bind(
+            next.assetId,
+            next.bucketTs,
+            next.closePrice,
+            next.openPrice,
+            next.highPrice,
+            next.lowPrice,
+            next.samples,
+            next.src,
+            updatedAt,
+            Number(next.openTs || 0),
+            Number(next.closeTs || 0)
+          )
+      );
+    } else {
+      stmts.push(
+        db
+          .prepare(
+            `INSERT INTO price_history_hourly (asset_id, bucket_ts, price, open_price, high_price, low_price, samples, src, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(asset_id, bucket_ts, src) DO UPDATE SET
+               price = excluded.price,
+               open_price = excluded.open_price,
+               high_price = excluded.high_price,
+               low_price = excluded.low_price,
+               samples = excluded.samples,
+               updated_at = excluded.updated_at`
+          )
+          .bind(
+            next.assetId,
+            next.bucketTs,
+            next.closePrice,
+            next.openPrice,
+            next.highPrice,
+            next.lowPrice,
+            next.samples,
+            next.src,
+            updatedAt
+          )
+      );
+    }
   }
   if (!stmts.length) return 0;
   await runStatementChunks(db, stmts);
   return stmts.length;
 }
 
-async function rebuildDailyFromHourlyForDays(db, daySet, updatedAt) {
+async function rebuildDailyFromHourlyForDays(db, daySet, updatedAt, useTsCols = true) {
   const uniqueDays = [...daySet].filter((d) => Number.isFinite(d) && d > MIN_VALID_TS).sort((a, b) => a - b);
   if (!uniqueDays.length) return { rolledDaily: 0, dayRanges: [] };
   const dayRanges = buildContiguousRanges(uniqueDays, DAY_SEC);
   const touchedDayLookup = new Set(uniqueDays);
-  const hourlyMap = await fetchExistingHourlyMap(db, dayRanges);
+  const hourlyMap = await fetchExistingHourlyMap(db, dayRanges, useTsCols);
   const dayHourlyRows = [...hourlyMap.values()].filter((r) => touchedDayLookup.has(getDayBucketTs(r.bucketTs)));
   if (!dayHourlyRows.length) return { rolledDaily: 0, dayRanges };
 
   const dailyAggs = aggregateHourlyRowsToDaily(dayHourlyRows);
-  const existingDailyMap = await fetchExistingDailyMap(db, dayRanges);
+  const existingDailyMap = await fetchExistingDailyMap(db, dayRanges, useTsCols);
   const stmts = [];
   for (const agg of dailyAggs) {
     const next = mergeWithExistingSummary(agg, existingDailyMap.get(agg.key));
     if (!next.changed) continue;
-    stmts.push(
-      db
-        .prepare(
-          `INSERT INTO price_history_daily (asset_id, day_ts, price, open_price, high_price, low_price, samples, src, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-           ON CONFLICT(asset_id, day_ts, src) DO UPDATE SET
-             price = excluded.price,
-             open_price = excluded.open_price,
-             high_price = excluded.high_price,
-             low_price = excluded.low_price,
-             samples = excluded.samples,
-             updated_at = excluded.updated_at`
-        )
-        .bind(
-          next.assetId,
-          next.dayTs,
-          next.closePrice,
-          next.openPrice,
-          next.highPrice,
-          next.lowPrice,
-          next.samples,
-          next.src,
-          updatedAt
-        )
-    );
+    if (useTsCols) {
+      stmts.push(
+        db
+          .prepare(
+            `INSERT INTO price_history_daily (asset_id, day_ts, price, open_price, high_price, low_price, samples, src, updated_at, open_ts, close_ts)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(asset_id, day_ts, src) DO UPDATE SET
+               price = excluded.price,
+               open_price = excluded.open_price,
+               high_price = excluded.high_price,
+               low_price = excluded.low_price,
+               samples = excluded.samples,
+               updated_at = excluded.updated_at,
+               open_ts = excluded.open_ts,
+               close_ts = excluded.close_ts`
+          )
+          .bind(
+            next.assetId,
+            next.dayTs,
+            next.closePrice,
+            next.openPrice,
+            next.highPrice,
+            next.lowPrice,
+            next.samples,
+            next.src,
+            updatedAt,
+            Number(next.openTs || 0),
+            Number(next.closeTs || 0)
+          )
+      );
+    } else {
+      stmts.push(
+        db
+          .prepare(
+            `INSERT INTO price_history_daily (asset_id, day_ts, price, open_price, high_price, low_price, samples, src, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(asset_id, day_ts, src) DO UPDATE SET
+               price = excluded.price,
+               open_price = excluded.open_price,
+               high_price = excluded.high_price,
+               low_price = excluded.low_price,
+               samples = excluded.samples,
+               updated_at = excluded.updated_at`
+          )
+          .bind(
+            next.assetId,
+            next.dayTs,
+            next.closePrice,
+            next.openPrice,
+            next.highPrice,
+            next.lowPrice,
+            next.samples,
+            next.src,
+            updatedAt
+          )
+      );
+    }
   }
   if (!stmts.length) return { rolledDaily: 0, dayRanges };
   await runStatementChunks(db, stmts);
@@ -330,10 +584,10 @@ async function fetchRawTicksInRanges(db, hourRanges, useSrcCol) {
   return rows;
 }
 
-async function rollupRecentRawWindow(db, startTs, endTs, useSrcCol, updatedAt) {
+async function rollupRecentRawWindow(db, startTs, endTs, useSrcCol, updatedAt, useTsCols = true) {
   if (!(endTs > startTs)) return { rolledHourly: 0, rolledDaily: 0 };
   const cols = useSrcCol ? 'asset_id, t, price, src' : 'asset_id, t, price';
-  const pageLimit = 1500;
+  const pageLimit = 2000;
   let cursorTs = getHourBucketTs(startTs);
   let rolledHourly = 0;
   const touchedDays = new Set();
@@ -357,7 +611,7 @@ async function rollupRecentRawWindow(db, startTs, endTs, useSrcCol, updatedAt) {
         const singleHourEnd = firstHour + HOUR_SEC;
         const fullHourRows = await fetchRawTicksInRanges(db, [[firstHour, singleHourEnd]], useSrcCol);
         const hourAggs = aggregateRawTicksToHourly(fullHourRows);
-        rolledHourly += await upsertHourlyAggregates(db, hourAggs, updatedAt);
+        rolledHourly += await upsertHourlyAggregates(db, hourAggs, updatedAt, useTsCols);
         for (const a of hourAggs) touchedDays.add(getDayBucketTs(a.bucketTs));
         cursorTs = singleHourEnd;
         continue;
@@ -371,7 +625,7 @@ async function rollupRecentRawWindow(db, startTs, endTs, useSrcCol, updatedAt) {
     }
     if (validTicks.length) {
       const hourAggs = aggregateRawTicksToHourly(validTicks);
-      rolledHourly += await upsertHourlyAggregates(db, hourAggs, updatedAt);
+      rolledHourly += await upsertHourlyAggregates(db, hourAggs, updatedAt, useTsCols);
       for (const a of hourAggs) touchedDays.add(getDayBucketTs(a.bucketTs));
     }
 
@@ -381,7 +635,7 @@ async function rollupRecentRawWindow(db, startTs, endTs, useSrcCol, updatedAt) {
 
   let rolledDaily = 0;
   if (touchedDays.size > 0) {
-    const dailyRes = await rebuildDailyFromHourlyForDays(db, touchedDays, updatedAt);
+    const dailyRes = await rebuildDailyFromHourlyForDays(db, touchedDays, updatedAt, useTsCols);
     rolledDaily = dailyRes.rolledDaily;
   }
   return { rolledHourly, rolledDaily };
@@ -402,6 +656,8 @@ export async function rollupAndPrunePriceHistory(env, opts = {}) {
     skippedUnverifiedRaw: 0,
     skippedUnverifiedHourly: 0,
     batches: 0,
+    hasMoreRaw: false,
+    hasMoreHourly: false,
     errors: []
   };
   if (!env || !env.DB) {
@@ -428,8 +684,10 @@ export async function rollupAndPrunePriceHistory(env, opts = {}) {
   const nowSec = Math.floor(Number(opts.nowSec) || nowS());
   const keepRawDays = Math.max(7, Math.min(14, Number(opts.keepRawDays || env.PRICE_HISTORY_DAYS) || 7));
   const keepHourlyDays = Math.max(365, Math.min(3650, Number(opts.keepHourlyDays || env.PRICE_HISTORY_HOURLY_DAYS) || 365));
-  const batchLimit = Math.max(50, Math.min(2000, Math.floor(Number(opts.batchLimit) || 500)));
-  const maxBatches = Math.max(1, Math.min(50, Math.floor(Number(opts.maxBatches) || 10)));
+  // نرخ ورودی حداکثری روزانه: ۲۷ دارایی × ۲۸۸ اجرا = ۷٬۷۷۶ ردیف در روز (۳۲۴ ردیف در ساعت).
+  // با batchLimit=2000 (۶ ساعت کامل = ۱٬۹۴۴ ردیف در هر دسته) و maxBatches=10، ظرفیت هر اجرای روزانه تا ۱۹٬۴۴۰ ردیف (۲.۵ برابر حداکثر ورودی روزانه) است.
+  const batchLimit = Math.max(50, Math.min(2500, Math.floor(Number(opts.batchLimit) || DEFAULT_CLEANUP_BATCH_LIMIT)));
+  const maxBatches = Math.max(1, Math.min(60, Math.floor(Number(opts.maxBatches) || DEFAULT_CLEANUP_MAX_BATCHES)));
   const recentHours = Math.max(1, Math.min(168, Math.floor(Number(opts.recentWindowHours) || 48)));
 
   const rawCutoffTs = nowSec - keepRawDays * DAY_SEC;
@@ -438,12 +696,13 @@ export async function rollupAndPrunePriceHistory(env, opts = {}) {
   result.hourlyCutoffTs = hourlyCutoffTs;
 
   const useSrcCol = await hasPriceHistorySrcColumn(env);
+  const useTsCols = await hasRollupTimestampColumns(env);
   const rawCols = useSrcCol ? 'asset_id, t, price, src' : 'asset_id, t, price';
 
   // ۱. تبدیل پنجره فعال اخیر (پیش از انقضا) تا خلاصه‌های ساعتی و روزانه همیشه به‌روز باشند
   try {
     const recentStartTs = Math.max(rawCutoffTs, nowSec - recentHours * HOUR_SEC);
-    const recentRes = await rollupRecentRawWindow(env.DB, recentStartTs, nowSec + 60, useSrcCol, nowSec);
+    const recentRes = await rollupRecentRawWindow(env.DB, recentStartTs, nowSec + 60, useSrcCol, nowSec, useTsCols);
     result.rolledHourly += recentRes.rolledHourly;
     result.rolledDaily += recentRes.rolledDaily;
   } catch (err) {
@@ -451,6 +710,7 @@ export async function rollupAndPrunePriceHistory(env, opts = {}) {
   }
 
   // ۲. تبدیل دسته‌ای داده‌های خام منقضی (>۷ روز)، راستی‌آزمایی در جداول ساعتی و روزانه، و سپس حذف ایمن
+  let rawLoopCompletedAllBatches = true;
   for (let b = 0; b < maxBatches; b++) {
     let expiredRaw = [];
     try {
@@ -461,9 +721,13 @@ export async function rollupAndPrunePriceHistory(env, opts = {}) {
       expiredRaw = q?.results || [];
     } catch (err) {
       result.errors.push(`select_expired_raw: ${String(err?.message || err)}`);
+      rawLoopCompletedAllBatches = false;
       break;
     }
-    if (!expiredRaw.length) break;
+    if (!expiredRaw.length) {
+      rawLoopCompletedAllBatches = false;
+      break;
+    }
     result.batches += 1;
 
     // برای جلوگیری از نصفه‌ماندن یک ساعت در مرز صفحه، مرز را روی ساعت کامل تنظیم کن
@@ -508,16 +772,16 @@ export async function rollupAndPrunePriceHistory(env, opts = {}) {
           touchedHourSet.has(getHourBucketTs(r.t))
         );
         const hourlyAggs = aggregateRawTicksToHourly(fullHourTicks);
-        result.rolledHourly += await upsertHourlyAggregates(env.DB, hourlyAggs, nowSec);
+        result.rolledHourly += await upsertHourlyAggregates(env.DB, hourlyAggs, nowSec, useTsCols);
 
         const touchedDays = new Set(hourlyAggs.map((a) => getDayBucketTs(a.bucketTs)));
-        const dailyOut = await rebuildDailyFromHourlyForDays(env.DB, touchedDays, nowSec);
+        const dailyOut = await rebuildDailyFromHourlyForDays(env.DB, touchedDays, nowSec, useTsCols);
         result.rolledDaily += dailyOut.rolledDaily;
 
         // گیت راستی‌آزمایی مستقل از D1 پیش از هرگونه DELETE
-        const verifiedHourly = await fetchExistingHourlyMap(env.DB, hourRanges);
+        const verifiedHourly = await fetchExistingHourlyMap(env.DB, hourRanges, useTsCols);
         const dayRanges = buildContiguousRanges([...touchedDays].sort((a, b) => a - b), DAY_SEC);
-        const verifiedDaily = await fetchExistingDailyMap(env.DB, dayRanges);
+        const verifiedDaily = await fetchExistingDailyMap(env.DB, dayRanges, useTsCols);
 
         for (const r of validExpired) {
           const hKey = makeBucketKey(r.assetId, getHourBucketTs(r.t), r.src);
@@ -544,26 +808,35 @@ export async function rollupAndPrunePriceHistory(env, opts = {}) {
     const toDeleteRaw = [...deletableValidRows, ...invalidExpired];
     if (toDeleteRaw.length) {
       try {
-        await runStatementChunks(
-          env.DB,
-          toDeleteRaw.map((r) =>
-            env.DB.prepare('DELETE FROM price_history_v2 WHERE asset_id = ? AND t = ?').bind(r.assetId, r.t)
-          )
-        );
+        await runStatementChunks(env.DB, buildGroupedRawDeleteStmts(env.DB, toDeleteRaw));
         result.deletedRaw += deletableValidRows.length;
         result.deletedInvalidRaw += invalidExpired.length;
       } catch (err) {
         result.errors.push(`delete_raw: ${String(err?.message || err)}`);
+        rawLoopCompletedAllBatches = false;
         break;
       }
     }
 
     if (unverifiedCount > 0 || (expiredRaw.length < batchLimit && !singleHourOverride)) {
+      rawLoopCompletedAllBatches = false;
       break;
+    }
+  }
+  if (rawLoopCompletedAllBatches || result.skippedUnverifiedRaw > 0) {
+    try {
+      const rem = await env.DB
+        .prepare('SELECT 1 AS has_more FROM price_history_v2 WHERE t < ? LIMIT 1')
+        .bind(rawCutoffTs)
+        .first();
+      result.hasMoreRaw = Boolean(rem);
+    } catch {
+      result.hasMoreRaw = rawLoopCompletedAllBatches;
     }
   }
 
   // ۳. نگهداری ۱ ساله تاریخچه ساعتی: تبدیل به خلاصه روزانه دائمی، راستی‌آزمایی، و حذف ساعتی‌های >۳۶۵ روز
+  let hourlyLoopCompletedAllBatches = true;
   for (let b = 0; b < maxBatches; b++) {
     let expiredHourly = [];
     try {
@@ -576,9 +849,13 @@ export async function rollupAndPrunePriceHistory(env, opts = {}) {
       expiredHourly = q?.results || [];
     } catch (err) {
       result.errors.push(`select_expired_hourly: ${String(err?.message || err)}`);
+      hourlyLoopCompletedAllBatches = false;
       break;
     }
-    if (!expiredHourly.length) break;
+    if (!expiredHourly.length) {
+      hourlyLoopCompletedAllBatches = false;
+      break;
+    }
     result.batches += 1;
 
     let processHourly = expiredHourly;
@@ -621,11 +898,11 @@ export async function rollupAndPrunePriceHistory(env, opts = {}) {
     if (validHourly.length) {
       const touchedDays = new Set(validHourly.map((r) => getDayBucketTs(r.bucketTs)));
       try {
-        const dailyOut = await rebuildDailyFromHourlyForDays(env.DB, touchedDays, nowSec);
+        const dailyOut = await rebuildDailyFromHourlyForDays(env.DB, touchedDays, nowSec, useTsCols);
         result.rolledDaily += dailyOut.rolledDaily;
 
         const dayRanges = buildContiguousRanges([...touchedDays].sort((a, b) => a - b), DAY_SEC);
-        const verifiedDaily = await fetchExistingDailyMap(env.DB, dayRanges);
+        const verifiedDaily = await fetchExistingDailyMap(env.DB, dayRanges, useTsCols);
 
         for (const r of validHourly) {
           const dKey = makeBucketKey(r.assetId, getDayBucketTs(r.bucketTs), r.src);
@@ -648,23 +925,29 @@ export async function rollupAndPrunePriceHistory(env, opts = {}) {
     const toDeleteHourly = [...deletableHourly, ...invalidHourly];
     if (toDeleteHourly.length) {
       try {
-        await runStatementChunks(
-          env.DB,
-          toDeleteHourly.map((r) =>
-            env.DB
-              .prepare('DELETE FROM price_history_hourly WHERE asset_id = ? AND bucket_ts = ? AND src = ?')
-              .bind(r.assetId, r.bucketTs, r.rawSrc)
-          )
-        );
+        await runStatementChunks(env.DB, buildGroupedHourlyDeleteStmts(env.DB, toDeleteHourly));
         result.deletedHourly += deletableHourly.length;
       } catch (err) {
         result.errors.push(`delete_hourly: ${String(err?.message || err)}`);
+        hourlyLoopCompletedAllBatches = false;
         break;
       }
     }
 
     if (unverifiedHourlyCount > 0 || (expiredHourly.length < batchLimit && !singleDayOverride)) {
+      hourlyLoopCompletedAllBatches = false;
       break;
+    }
+  }
+  if (hourlyLoopCompletedAllBatches || result.skippedUnverifiedHourly > 0) {
+    try {
+      const rem = await env.DB
+        .prepare('SELECT 1 AS has_more FROM price_history_hourly WHERE bucket_ts < ? LIMIT 1')
+        .bind(hourlyCutoffTs)
+        .first();
+      result.hasMoreHourly = Boolean(rem);
+    } catch {
+      result.hasMoreHourly = hourlyLoopCompletedAllBatches;
     }
   }
 
