@@ -3271,7 +3271,7 @@ test('worker-modules (Fix B follow-up): static unchanged data does not rewrite K
   const { env, counts, kvMap } = createStage4InstrumentedEnv(dbRaw);
 
   const origDateNow = Date.now;
-  let fakeNowMs = Math.floor(Date.now() / 1000) * 1000;
+  let fakeNowMs = Date.parse('2026-12-09T09:00:00.000Z');
   let sourceUpdatedMs = fakeNowMs;
   Date.now = () => fakeNowMs;
 
@@ -3309,7 +3309,7 @@ test('worker-modules (Fix B follow-up): static unchanged data does not rewrite K
     if (u.startsWith('https://api.wallex.ir/v1/udf/history?')) {
       return new Response(JSON.stringify({
         s: 'ok',
-        t: [srcSec - 1200, srcSec - 900, srcSec - 600],
+        t: [srcSec - 1200, srcSec - 900, srcSec - 300],
         c: [liveUsdt - 40, liveUsdt - 20, liveUsdt]
       }), { status: 200, headers: { 'content-type': 'application/json' } });
     }
@@ -4657,6 +4657,380 @@ test('worker-modules (Fix I): daily cleanup clears full 7,776-row peak day in on
   assert.equal(remDay9Raw, 0);
   assert.equal(day9Daily, 27, 'All 27 daily summaries for resumed day -9 must exist');
 });
+
+test('worker-modules (Fix D final audit): corrects daily high/low only on verified full-day retained data, protects incomplete/imported daily rows, blocks deletion on daily write/verify failures, and recovers cleanly', async () => {
+  __resetWorkerStateForTests();
+  const schemaSql = fs.readFileSync(path.join(rootDir, 'schema.sql'), 'utf8');
+  const dbRaw = new DatabaseSync(':memory:');
+  dbRaw.exec(schemaSql);
+  const { env } = createStage4InstrumentedEnv(dbRaw);
+  await ensureDatabaseMigrations(env, { force: true });
+
+  const DAY = 86400;
+  const baseDay = Math.floor(1775606400 / DAY) * DAY; // exact UTC midnight
+  const now = baseDay + 18 * 3600; // 18:00 UTC on baseDay (recentWindowHours=48 starts at baseDay - 30h <= baseDay)
+
+  // A. Incorrect daily high_price (199000) from erroneous raw spike inside 7d -> corrected to 91800 in BOTH hourly and daily!
+  const h08 = baseDay + 8 * 3600;
+  const h10 = baseDay + 10 * 3600;
+  const h14 = baseDay + 14 * 3600;
+  dbRaw.prepare('INSERT INTO price_history_v2 (asset_id, t, price, src) VALUES (?, ?, ?, ?)').run('usd', h08 + 600, 91000, 'nerkhara');
+  dbRaw.prepare('INSERT INTO price_history_v2 (asset_id, t, price, src) VALUES (?, ?, ?, ?)').run('usd', h10 + 1200, 199000, 'nerkhara');
+  dbRaw.prepare('INSERT INTO price_history_v2 (asset_id, t, price, src) VALUES (?, ?, ?, ?)').run('usd', h14 + 1800, 91800, 'nerkhara');
+
+  const rInit = await rollupAndPrunePriceHistory(env, { nowSec: now, recentWindowHours: 48 });
+  assert.equal(rInit.ok, true);
+  assert.equal(
+    dbRaw.prepare("SELECT high_price FROM price_history_daily WHERE asset_id='usd' AND day_ts=?").get(baseDay).high_price,
+    199000
+  );
+
+  // Correct erroneous raw spike (199000 -> 91400) and re-run rollup
+  dbRaw.prepare("UPDATE price_history_v2 SET price=91400 WHERE asset_id='usd' AND t=?").run(h10 + 1200);
+  const rFixedHigh = await rollupAndPrunePriceHistory(env, { nowSec: now, recentWindowHours: 48 });
+  assert.equal(rFixedHigh.ok, true);
+  const hourlyFixedHigh = dbRaw.prepare("SELECT high_price, low_price, price FROM price_history_hourly WHERE asset_id='usd' AND bucket_ts=?").get(h10);
+  const dailyFixedHigh = dbRaw.prepare("SELECT open_price, high_price, low_price, price, samples, open_ts, close_ts FROM price_history_daily WHERE asset_id='usd' AND day_ts=?").get(baseDay);
+  assert.equal(hourlyFixedHigh.high_price, 91400, 'Hourly high_price must update after raw spike correction');
+  assert.equal(dailyFixedHigh.high_price, 91800, 'Daily high_price MUST be corrected from 199000 to 91800 on verified full-day retained data');
+  assert.equal(dailyFixedHigh.low_price, 91000);
+  assert.equal(dailyFixedHigh.open_price, 91000);
+  assert.equal(dailyFixedHigh.price, 91800);
+  assert.equal(dailyFixedHigh.samples, 3);
+
+  // B. Incorrect daily low_price (1000) from erroneous raw drop inside 7d -> corrected to 91000 in BOTH hourly and daily!
+  dbRaw.prepare('INSERT INTO price_history_v2 (asset_id, t, price, src) VALUES (?, ?, ?, ?)').run('eur', h08 + 600, 95000, 'nerkhara');
+  dbRaw.prepare('INSERT INTO price_history_v2 (asset_id, t, price, src) VALUES (?, ?, ?, ?)').run('eur', h10 + 1200, 1000, 'nerkhara');
+  dbRaw.prepare('INSERT INTO price_history_v2 (asset_id, t, price, src) VALUES (?, ?, ?, ?)').run('eur', h14 + 1800, 96200, 'nerkhara');
+  const rLowInit = await rollupAndPrunePriceHistory(env, { nowSec: now, recentWindowHours: 48 });
+  assert.equal(rLowInit.ok, true);
+  assert.equal(
+    dbRaw.prepare("SELECT low_price FROM price_history_daily WHERE asset_id='eur' AND day_ts=?").get(baseDay).low_price,
+    1000
+  );
+
+  dbRaw.prepare("UPDATE price_history_v2 SET price=95400 WHERE asset_id='eur' AND t=?").run(h10 + 1200);
+  const rFixedLow = await rollupAndPrunePriceHistory(env, { nowSec: now, recentWindowHours: 48 });
+  assert.equal(rFixedLow.ok, true);
+  const dailyFixedLow = dbRaw.prepare("SELECT open_price, high_price, low_price, price, samples FROM price_history_daily WHERE asset_id='eur' AND day_ts=?").get(baseDay);
+  assert.equal(dailyFixedLow.low_price, 95000, 'Daily low_price MUST be corrected from 1000 to 95000 on verified full-day retained data');
+  assert.equal(dailyFixedLow.high_price, 96200);
+  assert.equal(dailyFixedLow.samples, 3);
+
+  // C. Incomplete hourly / richer pre-existing daily summary (e.g., imported daily with samples=10 while raw/hourly only has 2 ticks)
+  //    MUST NOT overwrite daily high/low/open/close/samples even when full day is scanned inside 7d!
+  dbRaw.prepare(
+    'INSERT INTO price_history_daily (asset_id, day_ts, price, open_price, high_price, low_price, samples, src, updated_at, open_ts, close_ts) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+  ).run('gbp', baseDay, 118000, 114000, 125000, 110000, 10, 'nerkhara', now - 100, h08 + 300, h14 + 3000);
+  dbRaw.prepare('INSERT INTO price_history_v2 (asset_id, t, price, src) VALUES (?, ?, ?, ?)').run('gbp', h10 + 600, 116000, 'nerkhara');
+  dbRaw.prepare('INSERT INTO price_history_v2 (asset_id, t, price, src) VALUES (?, ?, ?, ?)').run('gbp', baseDay + 12 * 3600 + 600, 117000, 'nerkhara');
+  const rImportedSafe = await rollupAndPrunePriceHistory(env, { nowSec: now, recentWindowHours: 48 });
+  assert.equal(rImportedSafe.ok, true);
+  const gbpDaily = dbRaw.prepare("SELECT open_price, high_price, low_price, price, samples, open_ts, close_ts FROM price_history_daily WHERE asset_id='gbp' AND day_ts=?").get(baseDay);
+  assert.equal(gbpDaily.high_price, 125000, 'Richer pre-existing daily high_price must be preserved');
+  assert.equal(gbpDaily.low_price, 110000, 'Richer pre-existing daily low_price must be preserved');
+  assert.equal(gbpDaily.open_price, 114000);
+  assert.equal(gbpDaily.price, 118000);
+  assert.equal(gbpDaily.samples, 10);
+
+  // Also verify extra stale hourly row without matching raw ticks causes Condition 3 parity check to reject full overwrite
+  dbRaw.prepare('INSERT INTO price_history_hourly (asset_id, bucket_ts, price, open_price, high_price, low_price, samples, src, updated_at, open_ts, close_ts) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+    'usd',
+    baseDay + 2 * 3600,
+    99900,
+    99900,
+    99900,
+    99900,
+    1,
+    'nerkhara',
+    now - 50,
+    baseDay + 2 * 3600 + 60,
+    baseDay + 2 * 3600 + 60
+  );
+  const rExtraHourly = await rollupAndPrunePriceHistory(env, { nowSec: now, recentWindowHours: 48 });
+  assert.equal(rExtraHourly.ok, true);
+  const usdDailyWithExtraHour = dbRaw.prepare("SELECT high_price, samples FROM price_history_daily WHERE asset_id='usd' AND day_ts=?").get(baseDay);
+  assert.equal(usdDailyWithExtraHour.high_price, 99900, 'Extra hourly row not in raw must merge conservatively instead of dropping its extreme');
+  assert.equal(usdDailyWithExtraHour.samples, 4);
+
+  // J, K, L — Deterministic fault injection on D1 daily persistence & read-back verification + recovery:
+  const expiredRawDay = baseDay - 10 * DAY; // > 7d old
+  const expiredHourlyDay = baseDay - 380 * DAY; // > 365d old
+  dbRaw.prepare('INSERT INTO price_history_v2 (asset_id, t, price, src) VALUES (?, ?, ?, ?)').run('aed', expiredRawDay + 3600 + 60, 24500, 'nerkhara');
+  dbRaw.prepare('INSERT INTO price_history_v2 (asset_id, t, price, src) VALUES (?, ?, ?, ?)').run('aed', expiredRawDay + 3600 + 600, 25100, 'nerkhara');
+  dbRaw.prepare(
+    'INSERT INTO price_history_hourly (asset_id, bucket_ts, price, open_price, high_price, low_price, samples, src, updated_at, open_ts, close_ts) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+  ).run('aed', expiredHourlyDay + 7200, 22300, 22000, 22600, 21900, 4, 'nerkhara', expiredHourlyDay + 7800, expiredHourlyDay + 7260, expiredHourlyDay + 7800);
+
+  let faultMode = 'none'; // 'daily_write_throw' | 'daily_read_empty' | 'daily_silent_drop' | 'none'
+  const baseDb = env.DB;
+  const faultEnv = {
+    ...env,
+    DB: {
+      prepare(sql) {
+        const stmt = baseDb.prepare(sql);
+        const wrap = {
+          _sql: sql,
+          _stmt: stmt,
+          bind(...args) {
+            this._stmt = stmt.bind(...args);
+            return this;
+          },
+          async first() {
+            return this._stmt.first();
+          },
+          async all() {
+            if (faultMode === 'daily_read_empty' && /FROM\s+price_history_daily/i.test(sql)) {
+              return { results: [] };
+            }
+            return this._stmt.all();
+          },
+          async run() {
+            if (faultMode === 'daily_write_throw' && /INSERT\s+INTO\s+price_history_daily/i.test(sql)) {
+              throw new Error('simulated_daily_insert_failure');
+            }
+            if (faultMode === 'daily_silent_drop' && /INSERT\s+INTO\s+price_history_daily/i.test(sql)) {
+              return { success: true };
+            }
+            return this._stmt.run();
+          }
+        };
+        return wrap;
+      },
+      async batch(stmts) {
+        for (const s of stmts) {
+          if (faultMode === 'daily_write_throw' && /INSERT\s+INTO\s+price_history_daily/i.test(s._sql || '')) {
+            throw new Error('simulated_daily_batch_write_failure');
+          }
+        }
+        const filtered =
+          faultMode === 'daily_silent_drop'
+            ? stmts.filter((s) => !/INSERT\s+INTO\s+price_history_daily/i.test(s._sql || ''))
+            : stmts;
+        if (!filtered.length) return [];
+        return baseDb.batch(filtered.map((s) => s._stmt || s));
+      }
+    }
+  };
+
+  // J. Failed daily INSERT/UPDATE MUST block source deletion (both expired raw AND expired hourly)!
+  faultMode = 'daily_write_throw';
+  const rWriteFail = await rollupAndPrunePriceHistory(faultEnv, { nowSec: now, skipEnsureSchema: true });
+  assert.equal(rWriteFail.ok, false, 'Rollup must report ok:false when daily write throws');
+  assert.equal(rWriteFail.deletedRaw, 0, 'Expired raw rows MUST NOT be deleted when daily INSERT/UPDATE fails');
+  assert.equal(rWriteFail.deletedHourly, 0, 'Expired hourly rows MUST NOT be deleted when daily INSERT/UPDATE fails');
+  assert.equal(rWriteFail.skippedUnverifiedRaw, 2);
+  assert.equal(rWriteFail.skippedUnverifiedHourly, 1);
+  assert.equal(dbRaw.prepare("SELECT COUNT(*) AS c FROM price_history_v2 WHERE asset_id='aed' AND t < ?").get(now - 7 * DAY).c, 2);
+  assert.equal(dbRaw.prepare("SELECT COUNT(*) AS c FROM price_history_hourly WHERE asset_id='aed' AND bucket_ts < ?").get(now - 365 * DAY).c, 1);
+
+  // K1. Silent daily write drop (no exception thrown, but daily row never persisted) -> read-back verification blocks deletion!
+  faultMode = 'daily_silent_drop';
+  const rSilentDrop = await rollupAndPrunePriceHistory(faultEnv, { nowSec: now, skipEnsureSchema: true });
+  assert.equal(rSilentDrop.ok, false, 'Rollup must report ok:false when daily read-back fails');
+  assert.equal(rSilentDrop.deletedRaw, 0, 'Expired raw rows MUST NOT be deleted when daily row is missing on read-back');
+  assert.equal(rSilentDrop.deletedHourly, 0, 'Expired hourly rows MUST NOT be deleted when daily row is missing on read-back');
+  assert.equal(dbRaw.prepare("SELECT COUNT(*) AS c FROM price_history_v2 WHERE asset_id='aed' AND t < ?").get(now - 7 * DAY).c, 2);
+  assert.equal(dbRaw.prepare("SELECT COUNT(*) AS c FROM price_history_hourly WHERE asset_id='aed' AND bucket_ts < ?").get(now - 365 * DAY).c, 1);
+
+  // K2. Silent UPDATE drop against a PRE-EXISTING daily row (daily row exists with stale narrower high=24600,
+  //     missing new expired raw tick 25100) -> tightened read-back verification catches stale high_price and blocks deletion!
+  dbRaw.prepare(
+    'INSERT INTO price_history_daily (asset_id, day_ts, price, open_price, high_price, low_price, samples, src, updated_at, open_ts, close_ts) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+  ).run('aed', expiredRawDay, 24500, 24500, 24600, 24400, 1, 'nerkhara', now - 200, expiredRawDay + 3600 + 60, expiredRawDay + 3600 + 60);
+  faultMode = 'daily_silent_drop';
+  const rStaleReadback = await rollupAndPrunePriceHistory(faultEnv, { nowSec: now, skipEnsureSchema: true });
+  assert.equal(rStaleReadback.ok, false);
+  assert.equal(rStaleReadback.skippedUnverifiedRaw, 1, 'Expired raw tick 25100 whose high was not persisted to daily must be blocked from deletion');
+  assert.equal(
+    dbRaw.prepare("SELECT COUNT(*) AS c FROM price_history_v2 WHERE asset_id='aed' AND t = ?").get(expiredRawDay + 3600 + 600).c,
+    1,
+    'Unpersisted expired raw tick 25100 must remain intact in price_history_v2'
+  );
+
+  // K3. Read-back query returning empty results MUST block source deletion!
+  faultMode = 'daily_read_empty';
+  const rEmptyReadback = await rollupAndPrunePriceHistory(faultEnv, { nowSec: now, skipEnsureSchema: true });
+  assert.equal(rEmptyReadback.ok, false);
+  assert.equal(rEmptyReadback.deletedRaw, 0);
+  assert.equal(rEmptyReadback.deletedHourly, 0);
+
+  // L. Recovery after simulated persistence failure -> clears faults, writes & verifies daily summaries, deletes expired rows cleanly!
+  faultMode = 'none';
+  const rRecover = await rollupAndPrunePriceHistory(faultEnv, { nowSec: now, skipEnsureSchema: true });
+  assert.equal(rRecover.ok, true, `Recovery rollup must succeed: ${JSON.stringify(rRecover.errors)}`);
+  assert.equal(rRecover.deletedRaw, 1, 'Remaining unverified expired raw tick (25100) must now be cleaned up');
+  assert.equal(rRecover.deletedHourly, 1, 'Expired hourly row must now be cleaned up after daily verification');
+  const recoveredRawDay = dbRaw.prepare("SELECT high_price, low_price, price FROM price_history_daily WHERE asset_id='aed' AND day_ts=?").get(expiredRawDay);
+  const recoveredHourlyDay = dbRaw.prepare("SELECT open_price, high_price, low_price, price, samples FROM price_history_daily WHERE asset_id='aed' AND day_ts=?").get(expiredHourlyDay);
+  assert.equal(recoveredRawDay.high_price, 25100);
+  assert.equal(recoveredRawDay.price, 25100);
+  assert.equal(recoveredHourlyDay.open_price, 22000);
+  assert.equal(recoveredHourlyDay.high_price, 22600);
+  assert.equal(recoveredHourlyDay.low_price, 21900);
+  assert.equal(recoveredHourlyDay.price, 22300);
+  assert.equal(recoveredHourlyDay.samples, 4);
+  assert.equal(dbRaw.prepare("SELECT COUNT(*) AS c FROM price_history_v2 WHERE asset_id='aed' AND t < ?").get(now - 7 * DAY).c, 0);
+  assert.equal(dbRaw.prepare("SELECT COUNT(*) AS c FROM price_history_hourly WHERE asset_id='aed' AND bucket_ts < ?").get(now - 365 * DAY).c, 0);
+});
+
+test('worker-modules (Fix B final audit): warm-isolate crypto updates persist to KV, KV write failures never increment metrics or poison unchanged-cache, and repeated runs stay bounded', async () => {
+  __resetWorkerStateForTests();
+  const { getKvMetrics, resetKvMetrics } = await import('../src/worker.js');
+  const { writePricesKvSnapshot, writeSparksKvSnapshot } = await import('../src/worker/market/snapshots.js');
+  const { writeHistoryBundleKv } = await import('../src/worker/market/history.js');
+
+  const schemaSql = fs.readFileSync(path.join(rootDir, 'schema.sql'), 'utf8');
+  const dbRaw = new DatabaseSync(':memory:');
+  dbRaw.exec(schemaSql);
+  const { env, counts, kvMap } = createStage4InstrumentedEnv(dbRaw);
+
+  const origDateNow = Date.now;
+  const origFetch = globalThis.fetch;
+  let fakeNowMs = Date.parse('2026-12-09T12:00:00.000Z');
+  let sourceUpdatedMs = fakeNowMs;
+  Date.now = () => fakeNowMs;
+
+  let liveUsd = 91000;
+  let liveUsdt = 91200;
+  let liveBtc = 95000;
+
+  let failKvPuts = false;
+  const baseKvPut = env.PRICES_KV.put.bind(env.PRICES_KV);
+  env.PRICES_KV.put = async (k, v, opts) => {
+    if (failKvPuts) {
+      throw new Error('simulated_kv_quota_or_network_error');
+    }
+    return baseKvPut(k, v, opts);
+  };
+
+  globalThis.fetch = async (input) => {
+    const u = String(input);
+    const srcSec = Math.floor(sourceUpdatedMs / 1000);
+    const iso = new Date(sourceUpdatedMs).toISOString();
+    if (u.includes('nerkhara.com/api/v1/latest')) {
+      return new Response(JSON.stringify({
+        stale: false,
+        generated_utc: iso,
+        items: [
+          { id: 'usd', price: liveUsd, unit: 'IRT', updated_utc: iso },
+          { id: 'usdt', price: liveUsdt, unit: 'IRT', updated_utc: iso }
+        ]
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (u === 'https://api.kucoin.com/api/v1/market/allTickers') {
+      const extraTickers = Array.from({ length: 15 }, (_, idx) => ({
+        symbol: `COIN${idx + 1}-USDT`,
+        last: String(100 + idx),
+        changeRate: '0.01',
+        volValue: '200000'
+      }));
+      return new Response(JSON.stringify({
+        data: {
+          time: sourceUpdatedMs,
+          ticker: [
+            { symbol: 'BTC-USDT', last: String(liveBtc), changeRate: '0.01', volValue: '500000' },
+            ...extraTickers
+          ]
+        }
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (u.startsWith('https://api.kucoin.com/api/v1/market/candles?')) {
+      return new Response(JSON.stringify({
+        data: [
+          [String(srcSec - 7200), String(liveBtc - 50), String(liveBtc - 20)],
+          [String(srcSec - 3600), String(liveBtc - 20), String(liveBtc)]
+        ]
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (u.startsWith('https://api.wallex.ir/v1/udf/history?')) {
+      return new Response(JSON.stringify({
+        s: 'ok',
+        t: [srcSec - 1200, srcSec - 900, srcSec - 300],
+        c: [liveUsdt - 40, liveUsdt - 20, liveUsdt]
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    return new Response('{}', { status: 404 });
+  };
+
+  try {
+    // 1. Initial warm Cron writes 3 KV keys cleanly
+    resetKvMetrics();
+    counts.reset();
+    await runCron(env);
+    assert.equal(counts.kvPuts, 3);
+    assert.equal(getKvMetrics().puts.total, 3);
+    assert.equal(JSON.parse(kvMap.get('prices:snapshot:v1')).items.btc.price, 95000);
+
+    // 2. Repeated executions with completely unchanged data in warm isolate -> 0 KV puts!
+    counts.reset();
+    resetKvMetrics();
+    for (let i = 0; i < 4; i++) {
+      fakeNowMs += 300 * 1000;
+      await runCron(env);
+    }
+    assert.equal(counts.kvPuts, 0, 'Repeated unchanged Cron runs in warm isolate must perform 0 KV puts');
+    assert.equal(getKvMetrics().puts.total, 0);
+
+    // 3. Warm-isolate crypto-only price change (domestic unchanged so lastHistory unchanged!) after >= 15 min:
+    //    syncIsolateSnapshot MUST NOT poison lastKvSnapshotSig and block writing updated BTC price to KV!
+    fakeNowMs += 300 * 1000; // now >= 20 min after initial KV write (> 900s minInterval)
+    sourceUpdatedMs = fakeNowMs;
+    liveBtc = 98400;
+    counts.reset();
+    resetKvMetrics();
+    await runCron(env);
+    assert.equal(JSON.parse(kvMap.get('prices:snapshot:v1')).items.btc.price, 98400, 'Warm-isolate crypto-only price change MUST be written to KV');
+    assert.equal(getKvMetrics().puts.pricesSnapshot, 1);
+
+    // 4. Failed KV puts MUST NOT report written:true, MUST NOT increment recordKvPut, and MUST NOT poison lastKvSnapshotSig!
+    fakeNowMs += 1000 * 1000;
+    const nowSec = Math.floor(fakeNowMs / 1000);
+    const nextPrices = JSON.parse(kvMap.get('prices:snapshot:v1'));
+    nextPrices.checkedAt = nowSec;
+    nextPrices.updatedAt = nowSec;
+    nextPrices.items.btc.price = 99100;
+    const nextSparks = JSON.parse(kvMap.get('sparks:snapshot:v1'));
+    nextSparks.checkedAt = nowSec;
+    nextSparks.updatedAt = nowSec;
+    nextSparks.sparks.btc.p = [...nextSparks.sparks.btc.p, [nowSec, 99100]];
+    const nextBundle = JSON.parse(kvMap.get('charts:bundle:v1'));
+    nextBundle.checkedAt = nowSec;
+    nextBundle.updatedAt = nowSec;
+    nextBundle.sig = 'changed_sig_after_fail';
+    nextBundle.bundleId = `hbundle_${nowSec}_99`;
+
+    failKvPuts = true;
+    counts.reset();
+    resetKvMetrics();
+    const pFail = await writePricesKvSnapshot(env, nextPrices, true);
+    const sFail = await writeSparksKvSnapshot(env, nextSparks, true);
+    const bFail = await writeHistoryBundleKv(env, nextBundle, true);
+    assert.equal(pFail, false, 'Failed prices KV write must return false');
+    assert.equal(sFail, false, 'Failed sparks KV write must return false');
+    assert.equal(bFail.ok, false, 'Failed bundle KV write must return ok:false');
+    assert.equal(bFail.written, false);
+    assert.equal(counts.kvPuts, 0, 'Failed KV writes must not succeed');
+    assert.equal(getKvMetrics().puts.total, 0, 'Failed KV writes must NEVER increment isolate KV put metrics');
+
+    // 5. Recovery immediately after KV write failure -> same changed payloads now write cleanly (not falsely marked unchanged!)
+    failKvPuts = false;
+    const pRetry = await writePricesKvSnapshot(env, nextPrices, true);
+    const sRetry = await writeSparksKvSnapshot(env, nextSparks, true);
+    const bRetry = await writeHistoryBundleKv(env, nextBundle, true);
+    assert.equal(pRetry, true, 'Retry after failed prices KV write must persist');
+    assert.equal(sRetry, true, 'Retry after failed sparks KV write must persist');
+    assert.equal(bRetry.written, true, 'Retry after failed bundle KV write must persist');
+    assert.equal(counts.kvPuts, 3);
+    assert.equal(getKvMetrics().puts.total, 3);
+    assert.equal(JSON.parse(kvMap.get('prices:snapshot:v1')).items.btc.price, 99100);
+  } finally {
+    Date.now = origDateNow;
+    globalThis.fetch = origFetch;
+  }
+});
+
+
 
 
 

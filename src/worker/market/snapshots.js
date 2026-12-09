@@ -629,9 +629,6 @@ export function syncIsolateSnapshot(snap) {
   };
   inMemoryPricesTime = nextChecked;
   inMemoryPricesLoadedAt = nowS();
-  if (normalized.lastHistory) {
-    lastKvSnapshotSig = computeSnapshotSignature(normalized.items, normalized.lastHistory);
-  }
   return inMemoryPrices;
 }
 

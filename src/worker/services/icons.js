@@ -7,6 +7,7 @@ import {
 import { nowS, IN_FLIGHT_WAIT_MS, isInFlightStateActive, waitForCoordinationState } from '../http.js';
 import { getIsolatePricesSnapshot, getPrices } from '../market/snapshots.js';
 import { fetchJSON } from '../market/refresh.js';
+import { recordKvPut } from './settings.js';
 
 export const CRYPTO_ICONS = SHARED_CRYPTO_ICONS;
 
@@ -79,6 +80,9 @@ export async function getDynamicCryptoIcons(env) {
         const kv = env && (env.KV || env.PRICES_KV);
         if (kv && Object.keys(out).length >= 300) {
           await kv.put(kvKey, JSON.stringify({ t: now, icons: out }), { expirationTtl: 86400 });
+          if (kv === env?.PRICES_KV) {
+            recordKvPut('other');
+          }
         }
       } catch {}
     }

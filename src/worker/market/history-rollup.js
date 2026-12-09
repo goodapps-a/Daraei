@@ -444,8 +444,9 @@ async function upsertHourlyAggregates(db, aggregates, updatedAt, useTsCols = tru
   const isVerifiedFull = typeof opts.isBucketVerifiedFull === 'function' ? opts.isBucketVerifiedFull : null;
   const stmts = [];
   for (const agg of aggregates) {
-    const verifiedFullRecompute = Boolean(opts.verifiedFullRecompute === true || (isVerifiedFull && isVerifiedFull(agg)));
-    const next = mergeWithExistingSummary(agg, existingMap.get(agg.key), { verifiedFullRecompute });
+    const prev = existingMap.get(agg.key);
+    const verifiedFullRecompute = Boolean(opts.verifiedFullRecompute === true || (isVerifiedFull && isVerifiedFull(agg, prev)));
+    const next = mergeWithExistingSummary(agg, prev, { verifiedFullRecompute });
     if (!next.changed) continue;
     if (useTsCols) {
       stmts.push(
@@ -519,13 +520,28 @@ async function rebuildDailyFromHourlyForDays(db, daySet, updatedAt, useTsCols = 
   const dayHourlyRows = [...hourlyMap.values()].filter((r) => touchedDayLookup.has(getDayBucketTs(r.bucketTs)));
   if (!dayHourlyRows.length) return { rolledDaily: 0, dayRanges };
 
+  const hourlyRowsByDailyKey = new Map();
+  for (const hr of dayHourlyRows) {
+    const key = makeBucketKey(hr.assetId, getDayBucketTs(hr.bucketTs), hr.src);
+    let list = hourlyRowsByDailyKey.get(key);
+    if (!list) {
+      list = [];
+      hourlyRowsByDailyKey.set(key, list);
+    }
+    list.push(hr);
+  }
+
   const dailyAggs = aggregateHourlyRowsToDaily(dayHourlyRows);
   const existingDailyMap = await fetchExistingDailyMap(db, dayRanges, useTsCols);
   const isVerifiedFull = typeof opts.isBucketVerifiedFull === 'function' ? opts.isBucketVerifiedFull : null;
   const stmts = [];
   for (const agg of dailyAggs) {
-    const verifiedFullRecompute = Boolean(opts.verifiedFullRecompute === true || (isVerifiedFull && isVerifiedFull(agg)));
-    const next = mergeWithExistingSummary(agg, existingDailyMap.get(agg.key), { verifiedFullRecompute });
+    const prev = existingDailyMap.get(agg.key);
+    const aggHourlyRows = hourlyRowsByDailyKey.get(agg.key) || [];
+    const verifiedFullRecompute = Boolean(
+      opts.verifiedFullRecompute === true || (isVerifiedFull && isVerifiedFull(agg, prev, aggHourlyRows))
+    );
+    const next = mergeWithExistingSummary(agg, prev, { verifiedFullRecompute });
     if (!next.changed) continue;
     if (useTsCols) {
       stmts.push(
@@ -606,19 +622,61 @@ async function fetchRawTicksInRanges(db, hourRanges, useSrcCol) {
   return rows;
 }
 
+function accumulateRawDaySummary(rawDaySummaries, ticks) {
+  for (const tick of ticks) {
+    const dayTs = getDayBucketTs(tick.t);
+    const hourTs = getHourBucketTs(tick.t);
+    const key = makeBucketKey(tick.assetId, dayTs, tick.src);
+    let s = rawDaySummaries.get(key);
+    if (!s) {
+      s = {
+        openPrice: tick.price,
+        highPrice: tick.price,
+        lowPrice: tick.price,
+        closePrice: tick.price,
+        openTs: tick.t,
+        closeTs: tick.t,
+        samples: 1,
+        hourBuckets: new Set([hourTs])
+      };
+      rawDaySummaries.set(key, s);
+    } else {
+      if (tick.t < s.openTs) {
+        s.openTs = tick.t;
+        s.openPrice = tick.price;
+      }
+      if (tick.price > s.highPrice) s.highPrice = tick.price;
+      if (tick.price < s.lowPrice) s.lowPrice = tick.price;
+      if (tick.t >= s.closeTs) {
+        s.closeTs = tick.t;
+        s.closePrice = tick.price;
+      }
+      s.samples += 1;
+      s.hourBuckets.add(hourTs);
+    }
+  }
+}
+
 async function rollupRecentRawWindow(db, startTs, endTs, useSrcCol, updatedAt, useTsCols = true, rawCutoffTs = 0) {
   if (!(endTs > startTs)) return { rolledHourly: 0, rolledDaily: 0 };
   const cols = useSrcCol ? 'asset_id, t, price, src' : 'asset_id, t, price';
   const pageLimit = 2000;
-  let cursorTs = getHourBucketTs(startTs);
+  const initialCursorTs = getHourBucketTs(startTs);
+  let cursorTs = initialCursorTs;
+  let scanReachedTs = initialCursorTs;
   let rolledHourly = 0;
   const touchedDays = new Set();
+  const rawDaySummaries = new Map();
   // فقط ساعت‌هایی که تمام تیک‌های آن‌ها در پنجره حذف‌نشده (>= rawCutoffTs) قرار دارند، بازمحاسبه کامل واقعی ساعتی محسوب می‌شوند.
-  // برای خلاصه روزانه، چون rebuildDailyFromHourlyForDays از جدول ساعتی می‌خواند و ممکن است پنجره اخیر از میانه روز شروع شود یا برخی ساعت‌ها در جدول ساعتی ناقص باشند،
-  // بازمحاسبه کامل روزانه صادر نمی‌شود و Merge محافظه‌کارانه اعمال می‌گردد.
   const hourlyMergeOpts =
     rawCutoffTs > MIN_VALID_TS
-      ? { isBucketVerifiedFull: (agg) => Number(agg?.bucketTs || 0) >= rawCutoffTs }
+      ? {
+          isBucketVerifiedFull: (agg, prev) => {
+            if (!(Number(agg?.bucketTs || 0) >= rawCutoffTs)) return false;
+            if (prev && Number(agg?.samples || 0) < Number(prev.samples || 0)) return false;
+            return true;
+          }
+        }
       : {};
 
   for (let page = 0; page < 20 && cursorTs < endTs; page++) {
@@ -627,7 +685,10 @@ async function rollupRecentRawWindow(db, startTs, endTs, useSrcCol, updatedAt, u
       .bind(cursorTs, endTs, pageLimit)
       .all();
     const rawPage = res?.results || [];
-    if (!rawPage.length) break;
+    if (!rawPage.length) {
+      scanReachedTs = endTs;
+      break;
+    }
 
     let sliceEndTs = endTs;
     if (rawPage.length === pageLimit) {
@@ -639,10 +700,12 @@ async function rollupRecentRawWindow(db, startTs, endTs, useSrcCol, updatedAt, u
         // کل صفحه داخل یک ساعت است: کل همان ساعت را یکجا واکشی کن تا کندل ساعتی ناقص نشود
         const singleHourEnd = firstHour + HOUR_SEC;
         const fullHourRows = await fetchRawTicksInRanges(db, [[firstHour, singleHourEnd]], useSrcCol);
+        accumulateRawDaySummary(rawDaySummaries, fullHourRows);
         const hourAggs = aggregateRawTicksToHourly(fullHourRows);
         rolledHourly += await upsertHourlyAggregates(db, hourAggs, updatedAt, useTsCols, hourlyMergeOpts);
         for (const a of hourAggs) touchedDays.add(getDayBucketTs(a.bucketTs));
         cursorTs = singleHourEnd;
+        scanReachedTs = Math.min(endTs, singleHourEnd);
         continue;
       }
     }
@@ -653,18 +716,66 @@ async function rollupRecentRawWindow(db, startTs, endTs, useSrcCol, updatedAt, u
       if (parsed.valid && parsed.t < sliceEndTs) validTicks.push(parsed);
     }
     if (validTicks.length) {
+      accumulateRawDaySummary(rawDaySummaries, validTicks);
       const hourAggs = aggregateRawTicksToHourly(validTicks);
       rolledHourly += await upsertHourlyAggregates(db, hourAggs, updatedAt, useTsCols, hourlyMergeOpts);
       for (const a of hourAggs) touchedDays.add(getDayBucketTs(a.bucketTs));
     }
 
-    if (rawPage.length < pageLimit) break;
+    if (rawPage.length < pageLimit) {
+      scanReachedTs = endTs;
+      break;
+    }
     cursorTs = sliceEndTs;
+    scanReachedTs = sliceEndTs;
   }
 
   let rolledDaily = 0;
   if (touchedDays.size > 0) {
-    const dailyRes = await rebuildDailyFromHourlyForDays(db, touchedDays, updatedAt, useTsCols);
+    // قاعده اثبات‌پذیر کامل‌بودن خلاصه روزانه (Evidence-Based Daily Completeness):
+    // بازنویسی کامل daily (برای اصلاح high/low نادرست پس از تصحیح تیک خام) فقط وقتی مجاز است که هر ۴ شرط به‌طور هم‌زمان اثبات شوند:
+    // ۱. کل روز داخل بازه حذف‌نشده خام (dayTs >= rawCutoffTs) باشد.
+    // ۲. اسکن فعلی از ابتدای همان روز (00:00 UTC) شروع شده و بدون قطع صفحه‌بندی تا پایان روز یا پایان پنجره ادامه یافته باشد.
+    // ۳. ردیف‌های ساعتی موجود در D1 دقیقاً و بدون شکاف یا ردیف اضافی با تمام تیک‌های خام همان روز تطابق داشته باشند.
+    // ۴. در صورت وجود خلاصه روزانه قبلی، تعداد نمونه و بازه زمانی [openTs, closeTs] داده خام حداقل پوشش‌دهنده خلاصه قبلی باشد
+    //    (تا خلاصه‌های وارداتی یا خلاصه‌هایی که بخشی از تیک‌های خام آن‌ها وجود ندارد هرگز بازنویسی نشوند).
+    const dailyMergeOpts =
+      rawCutoffTs > MIN_VALID_TS
+        ? {
+            isBucketVerifiedFull: (agg, prev, aggHourlyRows) => {
+              const dayTs = Number(agg?.dayTs || 0);
+              if (!(dayTs >= rawCutoffTs)) return false;
+              const requiredEndTs = Math.min(endTs, dayTs + DAY_SEC);
+              if (!(initialCursorTs <= dayTs && scanReachedTs >= requiredEndTs)) return false;
+              const rawSummary = rawDaySummaries.get(agg.key);
+              if (!rawSummary || !Array.isArray(aggHourlyRows) || !aggHourlyRows.length) return false;
+              if (aggHourlyRows.length !== rawSummary.hourBuckets.size) return false;
+              for (const hr of aggHourlyRows) {
+                if (!rawSummary.hourBuckets.has(hr.bucketTs)) return false;
+              }
+              if (
+                agg.samples !== rawSummary.samples ||
+                agg.openTs !== rawSummary.openTs ||
+                agg.closeTs !== rawSummary.closeTs ||
+                agg.openPrice !== rawSummary.openPrice ||
+                agg.highPrice !== rawSummary.highPrice ||
+                agg.lowPrice !== rawSummary.lowPrice ||
+                agg.closePrice !== rawSummary.closePrice
+              ) {
+                return false;
+              }
+              if (prev) {
+                if (agg.samples < Number(prev.samples || 0)) return false;
+                const prevOpenTs = Math.floor(Number(prev.openTs || 0));
+                const prevCloseTs = Math.floor(Number(prev.closeTs || 0));
+                if (prevOpenTs > MIN_VALID_TS && agg.openTs > prevOpenTs) return false;
+                if (prevCloseTs > MIN_VALID_TS && agg.closeTs < prevCloseTs) return false;
+              }
+              return true;
+            }
+          }
+        : {};
+    const dailyRes = await rebuildDailyFromHourlyForDays(db, touchedDays, updatedAt, useTsCols, dailyMergeOpts);
     rolledDaily = dailyRes.rolledDaily;
   }
   return { rolledHourly, rolledDaily };
@@ -817,8 +928,20 @@ export async function rollupAndPrunePriceHistory(env, opts = {}) {
           const dKey = makeBucketKey(r.assetId, getDayBucketTs(r.t), r.src);
           const hRow = verifiedHourly.get(hKey);
           const dRow = verifiedDaily.get(dKey);
-          const hOk = Boolean(hRow && hRow.closePrice > 0 && hRow.samples >= 1);
-          const dOk = Boolean(dRow && dRow.closePrice > 0 && dRow.samples >= 1);
+          const hOk = Boolean(
+            hRow &&
+              hRow.closePrice > 0 &&
+              hRow.samples >= 1 &&
+              hRow.highPrice >= r.price &&
+              hRow.lowPrice <= r.price
+          );
+          const dOk = Boolean(
+            dRow &&
+              dRow.closePrice > 0 &&
+              dRow.samples >= 1 &&
+              dRow.highPrice >= r.price &&
+              dRow.lowPrice <= r.price
+          );
           if (hOk && dOk) {
             deletableValidRows.push(r);
           } else {
@@ -914,8 +1037,18 @@ export async function rollupAndPrunePriceHistory(env, opts = {}) {
       const price = preservePricePrecision(r?.price);
       const src = normalizeHistorySourceTag(r?.src);
       const rawSrc = String(r?.src ?? '');
+      const highPrice = preservePricePrecision(r?.high_price) || price;
+      const lowPrice = preservePricePrecision(r?.low_price) || price;
       if (assetId && Number.isFinite(bucketTs) && bucketTs > MIN_VALID_TS && Number.isFinite(price) && price > 0) {
-        validHourly.push({ assetId, bucketTs, price, src, rawSrc });
+        validHourly.push({
+          assetId,
+          bucketTs,
+          price,
+          highPrice: Math.max(highPrice, price),
+          lowPrice: Math.min(lowPrice, price),
+          src,
+          rawSrc
+        });
       } else if (r?.asset_id !== undefined && r?.bucket_ts !== undefined) {
         invalidHourly.push({ assetId: String(r.asset_id), bucketTs: Number(r.bucket_ts), rawSrc });
       }
@@ -936,7 +1069,13 @@ export async function rollupAndPrunePriceHistory(env, opts = {}) {
         for (const r of validHourly) {
           const dKey = makeBucketKey(r.assetId, getDayBucketTs(r.bucketTs), r.src);
           const dRow = verifiedDaily.get(dKey);
-          if (dRow && dRow.closePrice > 0 && dRow.samples >= 1) {
+          if (
+            dRow &&
+            dRow.closePrice > 0 &&
+            dRow.samples >= 1 &&
+            dRow.highPrice >= r.highPrice &&
+            dRow.lowPrice <= r.lowPrice
+          ) {
             deletableHourly.push(r);
           } else {
             unverifiedHourlyCount += 1;
