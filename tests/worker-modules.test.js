@@ -4179,6 +4179,108 @@ test('worker-modules (Fix D follow-up): never infers fullRecompute from boundari
   assert.equal(recentFixed.samples, 3);
 });
 
+test('worker-modules (Fix D audit): daily rebuild with incomplete hourly summaries in retained window preserves daily high/low/samples/open/close and expiredHourly protects daily before deleting', async () => {
+  __resetWorkerStateForTests();
+  const schemaSql = fs.readFileSync(path.join(rootDir, 'schema.sql'), 'utf8');
+  const db = new DatabaseSync(':memory:');
+  db.exec(schemaSql);
+  const { env } = createStage4InstrumentedEnv(db);
+  await ensureDatabaseMigrations(env, { force: true });
+
+  // Scenario A (Section 2):
+  // - dayTs is 2 days ago (completely inside 7-day raw retention: dayTs >= rawCutoffTs).
+  // - A valid daily summary already exists with high=99500, low=84000, open=90000 (08:10), close=92000 (22:40), samples=10.
+  // - Some hourly summaries for dayTs (08:00 and 10:00) do NOT exist in price_history_hourly.
+  // - Raw data for dayTs is still inside the retained 7-day window.
+  // - rollupRecentRawWindow (48h window) starts mid-day at dayTs + 16:00 and only processes 18:00 and 20:00.
+  // - rebuildDailyFromHourlyForDays MUST NOT wipe out daily high/low/samples/open/close!
+  const baseDay = Math.floor(1775200000 / 86400) * 86400;
+  const now = baseDay + 2 * 86400 + 16 * 3600; // recentWindowHours=48 => recentStartTs = baseDay + 16:00 (mid-day of baseDay!)
+  db.prepare(
+    'INSERT INTO price_history_daily (asset_id, day_ts, price, open_price, high_price, low_price, samples, src, updated_at, open_ts, close_ts) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+  ).run(
+    'usd',
+    baseDay,
+    92000,
+    90000,
+    99500,
+    84000,
+    10,
+    'nerkhara',
+    now - 3600,
+    baseDay + 8 * 3600 + 10 * 60,
+    baseDay + 22 * 3600 + 40 * 60
+  );
+  // Raw ticks exist in price_history_v2 for early & late hours (all >= rawCutoffTs),
+  // but hourly table is missing 08:00 & 10:00 and recentWindowHours=48 only scans >= 16:00 of baseDay.
+  db.prepare('INSERT INTO price_history_v2 (asset_id, t, price, src) VALUES (?, ?, ?, ?)').run('usd', baseDay + 8 * 3600 + 10 * 60, 99500, 'nerkhara');
+  db.prepare('INSERT INTO price_history_v2 (asset_id, t, price, src) VALUES (?, ?, ?, ?)').run('usd', baseDay + 10 * 3600 + 20 * 60, 84000, 'nerkhara');
+  db.prepare('INSERT INTO price_history_v2 (asset_id, t, price, src) VALUES (?, ?, ?, ?)').run('usd', baseDay + 18 * 3600 + 15 * 60, 91200, 'nerkhara');
+  db.prepare('INSERT INTO price_history_v2 (asset_id, t, price, src) VALUES (?, ?, ?, ?)').run('usd', baseDay + 20 * 3600 + 30 * 60, 91600, 'nerkhara');
+
+  const resRecent = await rollupAndPrunePriceHistory(env, { nowSec: now, recentWindowHours: 48 });
+  assert.equal(resRecent.ok, true);
+  assert.equal(resRecent.deletedRaw, 0, 'Retained raw ticks inside 7 days must never be deleted');
+
+  const dailyAfterPartial = db
+    .prepare("SELECT price, open_price, high_price, low_price, samples, open_ts, close_ts FROM price_history_daily WHERE asset_id='usd' AND day_ts=?")
+    .get(baseDay);
+  assert.equal(dailyAfterPartial.high_price, 99500, 'Daily rebuild with incomplete hourly rows must preserve existing high_price=99500');
+  assert.equal(dailyAfterPartial.low_price, 84000, 'Daily rebuild with incomplete hourly rows must preserve existing low_price=84000');
+  assert.equal(dailyAfterPartial.open_price, 90000, 'Daily rebuild with incomplete hourly rows must preserve earlier open_price=90000');
+  assert.equal(dailyAfterPartial.open_ts, baseDay + 8 * 3600 + 10 * 60);
+  assert.equal(dailyAfterPartial.price, 92000, 'Daily rebuild with incomplete hourly rows must preserve later close_price=92000');
+  assert.equal(dailyAfterPartial.close_ts, baseDay + 22 * 3600 + 40 * 60);
+  assert.ok(dailyAfterPartial.samples >= 10, 'Daily rebuild with incomplete hourly rows must never reduce existing samples');
+
+  // Scenario B (Section 3 — expiredHourly > 365 days):
+  // Delayed expired hourly rows covering earlier (04:00) and later (23:00) boundaries with greater total samples (10 > 8)
+  // but narrower extremes (87500..91500) must NOT corrupt existing daily high=99000 or low=83000,
+  // must update open/close chronologically, and must only delete expired hourly rows after verifying daily persistence.
+  const oldDay = baseDay - 400 * 86400;
+  db.prepare(
+    'INSERT INTO price_history_daily (asset_id, day_ts, price, open_price, high_price, low_price, samples, src, updated_at, open_ts, close_ts) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+  ).run(
+    'usd',
+    oldDay,
+    94000,
+    90000,
+    99000,
+    83000,
+    8,
+    'nerkhara',
+    now - 1000,
+    oldDay + 6 * 3600 + 10 * 60,
+    oldDay + 22 * 3600 + 40 * 60
+  );
+  db.prepare(
+    'INSERT INTO price_history_hourly (asset_id, bucket_ts, price, open_price, high_price, low_price, samples, src, updated_at, open_ts, close_ts) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+  ).run('usd', oldDay + 4 * 3600, 88200, 88000, 88500, 87500, 5, 'nerkhara', now - 500, oldDay + 4 * 3600 + 5 * 60, oldDay + 4 * 3600 + 50 * 60);
+  db.prepare(
+    'INSERT INTO price_history_hourly (asset_id, bucket_ts, price, open_price, high_price, low_price, samples, src, updated_at, open_ts, close_ts) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+  ).run('usd', oldDay + 23 * 3600, 91200, 91000, 91500, 90500, 5, 'nerkhara', now - 500, oldDay + 23 * 3600 + 5 * 60, oldDay + 23 * 3600 + 55 * 60);
+
+  const resExpiredHourly = await rollupAndPrunePriceHistory(env, { nowSec: now });
+  assert.equal(resExpiredHourly.ok, true);
+  assert.equal(resExpiredHourly.deletedHourly, 2, 'Expired hourly rows must be deleted only after daily verification succeeds');
+
+  const oldDailyAfter = db
+    .prepare("SELECT price, open_price, high_price, low_price, samples, open_ts, close_ts FROM price_history_daily WHERE asset_id='usd' AND day_ts=?")
+    .get(oldDay);
+  assert.equal(oldDailyAfter.open_price, 88000, 'Earlier expired hourly row (04:05) updates daily open_price chronologically');
+  assert.equal(oldDailyAfter.open_ts, oldDay + 4 * 3600 + 5 * 60);
+  assert.equal(oldDailyAfter.price, 91200, 'Later expired hourly row (23:55) updates daily close_price chronologically');
+  assert.equal(oldDailyAfter.close_ts, oldDay + 23 * 3600 + 55 * 60);
+  assert.equal(oldDailyAfter.high_price, 99000, 'expiredHourly rollup must preserve existing daily high_price=99000');
+  assert.equal(oldDailyAfter.low_price, 83000, 'expiredHourly rollup must preserve existing daily low_price=83000');
+  assert.ok(oldDailyAfter.samples >= 10, 'expiredHourly rollup must never reduce daily samples');
+  assert.equal(
+    db.prepare("SELECT COUNT(*) AS c FROM price_history_hourly WHERE asset_id='usd' AND bucket_ts >= ? AND bucket_ts < ?").get(oldDay, oldDay + 86400).c,
+    0,
+    'Verified expired hourly rows should be removed after daily persistence confirmation'
+  );
+});
+
 test('worker-modules (Fix F): history bundle persistence enforces DO-first consistency on 500, exception, 409 stale rejection, and recovery', async () => {
   __resetWorkerStateForTests();
   const { buildAndPersistServerHistoryBundle } = await import('../src/worker/market/history.js');

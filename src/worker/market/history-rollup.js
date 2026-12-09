@@ -355,7 +355,7 @@ export function mergeWithExistingSummary(agg, prev, opts = {}) {
     // هرگز صرفاً از روی تعداد نمونه و پوشش مرزهای زمانی، بازمحاسبه کامل استنتاج نکن:
     // یک دسته دیرهنگام/ناقص می‌تواند هر دو مرز زمانی را بپوشاند و نمونه برابر یا بیشتری داشته باشد اما اکسترمم میانی را نداشته باشد.
     // جایگزینی مستقیم highPrice/lowPrice/samples فقط با تأیید صریح بازمحاسبه کامل روی بازه حذف‌نشده (verifiedFullRecompute) مجاز است.
-    if (verifiedFullRecompute && normAgg.openTs > MIN_VALID_TS) {
+    if (verifiedFullRecompute && normAgg.openTs > MIN_VALID_TS && normAgg.openTs <= normAgg.closeTs) {
       merged = {
         ...normAgg,
         openPrice: normAgg.openPrice,
@@ -399,7 +399,13 @@ export function mergeWithExistingSummary(agg, prev, opts = {}) {
     // خلاصه قدیمی بدون open_ts / close_ts (!hasPrevTs):
     // صرفاً بزرگ‌تر یا مساوی بودن تعداد samples نشانه بازمحاسبه کامل نیست (دسته دیرهنگام/ناقص هم می‌تواند samples >= prev.samples داشته باشد).
     // تنها زمانی قیمت بسته و برچسب زمانی را جایگزین می‌کنیم که فراخواننده صراحتاً بازمحاسبه کامل روی بازه حذف‌نشده (verifiedFullRecompute: true) را تأیید کرده باشد.
-    if (verifiedFullRecompute && hasAggTs && normAgg.samples >= prev.samples) {
+    if (
+      verifiedFullRecompute &&
+      hasAggTs &&
+      normAgg.openTs > MIN_VALID_TS &&
+      normAgg.openTs <= normAgg.closeTs &&
+      normAgg.samples >= prev.samples
+    ) {
       merged = {
         ...normAgg,
         openTs: normAgg.openTs,
@@ -607,14 +613,12 @@ async function rollupRecentRawWindow(db, startTs, endTs, useSrcCol, updatedAt, u
   let cursorTs = getHourBucketTs(startTs);
   let rolledHourly = 0;
   const touchedDays = new Set();
-  // فقط ساعت‌هایی که تمام تیک‌های آن‌ها در پنجره حذف‌نشده (>= rawCutoffTs) قرار دارند، بازمحاسبه کامل واقعی محسوب می‌شوند
+  // فقط ساعت‌هایی که تمام تیک‌های آن‌ها در پنجره حذف‌نشده (>= rawCutoffTs) قرار دارند، بازمحاسبه کامل واقعی ساعتی محسوب می‌شوند.
+  // برای خلاصه روزانه، چون rebuildDailyFromHourlyForDays از جدول ساعتی می‌خواند و ممکن است پنجره اخیر از میانه روز شروع شود یا برخی ساعت‌ها در جدول ساعتی ناقص باشند،
+  // بازمحاسبه کامل روزانه صادر نمی‌شود و Merge محافظه‌کارانه اعمال می‌گردد.
   const hourlyMergeOpts =
     rawCutoffTs > MIN_VALID_TS
       ? { isBucketVerifiedFull: (agg) => Number(agg?.bucketTs || 0) >= rawCutoffTs }
-      : {};
-  const dailyMergeOpts =
-    rawCutoffTs > MIN_VALID_TS
-      ? { isBucketVerifiedFull: (agg) => Number(agg?.dayTs || 0) >= rawCutoffTs }
       : {};
 
   for (let page = 0; page < 20 && cursorTs < endTs; page++) {
@@ -660,7 +664,7 @@ async function rollupRecentRawWindow(db, startTs, endTs, useSrcCol, updatedAt, u
 
   let rolledDaily = 0;
   if (touchedDays.size > 0) {
-    const dailyRes = await rebuildDailyFromHourlyForDays(db, touchedDays, updatedAt, useTsCols, dailyMergeOpts);
+    const dailyRes = await rebuildDailyFromHourlyForDays(db, touchedDays, updatedAt, useTsCols);
     rolledDaily = dailyRes.rolledDaily;
   }
   return { rolledHourly, rolledDaily };
