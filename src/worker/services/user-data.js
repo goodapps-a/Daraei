@@ -2,7 +2,7 @@
 import { cleanEmail, isEmail, cleanData, validateTransactions } from '../../shared/security/index.js';
 import { nowS, rand, randInt, HttpError } from '../http.js';
 import { ensureLegacyAlertSchema } from '../db/migrations.js';
-import { hasPricesKv, invalidateAdminStatsCache, setActiveAlertsHint } from './settings.js';
+import { hasPricesKv, invalidateAdminStatsCache, setActiveAlertsHint, recordKvPut } from './settings.js';
 import {
   canInheritLegacyAdminRoot,
   getResolvedPrimaryAdminEmail,
@@ -588,6 +588,7 @@ export async function transferUserAssetsSafely(env, opts = {}) {
   if (hasPricesKv(env)) {
     try {
       await env.PRICES_KV.put(backupKey, backupJson, { expirationTtl: 60 * 60 * 24 * 30 });
+      recordKvPut('backup');
     } catch {}
   }
 

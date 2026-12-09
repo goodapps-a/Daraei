@@ -3160,6 +3160,11 @@ test('worker-modules (Fix B): KV write budget prevents redundant writes for unch
     await runCron(env);
     assert.equal(counts.kvPuts, 3, 'Initial cold Cron should write prices, sparks, and history bundle once each');
     const m1 = getKvMetrics();
+    assert.equal(m1.scope, 'isolate_local');
+    assert.equal(m1.persistent, false);
+    assert.equal(m1.resetsOnColdStart, true);
+    assert.equal(m1.globalDailyUsageTracked, false);
+    assert.ok(m1.startedAt > 0);
     assert.equal(m1.puts.pricesSnapshot, 1);
     assert.equal(m1.puts.sparksSnapshot, 1);
     assert.equal(m1.puts.historyBundle, 1);
@@ -3248,6 +3253,133 @@ test('worker-modules (Fix B): KV write budget prevents redundant writes for unch
     const existingSparksSnap = JSON.parse(kvMap.get('sparks:snapshot:v1'));
     const skippedSparks = await writeSparksKvSnapshot(env, existingSparksSnap, true);
     assert.equal(skippedSparks, false, 'Unchanged sparks snapshot must skip KV write even after cold start');
+  } finally {
+    Date.now = origDateNow;
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('worker-modules (Fix B follow-up): static unchanged data does not rewrite KV after 30 minutes when DO is active, refreshes bundle before 24h TTL, and exposes honest isolate-local metrics', async () => {
+  __resetWorkerStateForTests();
+  const { getKvMetrics, resetKvMetrics } = await import('../src/worker.js');
+  const { writePricesKvSnapshot, writeSparksKvSnapshot } = await import('../src/worker/market/snapshots.js');
+  const { writeHistoryBundleKv } = await import('../src/worker/market/history.js');
+
+  const schemaSql = fs.readFileSync(path.join(rootDir, 'schema.sql'), 'utf8');
+  const dbRaw = new DatabaseSync(':memory:');
+  dbRaw.exec(schemaSql);
+  const { env, counts, kvMap } = createStage4InstrumentedEnv(dbRaw);
+
+  const origDateNow = Date.now;
+  let fakeNowMs = Math.floor(Date.now() / 1000) * 1000;
+  let sourceUpdatedMs = fakeNowMs;
+  Date.now = () => fakeNowMs;
+
+  let liveUsd = 91000;
+  let liveUsdt = 91200;
+  let liveBtc = 95000;
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (input) => {
+    const u = String(input);
+    const srcSec = Math.floor(sourceUpdatedMs / 1000);
+    const iso = new Date(sourceUpdatedMs).toISOString();
+    if (u.includes('nerkhara.com/api/v1/latest')) {
+      return new Response(JSON.stringify({
+        stale: false,
+        generated_utc: iso,
+        items: [
+          { id: 'usd', price: liveUsd, unit: 'IRT', updated_utc: iso },
+          { id: 'usdt', price: liveUsdt, unit: 'IRT', updated_utc: iso }
+        ]
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (u === 'https://api.kucoin.com/api/v1/market/allTickers') {
+      return new Response(JSON.stringify({
+        data: { time: sourceUpdatedMs, ticker: [{ symbol: 'BTC-USDT', last: String(liveBtc), changeRate: '0.01', volValue: '500000' }] }
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (u.startsWith('https://api.kucoin.com/api/v1/market/candles?')) {
+      return new Response(JSON.stringify({
+        data: [
+          [String(srcSec - 7200), String(liveBtc - 50), String(liveBtc - 20)],
+          [String(srcSec - 3600), String(liveBtc - 20), String(liveBtc)]
+        ]
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (u.startsWith('https://api.wallex.ir/v1/udf/history?')) {
+      return new Response(JSON.stringify({
+        s: 'ok',
+        t: [srcSec - 1200, srcSec - 900, srcSec - 600],
+        c: [liveUsdt - 40, liveUsdt - 20, liveUsdt]
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    return new Response('{}', { status: 404 });
+  };
+
+  try {
+    // 1. Cold start initial Cron writes all 3 KV entries
+    resetKvMetrics();
+    counts.reset();
+    await runCron(env);
+    assert.equal(counts.kvPuts, 3);
+    const mInit = getKvMetrics();
+    assert.equal(mInit.scope, 'isolate_local');
+    assert.equal(mInit.persistent, false);
+    assert.equal(mInit.resetsOnColdStart, true);
+    assert.equal(mInit.globalDailyUsageTracked, false);
+
+    // 2. Advance +35 minutes (+2100s > old 1800s TTL) with completely unchanged upstream prices & cold start -> 0 KV puts!
+    fakeNowMs += 2100 * 1000;
+    __resetWorkerStateForTests();
+    counts.reset();
+    await runCron(env);
+    assert.equal(counts.kvPuts, 0, 'Unchanged data after 35 minutes must NOT rewrite prices, sparks, or historyBundle to KV when DO is active');
+    const m35 = getKvMetrics();
+    assert.equal(m35.puts.total, 0, 'Isolate-local metrics must reflect 0 puts after cold start');
+    assert.ok(m35.skipped.unchanged >= 2, 'Expected both pricesSnapshot and historyBundle unchanged skips');
+
+    // Direct unchanged sparks snapshot write after 35 minutes must also be skipped when DO is active
+    const savedSparks = JSON.parse(kvMap.get('sparks:snapshot:v1'));
+    const sparksWrite35 = await writeSparksKvSnapshot(env, savedSparks, true);
+    assert.equal(sparksWrite35, false, 'Unchanged sparks snapshot after 35 minutes must skip KV write when DO is active');
+
+    // 3. Advance to +2 hours (+7200s total) with identical unchanged bundle/prices/sparks & cold start -> STILL 0 KV puts!
+    fakeNowMs += 5100 * 1000;
+    __resetWorkerStateForTests();
+    counts.reset();
+    const savedPrices = JSON.parse(kvMap.get('prices:snapshot:v1'));
+    const savedBundle = JSON.parse(kvMap.get('charts:bundle:v1'));
+    assert.equal(await writePricesKvSnapshot(env, savedPrices, true), false, 'Unchanged prices must skip KV at +2h with DO');
+    assert.equal(await writeSparksKvSnapshot(env, savedSparks, true), false, 'Unchanged sparks must skip KV at +2h with DO');
+    const bundleAt2h = await writeHistoryBundleKv(env, savedBundle, true);
+    assert.equal(bundleAt2h.written, false, 'Unchanged historyBundle must skip KV at +2h with DO');
+    assert.equal(bundleAt2h.skipped, 'unchanged');
+    assert.equal(counts.kvPuts, 0);
+
+    // 4. Advance to +6h + 5m (+21900s total) with identical unchanged data & cold start ->
+    //    historyBundle refreshes (6h keepalive well before 24h KV expirationTtl), while non-expiring prices & sparks stay 0 puts!
+    fakeNowMs += 14700 * 1000;
+    __resetWorkerStateForTests();
+    counts.reset();
+    assert.equal(await writePricesKvSnapshot(env, savedPrices, true), false, 'Non-expiring unchanged prices still skip KV at +6h5m with DO');
+    assert.equal(await writeSparksKvSnapshot(env, savedSparks, true), false, 'Non-expiring unchanged sparks still skip KV at +6h5m with DO');
+    const bundleAt6h = await writeHistoryBundleKv(env, savedBundle, true);
+    assert.equal(bundleAt6h.written, true, 'historyBundle must refresh at +6h5m so its 24h KV expirationTtl never lapses');
+    assert.equal(counts.kvPuts, 1);
+    assert.equal(getKvMetrics().puts.historyBundle, 1);
+    assert.equal(getKvMetrics().puts.pricesSnapshot, 0);
+    assert.equal(getKvMetrics().puts.sparksSnapshot, 0);
+
+    // 5. Real price change right after static period -> immediately updates prices, sparks, and bundle in KV (no staleness!)
+    fakeNowMs += 900 * 1000;
+    sourceUpdatedMs = fakeNowMs;
+    liveUsd = 92800;
+    liveUsdt = 93000;
+    liveBtc = 97500;
+    __resetWorkerStateForTests();
+    counts.reset();
+    await runCron(env);
+    assert.equal(counts.kvPuts, 3, 'Real price change after static period must update prices, sparks, and historyBundle in KV');
   } finally {
     Date.now = origDateNow;
     globalThis.fetch = origFetch;
@@ -3642,7 +3774,8 @@ test('worker-modules (Fix D): hourly and daily rollups determine open/close stri
   );
   assert.equal(equalRepeat.changed, false, 'Re-merging identical equal-timestamp update is idempotent');
 
-  // 6. Legacy summary WITHOUT openTs/closeTs (openTs=0, closeTs=0): partial delayed point must NOT clobber closePrice
+  // 6. Legacy summary WITHOUT openTs/closeTs (openTs=0, closeTs=0):
+  //    NEVER blindly overwrite closePrice on equal OR greater samples unless verifiedFullRecompute: true!
   const legacyPrev = {
     assetId: 'usd',
     bucketTs: h10,
@@ -3653,8 +3786,9 @@ test('worker-modules (Fix D): hourly and daily rollups determine open/close stri
     closePrice: 91800,
     openTs: 0,
     closeTs: 0,
-    samples: 12
+    samples: 2
   };
+  // 6a. Fewer samples partial delayed point -> preserve closePrice
   const partialOnLegacy = mergeWithExistingSummary(
     {
       assetId: 'usd',
@@ -3671,9 +3805,77 @@ test('worker-modules (Fix D): hourly and daily rollups determine open/close stri
     legacyPrev
   );
   assert.equal(partialOnLegacy.closePrice, 91800, 'Partial batch on legacy summary without timestamps must preserve existing closePrice');
+  assert.equal(partialOnLegacy.openPrice, 90000);
   assert.equal(partialOnLegacy.lowPrice, 88500);
+  assert.equal(partialOnLegacy.closeTs, 0, 'Must not fabricate/attach partial closeTs to unknown legacy closePrice');
 
-  // Full recompute (>= samples) on legacy summary upgrades it with timestamps cleanly
+  // 6b. EQUAL samples delayed batch (e.g. 2 earlier delayed ticks vs 2 legacy ticks) -> MUST still preserve closePrice!
+  const equalSamplesOnLegacy = mergeWithExistingSummary(
+    {
+      assetId: 'usd',
+      bucketTs: h10,
+      src: 'nerkhara',
+      openPrice: 88200,
+      highPrice: 88600,
+      lowPrice: 88200,
+      closePrice: 88600,
+      openTs: h10 + 4 * 60,
+      closeTs: h10 + 8 * 60,
+      samples: 2
+    },
+    legacyPrev
+  );
+  assert.equal(equalSamplesOnLegacy.closePrice, 91800, 'Equal-samples unverified batch must NOT overwrite legacy closePrice');
+  assert.equal(equalSamplesOnLegacy.openPrice, 90000);
+  assert.equal(equalSamplesOnLegacy.lowPrice, 88200);
+  assert.equal(equalSamplesOnLegacy.closeTs, 0);
+
+  // 6c. GREATER samples incomplete delayed batch (e.g. 4 earlier delayed ticks vs 2 legacy ticks) -> MUST still preserve closePrice!
+  const greaterSamplesOnLegacy = mergeWithExistingSummary(
+    {
+      assetId: 'usd',
+      bucketTs: h10,
+      src: 'nerkhara',
+      openPrice: 87900,
+      highPrice: 92600,
+      lowPrice: 87900,
+      closePrice: 88900,
+      openTs: h10 + 2 * 60,
+      closeTs: h10 + 15 * 60,
+      samples: 4
+    },
+    legacyPrev
+  );
+  assert.equal(greaterSamplesOnLegacy.closePrice, 91800, 'Greater-samples unverified delayed batch must NOT overwrite legacy closePrice');
+  assert.equal(greaterSamplesOnLegacy.openPrice, 90000);
+  assert.equal(greaterSamplesOnLegacy.highPrice, 92600);
+  assert.equal(greaterSamplesOnLegacy.lowPrice, 87900);
+  assert.equal(greaterSamplesOnLegacy.closeTs, 0);
+  assert.equal(greaterSamplesOnLegacy.samples, 4);
+
+  // 6d. Timestamped prev + timestamp-less incoming agg (even with greater samples) -> MUST preserve prev closePrice & closeTs!
+  const untimestampedOnTimestamped = mergeWithExistingSummary(
+    {
+      assetId: 'usd',
+      bucketTs: h10,
+      src: 'nerkhara',
+      openPrice: 87000,
+      highPrice: 93000,
+      lowPrice: 87000,
+      closePrice: 87500,
+      openTs: 0,
+      closeTs: 0,
+      samples: 10
+    },
+    existingSummary
+  );
+  assert.equal(untimestampedOnTimestamped.closePrice, 92000, 'Timestamp-less batch must never overwrite timestamped closePrice');
+  assert.equal(untimestampedOnTimestamped.closeTs, h10 + 50 * 60);
+  assert.equal(untimestampedOnTimestamped.openPrice, 90000);
+  assert.equal(untimestampedOnTimestamped.highPrice, 93000);
+  assert.equal(untimestampedOnTimestamped.lowPrice, 87000);
+
+  // 6e. Truly verified full recompute ({ verifiedFullRecompute: true } + valid timestamps + samples >= prev.samples) upgrades legacy summary cleanly
   const fullOnLegacy = mergeWithExistingSummary(
     {
       assetId: 'usd',
@@ -3685,9 +3887,10 @@ test('worker-modules (Fix D): hourly and daily rollups determine open/close stri
       closePrice: 92100,
       openTs: h10 + 5 * 60,
       closeTs: h10 + 55 * 60,
-      samples: 12
+      samples: 2
     },
-    legacyPrev
+    legacyPrev,
+    { verifiedFullRecompute: true }
   );
   assert.equal(fullOnLegacy.closePrice, 92100);
   assert.equal(fullOnLegacy.openTs, h10 + 5 * 60);
@@ -3752,6 +3955,44 @@ test('worker-modules (Fix D): hourly and daily rollups determine open/close stri
   assert.equal(directDaily[0].openPrice, 89000);
   assert.equal(directDaily[0].closePrice, 94800);
   assert.equal(directDaily[0].closeTs, h22 + 3000);
+
+  // 8. End-to-end D1 legacy safety:
+  //    8a. Expired legacy hourly row (open_ts=0, close_ts=0, samples=2, close=93500) + 3 delayed earlier raw ticks (>7d old)
+  //        -> D1 expired rollup must NOT overwrite legacy closePrice (93500) even though delayed batch has samples=3 > 2!
+  const hLegacyOld = dayTs + 8 * 3600;
+  db.prepare(
+    'INSERT INTO price_history_hourly (asset_id, bucket_ts, price, open_price, high_price, low_price, samples, src, updated_at, open_ts, close_ts) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0)'
+  ).run('eur', hLegacyOld, 93500, 92800, 93700, 92600, 2, 'nerkhara', now - 100);
+  db.prepare('INSERT INTO price_history_v2 (asset_id, t, price, src) VALUES (?, ?, ?, ?)').run('eur', hLegacyOld + 2 * 60, 91000, 'nerkhara');
+  db.prepare('INSERT INTO price_history_v2 (asset_id, t, price, src) VALUES (?, ?, ?, ?)').run('eur', hLegacyOld + 6 * 60, 91200, 'nerkhara');
+  db.prepare('INSERT INTO price_history_v2 (asset_id, t, price, src) VALUES (?, ?, ?, ?)').run('eur', hLegacyOld + 10 * 60, 91400, 'nerkhara');
+
+  const rLegacyOld = await rollupAndPrunePriceHistory(env, { nowSec: now });
+  assert.equal(rLegacyOld.ok, true);
+  assert.equal(rLegacyOld.deletedRaw, 3);
+  const eurOldRow = db.prepare("SELECT price, open_price, low_price, high_price, open_ts, close_ts, samples FROM price_history_hourly WHERE asset_id='eur' AND bucket_ts=?").get(hLegacyOld);
+  assert.equal(eurOldRow.price, 93500, 'Expired legacy hourly closePrice must be preserved when delayed batch has greater samples');
+  assert.equal(eurOldRow.open_price, 92800);
+  assert.equal(eurOldRow.low_price, 91000);
+  assert.equal(eurOldRow.close_ts, 0);
+
+  //    8b. Unpruned recent hour bucket (>= rawCutoffTs) with a legacy row (open_ts=0, close_ts=0, samples=2):
+  //        rollupRecentRawWindow has 100% of raw ticks intact, so verifiedFullRecompute upgrades it with real timestamps!
+  const recentHour = Math.floor((now - 2 * 3600) / 3600) * 3600;
+  db.prepare(
+    'INSERT INTO price_history_hourly (asset_id, bucket_ts, price, open_price, high_price, low_price, samples, src, updated_at, open_ts, close_ts) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0)'
+  ).run('eur', recentHour, 94000, 93800, 94100, 93700, 2, 'nerkhara', now - 100);
+  db.prepare('INSERT INTO price_history_v2 (asset_id, t, price, src) VALUES (?, ?, ?, ?)').run('eur', recentHour + 5 * 60, 93800, 'nerkhara');
+  db.prepare('INSERT INTO price_history_v2 (asset_id, t, price, src) VALUES (?, ?, ?, ?)').run('eur', recentHour + 25 * 60, 94000, 'nerkhara');
+  db.prepare('INSERT INTO price_history_v2 (asset_id, t, price, src) VALUES (?, ?, ?, ?)').run('eur', recentHour + 50 * 60, 94600, 'nerkhara');
+
+  const rRecentUpgrade = await rollupAndPrunePriceHistory(env, { nowSec: now });
+  assert.equal(rRecentUpgrade.ok, true);
+  const eurRecentRow = db.prepare("SELECT price, open_price, high_price, low_price, open_ts, close_ts, samples FROM price_history_hourly WHERE asset_id='eur' AND bucket_ts=?").get(recentHour);
+  assert.equal(eurRecentRow.price, 94600, 'Unpruned recent bucket verified full recompute must upgrade legacy closePrice');
+  assert.equal(eurRecentRow.open_ts, recentHour + 5 * 60);
+  assert.equal(eurRecentRow.close_ts, recentHour + 50 * 60);
+  assert.equal(eurRecentRow.samples, 3);
 });
 
 test('worker-modules (Fix F): history bundle persistence enforces DO-first consistency on 500, exception, 409 stale rejection, and recovery', async () => {

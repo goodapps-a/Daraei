@@ -302,7 +302,7 @@ async function fetchExistingDailyMap(db, dayRanges, useTsCols = true) {
   return map;
 }
 
-export function mergeWithExistingSummary(agg, prev) {
+export function mergeWithExistingSummary(agg, prev, opts = {}) {
   const aggOpenTs = Math.floor(Number(agg?.openTs || 0));
   const aggCloseTs = Math.floor(Number(agg?.closeTs || 0));
   const normAgg = {
@@ -318,6 +318,7 @@ export function mergeWithExistingSummary(agg, prev) {
   const prevCloseTs = Math.floor(Number(prev.closeTs || 0));
   const hasPrevTs = prevCloseTs > MIN_VALID_TS;
   const hasAggTs = normAgg.closeTs > MIN_VALID_TS;
+  const verifiedFullRecompute = Boolean(opts && opts.verifiedFullRecompute === true);
   let merged;
 
   if (hasPrevTs && hasAggTs) {
@@ -383,15 +384,28 @@ export function mergeWithExistingSummary(agg, prev) {
         samples: disjoint ? prev.samples + normAgg.samples : Math.max(prev.samples, normAgg.samples)
       };
     }
+  } else if (hasPrevTs && !hasAggTs) {
+    // خلاصه قبلی برچسب زمانی معتبر دارد ولی ورودی فاقد برچسب زمانی است:
+    // هرگز قیمت باز/بسته یا زمان‌های معتبر قبلی را بازنویسی نکن؛ فقط سقف و کف را ایمن گسترش بده.
+    merged = {
+      ...normAgg,
+      openPrice: prev.openPrice > 0 ? prev.openPrice : normAgg.openPrice,
+      highPrice: Math.max(prev.highPrice > 0 ? prev.highPrice : normAgg.highPrice, normAgg.highPrice),
+      lowPrice: prev.lowPrice > 0 ? Math.min(prev.lowPrice, normAgg.lowPrice) : normAgg.lowPrice,
+      closePrice: prev.closePrice > 0 ? prev.closePrice : normAgg.closePrice,
+      openTs: prevOpenTs > MIN_VALID_TS ? prevOpenTs : 0,
+      closeTs: prevCloseTs,
+      samples: Math.max(prev.samples, normAgg.samples)
+    };
   } else {
-    // سازگاری پس‌رو با خلاصه‌های قدیمی بدون open_ts / close_ts:
-    // اگر بسته جدید کامل‌تر یا برابر با تعداد نمونه قبلی باشد خلاصه را با برچسب زمانی ارتقا می‌دهیم؛
-    // در غیر این صورت (بسته جزئی/دیرهنگام روی خلاصه قدیمی‌تر) قیمت بسته قبلی حفظ می‌شود و بازنویسی کور انجام نمی‌گیرد.
-    if (normAgg.samples >= prev.samples) {
+    // خلاصه قدیمی بدون open_ts / close_ts (!hasPrevTs):
+    // صرفاً بزرگ‌تر یا مساوی بودن تعداد samples نشانه بازمحاسبه کامل نیست (دسته دیرهنگام/ناقص هم می‌تواند samples >= prev.samples داشته باشد).
+    // تنها زمانی قیمت بسته و برچسب زمانی را جایگزین می‌کنیم که فراخواننده صراحتاً بازمحاسبه کامل روی بازه حذف‌نشده (verifiedFullRecompute: true) را تأیید کرده باشد.
+    if (verifiedFullRecompute && hasAggTs && normAgg.samples >= prev.samples) {
       merged = {
         ...normAgg,
-        openTs: normAgg.openTs || (prevOpenTs > MIN_VALID_TS ? prevOpenTs : 0),
-        closeTs: normAgg.closeTs || (prevCloseTs > MIN_VALID_TS ? prevCloseTs : 0)
+        openTs: normAgg.openTs,
+        closeTs: normAgg.closeTs
       };
     } else {
       merged = {
@@ -401,8 +415,8 @@ export function mergeWithExistingSummary(agg, prev) {
         lowPrice: prev.lowPrice > 0 ? Math.min(prev.lowPrice, normAgg.lowPrice) : normAgg.lowPrice,
         closePrice: prev.closePrice > 0 ? prev.closePrice : normAgg.closePrice,
         openTs: prevOpenTs > MIN_VALID_TS ? prevOpenTs : 0,
-        closeTs: prevCloseTs > MIN_VALID_TS ? prevCloseTs : 0,
-        samples: prev.samples
+        closeTs: 0,
+        samples: Math.max(prev.samples, normAgg.samples)
       };
     }
   }
@@ -418,14 +432,16 @@ export function mergeWithExistingSummary(agg, prev) {
   return { ...merged, changed };
 }
 
-async function upsertHourlyAggregates(db, aggregates, updatedAt, useTsCols = true) {
+async function upsertHourlyAggregates(db, aggregates, updatedAt, useTsCols = true, opts = {}) {
   if (!aggregates.length) return 0;
   const uniqueBuckets = [...new Set(aggregates.map((a) => a.bucketTs))].sort((a, b) => a - b);
   const bucketRanges = buildContiguousRanges(uniqueBuckets, HOUR_SEC);
   const existingMap = await fetchExistingHourlyMap(db, bucketRanges, useTsCols);
+  const isVerifiedFull = typeof opts.isBucketVerifiedFull === 'function' ? opts.isBucketVerifiedFull : null;
   const stmts = [];
   for (const agg of aggregates) {
-    const next = mergeWithExistingSummary(agg, existingMap.get(agg.key));
+    const verifiedFullRecompute = Boolean(opts.verifiedFullRecompute === true || (isVerifiedFull && isVerifiedFull(agg)));
+    const next = mergeWithExistingSummary(agg, existingMap.get(agg.key), { verifiedFullRecompute });
     if (!next.changed) continue;
     if (useTsCols) {
       stmts.push(
@@ -490,7 +506,7 @@ async function upsertHourlyAggregates(db, aggregates, updatedAt, useTsCols = tru
   return stmts.length;
 }
 
-async function rebuildDailyFromHourlyForDays(db, daySet, updatedAt, useTsCols = true) {
+async function rebuildDailyFromHourlyForDays(db, daySet, updatedAt, useTsCols = true, opts = {}) {
   const uniqueDays = [...daySet].filter((d) => Number.isFinite(d) && d > MIN_VALID_TS).sort((a, b) => a - b);
   if (!uniqueDays.length) return { rolledDaily: 0, dayRanges: [] };
   const dayRanges = buildContiguousRanges(uniqueDays, DAY_SEC);
@@ -501,9 +517,11 @@ async function rebuildDailyFromHourlyForDays(db, daySet, updatedAt, useTsCols = 
 
   const dailyAggs = aggregateHourlyRowsToDaily(dayHourlyRows);
   const existingDailyMap = await fetchExistingDailyMap(db, dayRanges, useTsCols);
+  const isVerifiedFull = typeof opts.isBucketVerifiedFull === 'function' ? opts.isBucketVerifiedFull : null;
   const stmts = [];
   for (const agg of dailyAggs) {
-    const next = mergeWithExistingSummary(agg, existingDailyMap.get(agg.key));
+    const verifiedFullRecompute = Boolean(opts.verifiedFullRecompute === true || (isVerifiedFull && isVerifiedFull(agg)));
+    const next = mergeWithExistingSummary(agg, existingDailyMap.get(agg.key), { verifiedFullRecompute });
     if (!next.changed) continue;
     if (useTsCols) {
       stmts.push(
@@ -584,13 +602,22 @@ async function fetchRawTicksInRanges(db, hourRanges, useSrcCol) {
   return rows;
 }
 
-async function rollupRecentRawWindow(db, startTs, endTs, useSrcCol, updatedAt, useTsCols = true) {
+async function rollupRecentRawWindow(db, startTs, endTs, useSrcCol, updatedAt, useTsCols = true, rawCutoffTs = 0) {
   if (!(endTs > startTs)) return { rolledHourly: 0, rolledDaily: 0 };
   const cols = useSrcCol ? 'asset_id, t, price, src' : 'asset_id, t, price';
   const pageLimit = 2000;
   let cursorTs = getHourBucketTs(startTs);
   let rolledHourly = 0;
   const touchedDays = new Set();
+  // فقط ساعت‌هایی که تمام تیک‌های آن‌ها در پنجره حذف‌نشده (>= rawCutoffTs) قرار دارند، بازمحاسبه کامل واقعی محسوب می‌شوند
+  const hourlyMergeOpts =
+    rawCutoffTs > MIN_VALID_TS
+      ? { isBucketVerifiedFull: (agg) => Number(agg?.bucketTs || 0) >= rawCutoffTs }
+      : {};
+  const dailyMergeOpts =
+    rawCutoffTs > MIN_VALID_TS
+      ? { isBucketVerifiedFull: (agg) => Number(agg?.dayTs || 0) >= rawCutoffTs }
+      : {};
 
   for (let page = 0; page < 20 && cursorTs < endTs; page++) {
     const res = await db
@@ -611,7 +638,7 @@ async function rollupRecentRawWindow(db, startTs, endTs, useSrcCol, updatedAt, u
         const singleHourEnd = firstHour + HOUR_SEC;
         const fullHourRows = await fetchRawTicksInRanges(db, [[firstHour, singleHourEnd]], useSrcCol);
         const hourAggs = aggregateRawTicksToHourly(fullHourRows);
-        rolledHourly += await upsertHourlyAggregates(db, hourAggs, updatedAt, useTsCols);
+        rolledHourly += await upsertHourlyAggregates(db, hourAggs, updatedAt, useTsCols, hourlyMergeOpts);
         for (const a of hourAggs) touchedDays.add(getDayBucketTs(a.bucketTs));
         cursorTs = singleHourEnd;
         continue;
@@ -625,7 +652,7 @@ async function rollupRecentRawWindow(db, startTs, endTs, useSrcCol, updatedAt, u
     }
     if (validTicks.length) {
       const hourAggs = aggregateRawTicksToHourly(validTicks);
-      rolledHourly += await upsertHourlyAggregates(db, hourAggs, updatedAt, useTsCols);
+      rolledHourly += await upsertHourlyAggregates(db, hourAggs, updatedAt, useTsCols, hourlyMergeOpts);
       for (const a of hourAggs) touchedDays.add(getDayBucketTs(a.bucketTs));
     }
 
@@ -635,7 +662,7 @@ async function rollupRecentRawWindow(db, startTs, endTs, useSrcCol, updatedAt, u
 
   let rolledDaily = 0;
   if (touchedDays.size > 0) {
-    const dailyRes = await rebuildDailyFromHourlyForDays(db, touchedDays, updatedAt, useTsCols);
+    const dailyRes = await rebuildDailyFromHourlyForDays(db, touchedDays, updatedAt, useTsCols, dailyMergeOpts);
     rolledDaily = dailyRes.rolledDaily;
   }
   return { rolledHourly, rolledDaily };
@@ -702,7 +729,7 @@ export async function rollupAndPrunePriceHistory(env, opts = {}) {
   // ۱. تبدیل پنجره فعال اخیر (پیش از انقضا) تا خلاصه‌های ساعتی و روزانه همیشه به‌روز باشند
   try {
     const recentStartTs = Math.max(rawCutoffTs, nowSec - recentHours * HOUR_SEC);
-    const recentRes = await rollupRecentRawWindow(env.DB, recentStartTs, nowSec + 60, useSrcCol, nowSec, useTsCols);
+    const recentRes = await rollupRecentRawWindow(env.DB, recentStartTs, nowSec + 60, useSrcCol, nowSec, useTsCols, rawCutoffTs);
     result.rolledHourly += recentRes.rolledHourly;
     result.rolledDaily += recentRes.rolledDaily;
   } catch (err) {

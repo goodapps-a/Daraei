@@ -44,7 +44,9 @@ function createEmptyKvMetrics() {
   };
 }
 
+// شمارنده‌های محلی فقط برای همین Isolate از زمان شروع (با Cold Start صفر می‌شوند و مجموع کل Cloudflare را نشان نمی‌دهند)
 let kvMetrics = createEmptyKvMetrics();
+let kvMetricsStartedAt = nowS();
 
 export function recordKvPut(category = 'other') {
   kvMetrics.puts.total += 1;
@@ -70,6 +72,11 @@ export function recordKvSkip(category = 'other', reason = 'throttled') {
 
 export function getKvMetrics() {
   return {
+    scope: 'isolate_local',
+    persistent: false,
+    resetsOnColdStart: true,
+    globalDailyUsageTracked: false,
+    startedAt: kvMetricsStartedAt,
     puts: { ...kvMetrics.puts },
     deletes: { ...kvMetrics.deletes },
     skipped: {
@@ -85,6 +92,7 @@ export function getKvMetrics() {
 
 export function resetKvMetrics() {
   kvMetrics = createEmptyKvMetrics();
+  kvMetricsStartedAt = nowS();
 }
 
 export const kvGet = async (env, k) =>

@@ -66,10 +66,14 @@ const BUNDLE_MULTIDAY_TTL_S = 1800;
 const BUNDLE_MULTIDAY_BUILD_INTERVAL_S = 900;
 export const BUNDLE_KV_MIN_INTERVAL_WITH_DO_S = 600;
 export const BUNDLE_KV_MIN_INTERVAL_NO_DO_S = 240;
+export const BUNDLE_KV_EXPIRATION_TTL_S = 86400;
 export const BUNDLE_KV_UNCHANGED_TTL_S = 1800;
+export const BUNDLE_KV_UNCHANGED_TTL_WITH_DO_S = 21600;
 export const SHARED_HIST_KV_INTRADAY_INTERVAL_WITH_DO_S = 900;
 export const SHARED_HIST_KV_MULTIDAY_INTERVAL_WITH_DO_S = 3600;
+export const SHARED_HIST_KV_EXPIRATION_TTL_S = 86400;
 export const SHARED_HIST_KV_UNCHANGED_TTL_S = 3600;
+export const SHARED_HIST_KV_UNCHANGED_TTL_WITH_DO_S = 21600;
 
 export function clearHistoryCaches() {
   dailyArchiveMemCache.clear();
@@ -136,23 +140,25 @@ export async function readHistoryBundleKv(env, minCacheVersion = getIsolateCache
   return null;
 }
 
-async function writeHistoryBundleKv(env, bundle, forceWrite = false, allowDbFallback = false) {
+export async function writeHistoryBundleKv(env, bundle, forceWrite = false, allowDbFallback = false) {
   const normalized = normalizeHistoryBundleMeta(bundle);
   if (!normalized.bundleId) return { ok: false, written: false, reason: 'invalid_bundle' };
   const now = Math.max(nowS(), Math.floor(Number(normalized.checkedAt || normalized.updatedAt || 0)));
   if (hasPricesKv(env) && lastBundleKvWriteTime === 0) {
     await readHistoryBundleKv(env);
   }
+  const useCoordinator = hasPriceCoordinator(env);
+  const unchangedTtl = useCoordinator ? BUNDLE_KV_UNCHANGED_TTL_WITH_DO_S : BUNDLE_KV_UNCHANGED_TTL_S;
   if (
     lastBundleKvWriteTime > 0 &&
     normalized.sig &&
     normalized.sig === lastBundleKvSig &&
-    now - lastBundleKvWriteTime < BUNDLE_KV_UNCHANGED_TTL_S
+    now - lastBundleKvWriteTime < unchangedTtl
   ) {
     recordKvSkip('historyBundle', 'unchanged');
     return { ok: true, written: false, skipped: 'unchanged' };
   }
-  const minInterval = hasPriceCoordinator(env) ? BUNDLE_KV_MIN_INTERVAL_WITH_DO_S : BUNDLE_KV_MIN_INTERVAL_NO_DO_S;
+  const minInterval = useCoordinator ? BUNDLE_KV_MIN_INTERVAL_WITH_DO_S : BUNDLE_KV_MIN_INTERVAL_NO_DO_S;
   if (!forceWrite && lastBundleKvWriteTime > 0 && now - lastBundleKvWriteTime < minInterval) {
     recordKvSkip('historyBundle', 'throttled');
     return { ok: true, written: false, skipped: 'throttled' };
@@ -161,7 +167,9 @@ async function writeHistoryBundleKv(env, bundle, forceWrite = false, allowDbFall
   const payloadToStore = { ...normalized, cacheVersion, kvWrittenAt: now };
   if (hasPricesKv(env)) {
     try {
-      await env.PRICES_KV.put(HISTORY_BUNDLE_KEY, JSON.stringify(payloadToStore), { expirationTtl: 21600 });
+      await env.PRICES_KV.put(HISTORY_BUNDLE_KEY, JSON.stringify(payloadToStore), {
+        expirationTtl: BUNDLE_KV_EXPIRATION_TTL_S
+      });
       recordKvPut('historyBundle');
       lastBundleKvWriteTime = now;
       lastBundleKvSig = normalized.sig;
@@ -253,8 +261,9 @@ export async function writeSharedHistoryCacheKv(env, id, range, payload, nowSec 
       ? (withDo ? SHARED_HIST_KV_INTRADAY_INTERVAL_WITH_DO_S : 600)
       : (withDo ? SHARED_HIST_KV_MULTIDAY_INTERVAL_WITH_DO_S : 1800);
 
+  const unchangedTtl = withDo ? SHARED_HIST_KV_UNCHANGED_TTL_WITH_DO_S : SHARED_HIST_KV_UNCHANGED_TTL_S;
   if (prevAt > 0) {
-    if (prevSig && prevSig === sig && nowSec - prevAt < SHARED_HIST_KV_UNCHANGED_TTL_S) {
+    if (prevSig && prevSig === sig && nowSec - prevAt < unchangedTtl) {
       recordKvSkip('historyItem', 'unchanged');
       return false;
     }
@@ -270,7 +279,7 @@ export async function writeSharedHistoryCacheKv(env, id, range, payload, nowSec 
   const record = { at: nowSec, sig, cacheVersion, payload };
   if (hasPricesKv(env)) {
     try {
-      await env.PRICES_KV.put(key, JSON.stringify(record), { expirationTtl: 21600 });
+      await env.PRICES_KV.put(key, JSON.stringify(record), { expirationTtl: SHARED_HIST_KV_EXPIRATION_TTL_S });
       recordKvPut('historyItem');
       setBoundedMapEntry(sharedKvWriteMeta, key, { at: nowSec, sig }, 400);
       return true;
@@ -476,6 +485,7 @@ export async function saveUsdtHistoryCache(env, cacheKey, payload, now) {
   if (hasPricesKv(env)) {
     try {
       await env.PRICES_KV.put(cacheKey, JSON.stringify(payload), { expirationTtl: 21600 });
+      recordKvPut('legacyUsdtHistory');
       return;
     } catch {}
   }

@@ -45,6 +45,9 @@ export const PRICES_KV_MIN_INTERVAL_NO_DO_S = 280;
 export const SPARKS_KV_MIN_INTERVAL_WITH_DO_S = 280;
 export const SPARKS_KV_MIN_INTERVAL_NO_DO_S = 280;
 export const SNAPSHOT_KV_UNCHANGED_TTL_S = 1800;
+// وقتی DO فعال است، نسخه ۵ دقیقه‌ای همیشه در DO به‌روز است و کلیدهای prices/sparks در KV منقضی نمی‌شوند؛
+// بنابراین داده کاملاً بدون تغییر نیازی به بازنویسی هر ۳۰ دقیقه ندارد (حداکثر یک همگام‌سازی روزانه در سکون کامل).
+export const SNAPSHOT_KV_UNCHANGED_TTL_WITH_DO_S = 86400;
 
 let inMemoryPrices = null;
 let inMemoryPricesTime = 0;
@@ -299,13 +302,15 @@ export async function writePricesKvSnapshot(env, data, forceWrite = false) {
     await readPricesKvSnapshot(env);
   }
 
-  // جلوگیری از نوشتن تکراری Snapshot بدون تغییر در KV (حتی پس از راه‌اندازی مجدد Isolate) مگر پس از گذشت ۳۰ دقیقه
-  if (lastKvWriteTime > 0 && sig && sig === lastKvSnapshotSig && refNow - lastKvWriteTime < SNAPSHOT_KV_UNCHANGED_TTL_S) {
+  // جلوگیری از نوشتن تکراری Snapshot بدون تغییر در KV (حتی پس از راه‌اندازی مجدد Isolate)
+  const useCoordinator = hasPriceCoordinator(env);
+  const unchangedTtl = useCoordinator ? SNAPSHOT_KV_UNCHANGED_TTL_WITH_DO_S : SNAPSHOT_KV_UNCHANGED_TTL_S;
+  if (lastKvWriteTime > 0 && sig && sig === lastKvSnapshotSig && refNow - lastKvWriteTime < unchangedTtl) {
     recordKvSkip('pricesSnapshot', 'unchanged');
     return false;
   }
-  // کنترل دفعات نوشتن در KV برای رعایت سقف پلن رایگان Cloudflare: وقتی DO فعال است، DO نسخه ۵ دقیقه‌ای را نگه می‌دارد و KV هر ۱۵ دقیقه همگام می‌شود
-  const minInterval = hasPriceCoordinator(env) ? PRICES_KV_MIN_INTERVAL_WITH_DO_S : PRICES_KV_MIN_INTERVAL_NO_DO_S;
+  // کنترل دفعات نوشتن در KV: وقتی DO فعال است، DO نسخه ۵ دقیقه‌ای را نگه می‌دارد و KV در صورت تغییر هر ۱۵ دقیقه همگام می‌شود
+  const minInterval = useCoordinator ? PRICES_KV_MIN_INTERVAL_WITH_DO_S : PRICES_KV_MIN_INTERVAL_NO_DO_S;
   if (!forceWrite && lastKvWriteTime > 0 && refNow - lastKvWriteTime < minInterval) {
     recordKvSkip('pricesSnapshot', 'throttled');
     return false;
@@ -397,11 +402,13 @@ export async function writeSparksKvSnapshot(env, data, forceWrite = false) {
     await readSparksKvSnapshot(env);
   }
 
-  if (lastSparksKvWriteTime > 0 && sig && sig === lastSparksKvSig && refNow - lastSparksKvWriteTime < SNAPSHOT_KV_UNCHANGED_TTL_S) {
+  const useCoordinator = hasPriceCoordinator(env);
+  const unchangedTtl = useCoordinator ? SNAPSHOT_KV_UNCHANGED_TTL_WITH_DO_S : SNAPSHOT_KV_UNCHANGED_TTL_S;
+  if (lastSparksKvWriteTime > 0 && sig && sig === lastSparksKvSig && refNow - lastSparksKvWriteTime < unchangedTtl) {
     recordKvSkip('sparksSnapshot', 'unchanged');
     return false;
   }
-  const minInterval = hasPriceCoordinator(env) ? SPARKS_KV_MIN_INTERVAL_WITH_DO_S : SPARKS_KV_MIN_INTERVAL_NO_DO_S;
+  const minInterval = useCoordinator ? SPARKS_KV_MIN_INTERVAL_WITH_DO_S : SPARKS_KV_MIN_INTERVAL_NO_DO_S;
   if (!forceWrite && lastSparksKvWriteTime > 0 && refNow - lastSparksKvWriteTime < minInterval) {
     recordKvSkip('sparksSnapshot', 'throttled');
     return false;
