@@ -3995,6 +3995,190 @@ test('worker-modules (Fix D): hourly and daily rollups determine open/close stri
   assert.equal(eurRecentRow.samples, 3);
 });
 
+test('worker-modules (Fix D follow-up): never infers fullRecompute from boundaries/samples; preserves existing high/low/samples on incomplete batches and propagates to daily', async () => {
+  __resetWorkerStateForTests();
+  const { mergeWithExistingSummary } = await import('../src/worker/market/history-rollup.js');
+
+  const dayTs = Math.floor(1775200000 / 86400) * 86400;
+  const h10 = dayTs + 10 * 3600;
+  const h18 = dayTs + 18 * 3600;
+
+  // 1. Timestamped previous summary with 2 samples and extreme high (98500) & low (84500),
+  //    plus incoming incomplete batch with 3 samples covering BOTH earlier openTs and later closeTs
+  //    but missing both existing interior extremes (incoming range only 89000..91500).
+  const prevTimestamped = {
+    assetId: 'usd',
+    bucketTs: h10,
+    src: 'nerkhara',
+    openPrice: 98500,
+    highPrice: 98500,
+    lowPrice: 84500,
+    closePrice: 84500,
+    openTs: h10 + 15 * 60,
+    closeTs: h10 + 45 * 60,
+    samples: 2
+  };
+  const widerIncompleteBatch = {
+    assetId: 'usd',
+    bucketTs: h10,
+    src: 'nerkhara',
+    openPrice: 89000,
+    highPrice: 91500,
+    lowPrice: 89000,
+    closePrice: 91500,
+    openTs: h10 + 5 * 60,
+    closeTs: h10 + 55 * 60,
+    samples: 3
+  };
+  const mergedUnverified = mergeWithExistingSummary(widerIncompleteBatch, prevTimestamped);
+  assert.equal(mergedUnverified.openPrice, 89000, 'Earlier openTs updates openPrice chronologically');
+  assert.equal(mergedUnverified.openTs, h10 + 5 * 60);
+  assert.equal(mergedUnverified.closePrice, 91500, 'Later closeTs updates closePrice chronologically');
+  assert.equal(mergedUnverified.closeTs, h10 + 55 * 60);
+  assert.equal(mergedUnverified.highPrice, 98500, 'Existing higher highPrice MUST be preserved when not verifiedFullRecompute');
+  assert.equal(mergedUnverified.lowPrice, 84500, 'Existing lower lowPrice MUST be preserved when not verifiedFullRecompute');
+  assert.equal(mergedUnverified.samples, 3, 'Sample count must never be reduced below existing samples');
+
+  // 2. Existing highPrice greater than incoming highPrice (with higher existing samples too -> never reduced)
+  const prevHighSamples = {
+    assetId: 'usd',
+    bucketTs: h10,
+    src: 'nerkhara',
+    openPrice: 90000,
+    highPrice: 99000,
+    lowPrice: 88000,
+    closePrice: 91000,
+    openTs: h10 + 10 * 60,
+    closeTs: h10 + 40 * 60,
+    samples: 6
+  };
+  const lowerHighBatch = mergeWithExistingSummary(
+    {
+      assetId: 'usd',
+      bucketTs: h10,
+      src: 'nerkhara',
+      openPrice: 89500,
+      highPrice: 92000,
+      lowPrice: 89000,
+      closePrice: 92000,
+      openTs: h10 + 5 * 60,
+      closeTs: h10 + 50 * 60,
+      samples: 4
+    },
+    prevHighSamples
+  );
+  assert.equal(lowerHighBatch.highPrice, 99000, 'Existing highPrice > incoming highPrice must be preserved');
+  assert.equal(lowerHighBatch.lowPrice, 88000, 'Existing lowPrice < incoming lowPrice must be preserved');
+  assert.equal(lowerHighBatch.samples, 6, 'Existing sample count must not be reduced');
+
+  // 3. Delayed older point updates openPrice without corrupting closePrice or extremes
+  const delayedEarlier = mergeWithExistingSummary(
+    {
+      assetId: 'usd',
+      bucketTs: h10,
+      src: 'nerkhara',
+      openPrice: 87200,
+      highPrice: 87200,
+      lowPrice: 87200,
+      closePrice: 87200,
+      openTs: h10 + 2 * 60,
+      closeTs: h10 + 2 * 60,
+      samples: 1
+    },
+    prevTimestamped
+  );
+  assert.equal(delayedEarlier.openPrice, 87200, 'Delayed older point must update openPrice');
+  assert.equal(delayedEarlier.openTs, h10 + 2 * 60);
+  assert.equal(delayedEarlier.closePrice, 84500, 'Delayed older point must NOT corrupt existing newer closePrice');
+  assert.equal(delayedEarlier.closeTs, h10 + 45 * 60);
+  assert.equal(delayedEarlier.highPrice, 98500);
+  assert.equal(delayedEarlier.lowPrice, 84500);
+
+  // 4. Genuinely verified full recomputation ({ verifiedFullRecompute: true }) IS allowed to replace old high/low/samples
+  const verifiedReplace = mergeWithExistingSummary(widerIncompleteBatch, prevTimestamped, {
+    verifiedFullRecompute: true
+  });
+  assert.equal(verifiedReplace.openPrice, 89000);
+  assert.equal(verifiedReplace.highPrice, 91500, 'Verified full recompute is allowed to replace stale/corrected highPrice');
+  assert.equal(verifiedReplace.lowPrice, 89000, 'Verified full recompute is allowed to replace stale/corrected lowPrice');
+  assert.equal(verifiedReplace.closePrice, 91500);
+  assert.equal(verifiedReplace.samples, 3);
+
+  // 5. End-to-end D1 expired-raw rollup + hourly-to-daily propagation:
+  //    Step A: Expired hour h10 initially has 2 ticks with high=98500 (10:15) and low=84500 (10:45), plus h18 close=93000.
+  //            Rollup builds hourly & daily summaries and prunes the 3 raw ticks.
+  const schemaSql = fs.readFileSync(path.join(rootDir, 'schema.sql'), 'utf8');
+  const db = new DatabaseSync(':memory:');
+  db.exec(schemaSql);
+  const { env } = createStage4InstrumentedEnv(db);
+  await ensureDatabaseMigrations(env, { force: true });
+
+  const now = dayTs + 10 * 86400; // dayTs is 10 days old (>7d raw cutoff)
+  db.prepare('INSERT INTO price_history_v2 (asset_id, t, price, src) VALUES (?, ?, ?, ?)').run('usd', h10 + 15 * 60, 98500, 'nerkhara');
+  db.prepare('INSERT INTO price_history_v2 (asset_id, t, price, src) VALUES (?, ?, ?, ?)').run('usd', h10 + 45 * 60, 84500, 'nerkhara');
+  db.prepare('INSERT INTO price_history_v2 (asset_id, t, price, src) VALUES (?, ?, ?, ?)').run('usd', h18 + 30 * 60, 93000, 'nerkhara');
+
+  const r1 = await rollupAndPrunePriceHistory(env, { nowSec: now });
+  assert.equal(r1.ok, true);
+  assert.equal(r1.deletedRaw, 3);
+
+  //    Step B: Delayed 3-tick batch arrives for expired h10 covering BOTH earlier (10:05) and later (10:55) boundaries
+  //            with 3 samples (> prev 2 samples) and narrower prices (89000, 90500, 91500).
+  //            Because the earlier ticks were already pruned, expired-raw rollup MUST preserve high=98500 & low=84500
+  //            in BOTH price_history_hourly AND price_history_daily!
+  db.prepare('INSERT INTO price_history_v2 (asset_id, t, price, src) VALUES (?, ?, ?, ?)').run('usd', h10 + 5 * 60, 89000, 'nerkhara');
+  db.prepare('INSERT INTO price_history_v2 (asset_id, t, price, src) VALUES (?, ?, ?, ?)').run('usd', h10 + 25 * 60, 90500, 'nerkhara');
+  db.prepare('INSERT INTO price_history_v2 (asset_id, t, price, src) VALUES (?, ?, ?, ?)').run('usd', h10 + 55 * 60, 91500, 'nerkhara');
+
+  const r2 = await rollupAndPrunePriceHistory(env, { nowSec: now });
+  assert.equal(r2.ok, true);
+  assert.equal(r2.deletedRaw, 3);
+
+  const h10After = db
+    .prepare("SELECT price, open_price, high_price, low_price, open_ts, close_ts, samples FROM price_history_hourly WHERE asset_id='usd' AND bucket_ts=?")
+    .get(h10);
+  assert.equal(h10After.open_price, 89000);
+  assert.equal(h10After.open_ts, h10 + 5 * 60);
+  assert.equal(h10After.price, 91500);
+  assert.equal(h10After.close_ts, h10 + 55 * 60);
+  assert.equal(h10After.high_price, 98500, 'D1 expired hourly rollup must preserve previous high_price=98500');
+  assert.equal(h10After.low_price, 84500, 'D1 expired hourly rollup must preserve previous low_price=84500');
+  assert.ok(h10After.samples >= 3);
+
+  const dailyAfter = db
+    .prepare("SELECT price, open_price, high_price, low_price, open_ts, close_ts FROM price_history_daily WHERE asset_id='usd' AND day_ts=?")
+    .get(dayTs);
+  assert.equal(dailyAfter.open_price, 89000, 'Daily open_price must reflect earlier h10 open (10:05)');
+  assert.equal(dailyAfter.price, 93000, 'Daily close_price must preserve later h18 close (18:30)');
+  assert.equal(dailyAfter.high_price, 98500, 'Preserved hourly high_price=98500 must propagate into price_history_daily');
+  assert.equal(dailyAfter.low_price, 84500, 'Preserved hourly low_price=84500 must propagate into price_history_daily');
+
+  // 6. End-to-end D1 unpruned recent bucket verified full recomputation:
+  //    In the recent retained window (>= rawCutoffTs), correcting an erroneous raw spike replaces old high_price cleanly.
+  const recentHour = Math.floor((now - 3 * 3600) / 3600) * 3600;
+  db.prepare('INSERT INTO price_history_v2 (asset_id, t, price, src) VALUES (?, ?, ?, ?)').run('usd', recentHour + 5 * 60, 91000, 'nerkhara');
+  db.prepare('INSERT INTO price_history_v2 (asset_id, t, price, src) VALUES (?, ?, ?, ?)').run('usd', recentHour + 25 * 60, 199000, 'nerkhara');
+  db.prepare('INSERT INTO price_history_v2 (asset_id, t, price, src) VALUES (?, ?, ?, ?)').run('usd', recentHour + 50 * 60, 91800, 'nerkhara');
+  const rRecent1 = await rollupAndPrunePriceHistory(env, { nowSec: now });
+  assert.equal(rRecent1.ok, true);
+  assert.equal(
+    db.prepare("SELECT high_price FROM price_history_hourly WHERE asset_id='usd' AND bucket_ts=?").get(recentHour).high_price,
+    199000
+  );
+
+  // Correct the bad spike in retained raw table and re-run rollupRecentRawWindow
+  db.prepare("UPDATE price_history_v2 SET price=91400 WHERE asset_id='usd' AND t=?").run(recentHour + 25 * 60);
+  const rRecent2 = await rollupAndPrunePriceHistory(env, { nowSec: now });
+  assert.equal(rRecent2.ok, true);
+  const recentFixed = db
+    .prepare("SELECT open_price, high_price, low_price, price, samples FROM price_history_hourly WHERE asset_id='usd' AND bucket_ts=?")
+    .get(recentHour);
+  assert.equal(recentFixed.high_price, 91800, 'Verified full recompute on unpruned recent bucket must replace corrected high_price');
+  assert.equal(recentFixed.low_price, 91000);
+  assert.equal(recentFixed.price, 91800);
+  assert.equal(recentFixed.samples, 3);
+});
+
 test('worker-modules (Fix F): history bundle persistence enforces DO-first consistency on 500, exception, 409 stale rejection, and recovery', async () => {
   __resetWorkerStateForTests();
   const { buildAndPersistServerHistoryBundle } = await import('../src/worker/market/history.js');

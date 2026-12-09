@@ -352,20 +352,18 @@ export function mergeWithExistingSummary(agg, prev, opts = {}) {
       openTs = prevOpenTs > MIN_VALID_TS ? prevOpenTs : 0;
     }
 
-    const fullRecompute =
-      normAgg.samples >= prev.samples &&
-      (prevOpenTs <= MIN_VALID_TS || (normAgg.openTs > MIN_VALID_TS && normAgg.openTs <= prevOpenTs)) &&
-      normAgg.closeTs >= prevCloseTs;
-
-    if (fullRecompute) {
+    // هرگز صرفاً از روی تعداد نمونه و پوشش مرزهای زمانی، بازمحاسبه کامل استنتاج نکن:
+    // یک دسته دیرهنگام/ناقص می‌تواند هر دو مرز زمانی را بپوشاند و نمونه برابر یا بیشتری داشته باشد اما اکسترمم میانی را نداشته باشد.
+    // جایگزینی مستقیم highPrice/lowPrice/samples فقط با تأیید صریح بازمحاسبه کامل روی بازه حذف‌نشده (verifiedFullRecompute) مجاز است.
+    if (verifiedFullRecompute && normAgg.openTs > MIN_VALID_TS) {
       merged = {
         ...normAgg,
-        openPrice,
-        openTs,
+        openPrice: normAgg.openPrice,
+        openTs: normAgg.openTs,
         highPrice: normAgg.highPrice,
         lowPrice: normAgg.lowPrice,
-        closePrice,
-        closeTs,
+        closePrice: normAgg.closePrice,
+        closeTs: normAgg.closeTs,
         samples: normAgg.samples
       };
     } else {
