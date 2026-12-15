@@ -583,12 +583,39 @@ test('ui-e2e: interactive Vanilla JS frontend journeys execute end-to-end in hea
       'Buy modal open'
     );
 
-    // Select USD asset option, enter qty=100, buyPrice=250000, submit
-    await cdp.eval(() => {
+    // Select USD asset option via full asset sheet, test interactive Jalali calendar, Use Current Price, and built-in keypad
+    const buyV2Check = await cdp.eval(() => {
       const pickerBtn = document.getElementById('assetPickerBtn') as HTMLElement | null;
+      const assetSheet = document.getElementById('buyAssetSheet') as HTMLElement | null;
       pickerBtn?.click();
+      const assetSheetOpened = Boolean(assetSheet && !assetSheet.hidden);
       const usdOpt = document.querySelector('#assetPickerList [data-pick-asset="usd"]') as HTMLElement | null;
       usdOpt?.click();
+      const assetSheetClosed = Boolean(assetSheet && assetSheet.hidden);
+
+      // Test interactive Jalali calendar sheet
+      const dateTrigger = document.getElementById('buyDateTrigger') as HTMLElement | null;
+      const calSheet = document.getElementById('buyCalendarSheet') as HTMLElement | null;
+      dateTrigger?.click();
+      const calOpened = Boolean(calSheet && !calSheet.hidden && document.querySelectorAll('#calDaysGrid [data-cal-day]').length >= 29);
+      const day10 = document.querySelector('#calDaysGrid [data-cal-day="10"]') as HTMLElement | null;
+      day10?.click();
+      const calClosedAfterPick = Boolean(calSheet && calSheet.hidden);
+      const pickedDisplay = document.getElementById('buyDateDisplay')?.textContent?.trim() || '';
+      dateTrigger?.click();
+      (document.getElementById('calTodayBtn') as HTMLElement | null)?.click();
+
+      // Test Use Current Price button & built-in keypad
+      (document.getElementById('priceNow') as HTMLElement | null)?.click();
+      const currentPriceApplied = (document.getElementById('buyPrice') as HTMLInputElement).value;
+      const qtyCard = document.querySelector('#buyForm [data-buy-card="qty"]') as HTMLElement | null;
+      qtyCard?.click();
+      (document.querySelector('#buyKeypad [data-buy-key="2"]') as HTMLElement | null)?.click();
+      (document.querySelector('#buyKeypad [data-buy-key="5"]') as HTMLElement | null)?.click();
+      const keypadQty = (document.getElementById('buyQty') as HTMLInputElement).value;
+      const totalPaidLive = document.getElementById('buyTotalPaid')?.textContent?.trim() || '';
+
+      // Set final test values qty=100, buyPrice=250000 and submit
       const qtyInp = document.getElementById('buyQty') as HTMLInputElement;
       const priceInp = document.getElementById('buyPrice') as HTMLInputElement;
       qtyInp.value = '100';
@@ -596,7 +623,25 @@ test('ui-e2e: interactive Vanilla JS frontend journeys execute end-to-end in hea
       priceInp.value = '250000';
       priceInp.dispatchEvent(new Event('input', { bubbles: true }));
       (document.getElementById('buySubmit') as HTMLElement | null)?.click();
+      return {
+        assetSheetOpened,
+        assetSheetClosed,
+        calOpened,
+        calClosedAfterPick,
+        pickedDisplay,
+        currentPriceApplied,
+        keypadQty,
+        totalPaidLive
+      };
     });
+    assert.equal(buyV2Check.assetSheetOpened, true, 'Clicking asset selector must open full asset list sheet');
+    assert.equal(buyV2Check.assetSheetClosed, true, 'Selecting asset must close asset list sheet');
+    assert.equal(buyV2Check.calOpened, true, 'Clicking date card must open interactive Jalali calendar');
+    assert.equal(buyV2Check.calClosedAfterPick, true, 'Picking a Jalali calendar day must close calendar sheet');
+    assert.ok(buyV2Check.pickedDisplay.includes('۱۰'), `Expected picked Jalali day ۱۰, got: ${buyV2Check.pickedDisplay}`);
+    assert.equal(buyV2Check.currentPriceApplied, '293,210', 'Use Current Price button must fill USD live price');
+    assert.equal(buyV2Check.keypadQty, '25', 'Built-in numeric keypad must write into active amount field');
+    assert.ok(buyV2Check.totalPaidLive.includes('7,330,250'), `Expected live Amount Paid for 25 * 293,210, got: ${buyV2Check.totalPaidLive}`);
 
     await cdp.waitFor(
       `() => !document.getElementById('modalBackdrop')?.classList.contains('open') && document.querySelectorAll('#holdings .holding').length === 1`,

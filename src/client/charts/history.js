@@ -170,23 +170,9 @@ function getCanonicalSparkSeries(id, requestedRange = '1D', allowHolidayFallback
   const matches = entryRange === requestedRange || (allowHolidayFallback && requestedRange === '1D' && entryRange === '1W');
   if (!matches) return null;
   const a = typeof asset === 'function' ? asset(id) : null;
-  const isDom = entry.s === 'd1_intraday' || Boolean(a && a.id !== 'usdt' && a.cat !== 'crypto');
   const valid = validateClientHistory(entry.p, entryRange, a, { precomputedSpark: true });
   if (valid.length < 2) return null;
-  const lastPtTs = Number(valid[valid.length - 1]?.[0] || 0);
-  const meta = {
-    source: entry.s || 'server-sparks-snapshot',
-    chartSource: entry.u || normalizeClientSourceTag(entry.s) || null,
-    priceSource: a?.source || entry.u || entry.s || null,
-    lastDataAt: lastPtTs > 1500000000 ? lastPtTs : null,
-    resolution: isDom ? (entryRange === '1W' ? '6h' : '5m') : (id === 'usdt' ? '15m' : '30m'),
-    dataStatus: isDom
-      ? (isClientTehranMarketOpen() && !isStale(a) ? 'live' : 'published')
-      : (a?.stale ? 'published' : 'live'),
-    isDomestic: isDom,
-    currency: isDom || id === 'usdt' ? (a?.currency || 'IRT') : 'USDT',
-    isPrecomputedSpark: true
-  };
+  const meta = buildCanonicalSparkMeta(id, { ...entry, r: entryRange, p: valid }, a);
   return { range: entryRange, points: valid, meta };
 }
 let detailChartInFlight = 0;
@@ -275,6 +261,10 @@ function drawDetail(){
   const chartColor=rangePct>=0?'#16865b':'#d84b55';
   const isDailyTooltip = range === '1M' || range === '1Y' || range === '3Y' || (isDomestic && range !== '1D' && range !== '1H');
   paintChart(box,pts,chartColor,(n,dec)=>quote(a,n,dec),{isDaily:isDailyTooltip,range,isDomestic});
+  const canonicalSparkRange = (typeof serverSparksMap !== 'undefined' && serverSparksMap && serverSparksMap[detailState.id]?.r === '1W') ? '1W' : '1D';
+  if (range === '1D' || range === canonicalSparkRange) {
+    renderSparkFromPoints(detailState.id, detailState.points, range, false, detailState.meta || null);
+  }
   if(hdrChange){
     hdrChange.innerHTML=`${fmtPctSign(rangePct)} <bdi dir="rtl">(${escapeHtml(RANGE_LABEL[range]||range)})</bdi>`;
     hdrChange.className='change '+(rangePct>=0?'up':'down');
@@ -318,6 +308,18 @@ async function getHistory(id,range='1D'){
         currency:j.currency||null
       };
       histories.set(key,{at:Date.now(),points,meta});
+      if (range === '1D') {
+        if (typeof serverSparksMap !== 'undefined') {
+          if (!serverSparksMap || typeof serverSparksMap !== 'object') serverSparksMap = {};
+          serverSparksMap[id] = {
+            r: '1D',
+            s: meta.source || 'history',
+            u: meta.chartSource || undefined,
+            p: points
+          };
+        }
+        renderSparkFromPoints(id, points, '1D', false, meta);
+      }
       const curA=asset(id);
       if(curA&&!(curA.price>0)){
         const lastPt=points.at(-1),firstPt=points[0];
@@ -399,13 +401,7 @@ function applyServerSparks(sparksMap, opts = {}) {
     if (!id || !entry || !Array.isArray(entry.p) || entry.p.length < 2) continue;
     if (onlyMissing && sparkSvgCache.has(id)) continue;
     const usedRange = entry.r || '1D';
-    const isDom = entry.s === 'd1_intraday' || Boolean(asset(id) && asset(id).id !== 'usdt' && asset(id).cat !== 'crypto');
-    const svg = renderSparkFromPoints(id, entry.p, usedRange, true, {
-      source: entry.s || 'server-sparks-snapshot',
-      chartSource: entry.u || null,
-      isDomestic: isDom,
-      isPrecomputedSpark: true
-    });
+    const svg = renderSparkFromPoints(id, entry.p, usedRange, true, buildCanonicalSparkMeta(id, entry));
     if (svg) built++;
   }
   if (!opts?.skipHydrate) hydrateSparks(!onlyMissing);
@@ -590,9 +586,7 @@ function hydrateSparks(forceUpdate = false){
     let svgTpl=sparkSvgCache.get(id)||'';
     if(!svgTpl&&serverSparksMap&&serverSparksMap[id]&&Array.isArray(serverSparksMap[id].p)&&serverSparksMap[id].p.length>=2){
       const entry=serverSparksMap[id];
-      const curA=asset(id);
-      const isDom=entry.s==='d1_intraday'||Boolean(curA&&curA.id!=='usdt'&&curA.cat!=='crypto');
-      svgTpl=renderSparkFromPoints(id,entry.p,entry.r||'1D',true,{source:entry.s||'server-sparks-snapshot',chartSource:entry.u||null,isDomestic:isDom,isPrecomputedSpark:true});
+      svgTpl=renderSparkFromPoints(id,entry.p,entry.r||'1D',true,buildCanonicalSparkMeta(id,entry));
     }
     if(svgTpl){
       if(forceUpdate||!el.querySelector('svg')||el.dataset.sparkState!=='ready'){

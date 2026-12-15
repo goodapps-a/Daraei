@@ -276,164 +276,20 @@
     padding: 0 8px !important;
   }
 
-  /* Mobile Modal: Add Buy & Edit Buy (Balanced proportions, generous asset list height, aligned fields) */
+  /* Mobile Modal: Buy V2 & Alert */
   .modal:has(#buyForm) {
-    padding: 16px 14px 14px !important;
-    max-height: min(90dvh, 760px) !important;
+    padding: 12px 13px 14px !important;
+    max-height: 95dvh !important;
     overflow-y: auto !important;
-    width: min(100%, 430px) !important;
+    width: min(100%, 420px) !important;
+  }
+  .modal:has(#buyForm) .modal-head {
+    margin-bottom: 10px !important;
   }
   .modal:has(#alertForm) {
     padding: 12px 14px 14px !important;
     max-height: 94dvh !important;
     width: min(100%, 420px) !important;
-  }
-  #buyForm .form-grid {
-    grid-template-columns: 1fr 1fr !important;
-    gap: 8px 10px !important;
-    align-items: start !important;
-  }
-  #buyForm .field.full,
-  #buyForm:not(:has(.edit-asset-badge)) .field.full {
-    grid-column: 1 / -1 !important;
-  }
-  #buyForm .asset-picker {
-    padding: 6px 8px !important;
-    border-radius: 14px !important;
-  }
-  #buyForm .asset-picker-search {
-    height: 36px !important;
-    font-size: 11.5px !important;
-    margin-bottom: 5px !important;
-    padding: 0 10px !important;
-    border-radius: 10px !important;
-  }
-  #buyForm #assetPickerList {
-    max-height: 155px !important;
-    gap: 4px !important;
-  }
-  #buyForm .asset-option {
-    padding: 6px 9px !important;
-    border-radius: 10px !important;
-  }
-  #buyForm .field {
-    display: flex !important;
-    flex-direction: column !important;
-    min-width: 0 !important;
-  }
-  #buyForm .field-label-row {
-    display: flex !important;
-    align-items: center !important;
-    justify-content: space-between !important;
-    height: 20px !important;
-    min-height: 20px !important;
-    margin-bottom: 4px !important;
-  }
-  #buyForm .field-label-row label {
-    font-size: 11px !important;
-    font-weight: 800 !important;
-    color: var(--ink) !important;
-    line-height: 1 !important;
-    margin: 0 !important;
-  }
-  #buyForm .field-label-row .link-btn {
-    font-size: 10px !important;
-    font-weight: 800 !important;
-    padding: 0 !important;
-    color: #0f2744 !important;
-    line-height: 1 !important;
-    text-decoration: none !important;
-  }
-  :root[data-theme=dark] #buyForm .field-label-row .link-btn {
-    color: #38bdf8 !important;
-  }
-  #buyForm .form-input,
-  #buyForm .form-select,
-  #buyForm .shamsi-date-wrap select {
-    height: 38px !important;
-    min-height: 38px !important;
-    max-height: 38px !important;
-    border-radius: 10px !important;
-    font-size: 12px !important;
-    border: 1px solid var(--line) !important;
-    background: var(--bg) !important;
-    color: var(--ink) !important;
-    box-sizing: border-box !important;
-    padding: 0 8px !important;
-  }
-  #buyForm .shamsi-date-wrap {
-    display: flex !important;
-    gap: 3px !important;
-    width: 100% !important;
-    height: 38px !important;
-    min-width: 0 !important;
-  }
-  #buyForm .date-select-day { flex: 1 !important; min-width: 0 !important; padding: 0 2px !important; text-align: center !important; }
-  #buyForm .date-select-month { flex: 1.5 !important; min-width: 0 !important; padding: 0 2px !important; text-align: center !important; }
-  #buyForm .date-select-year { flex: 1.3 !important; min-width: 0 !important; padding: 0 2px !important; text-align: center !important; }
-
-  #buyForm .input-with-button {
-    position: relative !important;
-    width: 100% !important;
-    height: 38px !important;
-  }
-  #buyForm .input-with-button input {
-    padding-left: 56px !important;
-  }
-  #buyForm .inner-cur-btn {
-    position: absolute !important;
-    left: 4px !important;
-    top: 50% !important;
-    transform: translateY(-50%) !important;
-    height: 26px !important;
-    font-size: 10px !important;
-    font-weight: 800 !important;
-    padding: 0 6px !important;
-    border-radius: 7px !important;
-    background: var(--paper) !important;
-    border: 1px solid var(--line) !important;
-    color: var(--ink) !important;
-  }
-  #buyForm .field-helper-row {
-    height: 16px !important;
-    min-height: 16px !important;
-    margin-top: 3px !important;
-    display: flex !important;
-    align-items: center !important;
-  }
-  #buyForm .field-helper-text {
-    font-size: 9.5px !important;
-    color: var(--muted) !important;
-    line-height: 1 !important;
-    white-space: nowrap !important;
-    overflow: hidden !important;
-    text-overflow: ellipsis !important;
-  }
-  .edit-asset-badge {
-    grid-column: 1 / -1 !important;
-    padding: 6px 10px !important;
-    margin-bottom: 4px !important;
-    border-radius: 11px !important;
-    gap: 8px !important;
-  }
-  .edit-asset-badge .asset-icon {
-    width: 26px !important;
-    height: 26px !important;
-    min-width: 26px !important;
-    max-width: 26px !important;
-    min-height: 26px !important;
-    max-height: 26px !important;
-  }
-  .edit-asset-badge .asset-icon img,
-  .edit-asset-badge .asset-icon svg {
-    width: 26px !important;
-    height: 26px !important;
-  }
-  .edit-asset-badge strong {
-    font-size: 12.5px !important;
-  }
-  .edit-asset-badge span {
-    font-size: 9.5px !important;
   }
   #alertForm .field label {
     font-size: 10px !important;
@@ -445,16 +301,6 @@
     font-size: 12px !important;
     border-radius: 8px !important;
     padding: 0 8px !important;
-  }
-  #buyForm .form-actions {
-    margin-top: 10px !important;
-    gap: 8px !important;
-  }
-  #buyForm .form-actions .btn {
-    min-height: 38px !important;
-    height: 38px !important;
-    font-size: 12px !important;
-    border-radius: 10px !important;
   }
   #alertForm .form-actions {
     margin-top: 8px !important;
@@ -472,9 +318,9 @@
     line-height: 1.3 !important;
   }
   #assetSearch {
-    height: 34px !important;
-    margin-bottom: 5px !important;
-    font-size: 11.5px !important;
+    height: 36px !important;
+    margin-bottom: 6px !important;
+    font-size: 12px !important;
   }
 }
 
@@ -601,88 +447,735 @@
     max-height: none !important;
   }
 
-  /* Desktop Buy Modal (both new and edit): Balanced, spacious, elegant proportions */
+  /* Desktop Buy Modal: Focused compact fintech sheet */
   .modal:has(#buyForm) {
-    width: 530px !important;
-    max-width: 530px !important;
-    max-height: min(88dvh, 720px) !important;
-    padding: 24px 26px !important;
+    width: 430px !important;
+    max-width: 430px !important;
+    max-height: min(92dvh, 760px) !important;
+    padding: 18px 18px 18px !important;
     border-radius: 24px !important;
   }
-  #buyForm #assetPickerList {
-    max-height: 220px !important;
-  }
-  #buyForm .field-label-row {
-    height: 22px !important;
-    min-height: 22px !important;
-    margin-bottom: 5px !important;
-  }
-  #buyForm .field-label-row label {
-    font-size: 12px !important;
-  }
-  #buyForm .field-label-row .link-btn {
-    font-size: 11px !important;
-  }
-  #buyForm .form-input,
-  #buyForm .form-select,
-  #buyForm .shamsi-date-wrap select {
-    height: 42px !important;
-    min-height: 42px !important;
-    max-height: 42px !important;
-    font-size: 13.5px !important;
-    border-radius: 12px !important;
-    padding: 0 10px !important;
-  }
-  #buyForm .shamsi-date-wrap {
-    height: 42px !important;
-  }
-  #buyForm .input-with-button {
-    height: 42px !important;
-  }
-  #buyForm .inner-cur-btn {
-    height: 28px !important;
-    font-size: 11px !important;
-    padding: 0 8px !important;
-  }
-  #buyForm .field-helper-row {
-    height: 18px !important;
-    min-height: 18px !important;
-  }
-  #buyForm .field-helper-text {
-    font-size: 10.5px !important;
-  }
-  #buyForm:has(.edit-asset-badge) .edit-asset-badge {
-    padding: 10px 14px !important;
-    border-radius: 14px !important;
-    margin-bottom: 16px !important;
-    background: var(--bg) !important;
-    border: 1px solid var(--line) !important;
-  }
-  #buyForm:has(.edit-asset-badge) .edit-asset-badge .asset-icon {
-    width: 30px !important;
-    height: 30px !important;
-    min-width: 30px !important;
-    max-width: 30px !important;
-  }
-  #buyForm:has(.edit-asset-badge) .edit-asset-badge strong {
-    font-size: 14px !important;
-  }
-  #buyForm:has(.edit-asset-badge) .form-grid {
-    grid-template-columns: 1fr 1fr !important;
-    gap: 16px 16px !important;
-  }
-  #buyForm:has(.edit-asset-badge) .input-with-button input {
-    padding-left: 64px !important;
-  }
-  #buyForm:has(.edit-asset-badge) .form-actions {
-    margin-top: 22px !important;
-    gap: 10px !important;
-  }
-  #buyForm:has(.edit-asset-badge) .form-actions .btn {
-    height: 42px !important;
-    font-size: 13px !important;
-    border-radius: 12px !important;
-  }
+}
+
+/* ================================================================ */
+/* Redesigned New Purchase Modal (.buy-v2) + Jalali Calendar Sheet  */
+/* ================================================================ */
+.modal:has(#buyForm) {
+  position: relative !important;
+  display: flex !important;
+  flex-direction: column !important;
+  overflow: hidden !important;
+  background: var(--paper) !important;
+}
+:root[data-theme=dark] .modal:has(#buyForm) {
+  background: #0b0c0f !important;
+  border: 1px solid rgba(255, 255, 255, 0.08) !important;
+}
+.modal:has(#buyForm) .modal-head {
+  flex: none !important;
+  margin-bottom: 10px !important;
+}
+.modal:has(#buyForm) #modalBody {
+  flex: 1 1 auto !important;
+  min-height: 0 !important;
+  overflow-y: auto !important;
+  position: static !important;
+}
+@media (max-height: 700px) {
+  .buy-v2 { gap: 7px; }
+  .buy-cards-stack { gap: 6px; }
+  .buy-card { padding: 9px 12px; }
+  .buy-key { height: 40px; min-height: 40px; font-size: 17px; }
+  .buy-save-btn { height: 44px; min-height: 44px; }
+}
+.buy-v2 {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.buy-cards-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.buy-card {
+  width: 100%;
+  box-sizing: border-box;
+  border-radius: 16px;
+  padding: 11px 14px;
+  background: #f1f5f9;
+  border: 1.5px solid rgba(15, 23, 42, 0.08);
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+  text-align: right;
+  font-family: inherit;
+  color: var(--ink);
+}
+:root[data-theme=dark] .buy-card {
+  background: #1b1c20;
+  border-color: rgba(255, 255, 255, 0.06);
+}
+.buy-card.is-active {
+  border-color: rgba(15, 23, 42, 0.34);
+  background: #ffffff;
+}
+:root[data-theme=dark] .buy-card.is-active {
+  border-color: rgba(255, 255, 255, 0.24);
+  background: #1f2126;
+}
+.buy-card-label {
+  display: block;
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--muted);
+  margin: 0 0 3px;
+  line-height: 1.3;
+}
+.buy-amount-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  cursor: text;
+}
+.buy-amount-main {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.buy-big-input {
+  width: 100%;
+  border: 0 !important;
+  outline: none !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  padding: 0 !important;
+  margin: 0 !important;
+  height: auto !important;
+  min-height: 28px !important;
+  font-size: 21px !important;
+  font-weight: 800 !important;
+  line-height: 1.25 !important;
+  color: var(--ink) !important;
+  font-variant-numeric: tabular-nums;
+  direction: ltr !important;
+  unicode-bidi: plaintext;
+  text-align: right !important;
+  caret-color: var(--primary);
+}
+.buy-big-input::placeholder {
+  color: var(--ink);
+  opacity: 0.72;
+}
+.buy-asset-btn {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 40px;
+  padding: 6px 10px;
+  border-radius: 12px;
+  border: 1px solid rgba(15, 23, 42, 0.09);
+  background: rgba(15, 23, 42, 0.04);
+  color: var(--ink);
+  font-family: inherit;
+  cursor: pointer;
+  transition: background-color 0.15s ease, transform 0.12s ease;
+}
+:root[data-theme=dark] .buy-asset-btn {
+  border-color: rgba(255, 255, 255, 0.09);
+  background: rgba(255, 255, 255, 0.04);
+}
+.buy-asset-btn:hover:not(.is-locked) {
+  background: rgba(15, 23, 42, 0.08);
+}
+:root[data-theme=dark] .buy-asset-btn:hover:not(.is-locked) {
+  background: rgba(255, 255, 255, 0.09);
+}
+.buy-asset-btn:active:not(.is-locked) {
+  transform: scale(0.97);
+}
+.buy-asset-btn.is-locked {
+  cursor: default;
+}
+.buy-asset-icon-slot,
+.buy-asset-btn .asset-icon {
+  width: 26px !important;
+  height: 26px !important;
+  min-width: 26px !important;
+  max-width: 26px !important;
+  min-height: 26px !important;
+  max-height: 26px !important;
+  border-radius: 50% !important;
+  display: grid !important;
+  place-items: center !important;
+  overflow: hidden !important;
+  flex: none !important;
+}
+.buy-asset-btn .asset-icon img,
+.buy-asset-btn .asset-icon svg {
+  width: 26px !important;
+  height: 26px !important;
+  object-fit: cover !important;
+  border-radius: 50% !important;
+  display: block !important;
+}
+.buy-asset-code {
+  font-size: 14.5px;
+  font-weight: 800;
+  color: var(--ink);
+  max-width: 112px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.buy-chevron {
+  flex: none;
+  color: var(--muted);
+  opacity: 0.9;
+}
+
+.buy-date-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-height: 62px;
+  cursor: pointer;
+}
+.buy-date-card:hover {
+  border-color: rgba(15, 23, 42, 0.22);
+}
+:root[data-theme=dark] .buy-date-card:hover {
+  border-color: rgba(255, 255, 255, 0.16);
+}
+.buy-date-main {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  min-width: 0;
+}
+.buy-date-val {
+  font-size: 16px;
+  font-weight: 800;
+  color: var(--ink);
+  line-height: 1.35;
+}
+
+.buy-price-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  cursor: text;
+}
+.buy-price-top {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 10px;
+}
+.buy-price-main {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.buy-unit-btn {
+  flex: none;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-family: inherit;
+  font-size: 14px;
+  font-weight: 800;
+  padding: 5px 8px;
+  min-height: 32px;
+  border-radius: 8px;
+  cursor: pointer;
+  transition: color 0.14s ease, background-color 0.14s ease;
+}
+.buy-unit-btn:hover {
+  color: var(--ink);
+  background: rgba(15, 23, 42, 0.06);
+}
+:root[data-theme=dark] .buy-unit-btn:hover {
+  background: rgba(255, 255, 255, 0.07);
+}
+.buy-price-hint {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--muted);
+  margin-top: -3px;
+}
+.buy-current-box {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 14px;
+  border: 1px solid rgba(15, 23, 42, 0.2);
+  background: rgba(15, 23, 42, 0.02);
+}
+:root[data-theme=dark] .buy-current-box {
+  border-color: rgba(255, 255, 255, 0.28);
+  background: rgba(255, 255, 255, 0.02);
+}
+.buy-current-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.buy-current-label {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--muted);
+  line-height: 1.25;
+}
+.buy-current-val-row {
+  display: flex;
+  align-items: baseline;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+.buy-current-num {
+  font-size: 15.5px;
+  font-weight: 900;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+  direction: ltr;
+  unicode-bidi: isolate;
+}
+.buy-current-unit {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--muted);
+}
+.buy-use-current-btn {
+  flex: none;
+  border: 0;
+  border-radius: 999px;
+  min-height: 36px;
+  padding: 7px 14px;
+  background: #0f172a;
+  color: #ffffff;
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 800;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: opacity 0.14s ease, transform 0.12s ease;
+}
+:root[data-theme=dark] .buy-use-current-btn {
+  background: #ffffff;
+  color: #0b0d11;
+}
+.buy-use-current-btn:active {
+  transform: scale(0.96);
+}
+.buy-use-current-btn:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
+.buy-paid-bar {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  position: relative;
+  padding: 2px 0;
+  min-height: 28px;
+}
+.buy-paid-summary {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  font-size: 13px;
+  text-align: center;
+  flex-wrap: wrap;
+  justify-content: center;
+}
+.buy-paid-label {
+  color: var(--muted);
+  font-weight: 700;
+}
+.buy-paid-val {
+  color: var(--ink);
+  font-weight: 900;
+  font-variant-numeric: tabular-nums;
+}
+.buy-fee-toggle {
+  position: absolute;
+  left: 0;
+  top: 50%;
+  transform: translateY(-50%);
+  border: 1px solid var(--line);
+  background: transparent;
+  color: var(--muted);
+  font-family: inherit;
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 3px 8px;
+  border-radius: 8px;
+  cursor: pointer;
+}
+.buy-fee-toggle:hover {
+  color: var(--ink);
+  border-color: rgba(128, 128, 128, 0.4);
+}
+.buy-fee-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  border-radius: 12px;
+  background: #f1f5f9;
+  border: 1px solid var(--line);
+}
+:root[data-theme=dark] .buy-fee-row {
+  background: #1b1c20;
+}
+.buy-fee-row.is-active {
+  border-color: var(--primary);
+}
+.buy-fee-row[hidden] {
+  display: none !important;
+}
+.buy-fee-row label {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.buy-fee-input {
+  width: 140px;
+  border: 0 !important;
+  outline: none !important;
+  background: transparent !important;
+  color: var(--ink) !important;
+  font-size: 14px !important;
+  font-weight: 800 !important;
+  direction: ltr !important;
+  text-align: left !important;
+  font-variant-numeric: tabular-nums;
+  padding: 0 !important;
+  height: 26px !important;
+}
+
+.buy-keypad {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 7px;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.buy-key {
+  height: 45px;
+  min-height: 44px;
+  border: 0;
+  border-radius: 13px;
+  background: #e9eef5;
+  color: #0f172a;
+  font-family: inherit;
+  font-size: 19px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: background-color 0.1s ease, transform 0.08s ease;
+}
+:root[data-theme=dark] .buy-key {
+  background: #1f2126;
+  color: #f4f6fa;
+}
+.buy-key:hover {
+  background: #dde5f0;
+}
+:root[data-theme=dark] .buy-key:hover {
+  background: #282b32;
+}
+.buy-key:active {
+  transform: scale(0.95);
+  background: #cbd5e1;
+}
+:root[data-theme=dark] .buy-key:active {
+  background: #323640;
+}
+.buy-key-back svg {
+  display: block;
+}
+
+.buy-submit-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  margin-top: 2px;
+}
+.buy-save-btn {
+  width: 100%;
+  height: 48px;
+  min-height: 48px;
+  border: 0;
+  border-radius: 999px;
+  background: #cbd5e1;
+  color: #64748b;
+  font-family: inherit;
+  font-size: 15px;
+  font-weight: 800;
+  cursor: pointer;
+  transition: background-color 0.16s ease, color 0.16s ease, transform 0.1s ease;
+}
+:root[data-theme=dark] .buy-save-btn {
+  background: rgba(255, 255, 255, 0.22);
+  color: rgba(255, 255, 255, 0.48);
+}
+.buy-save-btn.is-ready {
+  background: #0f172a;
+  color: #ffffff;
+}
+:root[data-theme=dark] .buy-save-btn.is-ready {
+  background: #ffffff;
+  color: #0b0d11;
+}
+.buy-save-btn:active {
+  transform: scale(0.985);
+}
+.buy-delete-btn {
+  width: 100%;
+  height: 38px;
+  border-radius: 999px;
+  border: 1px solid rgba(244, 63, 94, 0.32);
+  background: rgba(244, 63, 94, 0.08);
+  color: var(--red);
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 800;
+  cursor: pointer;
+}
+
+/* Full-modal Overlay Sheets (Asset List & Jalali Calendar) */
+.buy-sheet-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 30;
+  background: var(--paper);
+  display: flex;
+  flex-direction: column;
+  padding: 16px;
+  box-sizing: border-box;
+  border-radius: inherit;
+  overflow: hidden;
+}
+:root[data-theme=dark] .buy-sheet-overlay {
+  background: #0b0c0f;
+}
+.buy-sheet-overlay[hidden] {
+  display: none !important;
+}
+.buy-sheet-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 12px;
+  flex: none;
+}
+.buy-sheet-head h3 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 800;
+  color: var(--ink);
+}
+.buy-sheet-close {
+  width: 36px;
+  height: 36px;
+  min-width: 36px;
+  border-radius: 50%;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--ink);
+  font-size: 15px;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+}
+.buy-sheet-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+#buyAssetSheet .asset-picker {
+  flex: 1 1 auto !important;
+  min-height: 0 !important;
+  display: flex !important;
+  flex-direction: column !important;
+  padding: 10px !important;
+  border-radius: 16px !important;
+}
+#buyAssetSheet .asset-picker-search {
+  flex: none !important;
+  height: 42px !important;
+  font-size: 13px !important;
+  margin-bottom: 8px !important;
+  border-radius: 12px !important;
+}
+#buyAssetSheet #assetPickerList {
+  flex: 1 1 auto !important;
+  min-height: 0 !important;
+  max-height: none !important;
+  overflow-y: auto !important;
+  display: grid !important;
+  align-content: start !important;
+  gap: 5px !important;
+}
+#buyAssetSheet .asset-option {
+  min-height: 44px !important;
+  padding: 8px 11px !important;
+  border-radius: 12px !important;
+}
+
+/* Interactive Jalali Calendar */
+.jalali-cal-wrap {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-height: 0;
+  overflow-y: auto;
+}
+.jalali-cal-nav {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px;
+  border-radius: 14px;
+  background: #f1f5f9;
+  border: 1px solid var(--line);
+}
+:root[data-theme=dark] .jalali-cal-nav {
+  background: #1b1c20;
+}
+.jalali-cal-arrow {
+  width: 40px;
+  height: 40px;
+  border-radius: 11px;
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+}
+.jalali-cal-arrow:hover {
+  background: rgba(128, 128, 128, 0.14);
+}
+.jalali-cal-ym {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.jalali-cal-month-name {
+  font-size: 15px;
+  font-weight: 800;
+  color: var(--ink);
+}
+.jalali-cal-year-select {
+  height: 34px;
+  padding: 0 8px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--paper);
+  color: var(--ink);
+  font-family: inherit;
+  font-size: 13.5px;
+  font-weight: 800;
+  cursor: pointer;
+}
+:root[data-theme=dark] .jalali-cal-year-select {
+  background: #12141a;
+}
+.jalali-cal-weekdays {
+  display: grid;
+  grid-template-columns: repeat(7, 1fr);
+  gap: 4px;
+  text-align: center;
+  font-size: 11.5px;
+  font-weight: 800;
+  color: var(--muted);
+  padding: 0 2px;
+}
+.jalali-cal-weekdays .is-friday {
+  color: var(--red);
+}
+.jalali-cal-grid {
+  display: grid;
+  grid-template-columns: repeat(7, 1fr);
+  gap: 5px;
+}
+.jalali-cal-empty {
+  height: 42px;
+}
+.jalali-cal-day {
+  height: 42px;
+  border-radius: 12px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink);
+  font-family: inherit;
+  font-size: 14px;
+  font-weight: 700;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  transition: background-color 0.12s ease, border-color 0.12s ease, transform 0.08s ease;
+}
+.jalali-cal-day:hover {
+  background: rgba(128, 128, 128, 0.14);
+}
+.jalali-cal-day:active {
+  transform: scale(0.93);
+}
+.jalali-cal-day.is-friday {
+  color: var(--red);
+}
+.jalali-cal-day.is-today {
+  border-color: var(--primary);
+  color: var(--primary);
+  font-weight: 900;
+}
+.jalali-cal-day.is-selected {
+  background: #0f172a;
+  color: #ffffff;
+  border-color: #0f172a;
+  font-weight: 900;
+}
+:root[data-theme=dark] .jalali-cal-day.is-selected {
+  background: #ffffff;
+  color: #0b0d11;
+  border-color: #ffffff;
+}
+.jalali-cal-foot {
+  margin-top: auto;
+  padding-top: 8px;
+  display: flex;
+  justify-content: center;
+}
+.buy-sheet-pill {
+  height: 40px;
+  padding: 0 18px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--ink);
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 800;
+  cursor: pointer;
+}
+.buy-sheet-pill:hover {
+  border-color: var(--primary);
 }
 
 @media (max-width: 520px) {

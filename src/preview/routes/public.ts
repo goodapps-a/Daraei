@@ -229,11 +229,6 @@ export function registerPublicRoutes(app: express.Express, ctx: PreviewContext) 
     const ttlSec = getStorefrontHistoryTtlSec(range);
     const swrSec = Math.min(ttlSec, 600);
     res.setHeader('Cache-Control', `public, max-age=${ttlSec}, stale-while-revalidate=${swrSec}`);
-    const mem = ctx.historyMemCache.get(cacheKey);
-    if (mem && now - mem.at < ttlSec && mem.data?.points?.length >= 2) {
-      return res.json(mem.data);
-    }
-
     const item = ctx.cachedPrices.items?.[id];
     const isDomesticAsset =
       id !== 'usdt' &&
@@ -260,7 +255,7 @@ export function registerPublicRoutes(app: express.Express, ctx: PreviewContext) 
         sparksAt > 0 &&
         now - sparksAt < sparkFreshLimit
       ) {
-        const isDom = id === 'usdt' || isDomesticAsset;
+        const isDom = isDomesticAsset;
         const meta = buildHistoryMetadata({
           id,
           range: '1D',
@@ -274,13 +269,18 @@ export function registerPublicRoutes(app: express.Express, ctx: PreviewContext) 
         const payload = {
           id,
           range: '1D',
-          currency: isDom ? (item?.unit || 'IRT') : 'USDT',
+          currency: (id === 'usdt' || isDom) ? (item?.unit || 'IRT') : 'USDT',
           ...meta,
           points: sparkEntry.p
         };
         setBoundedMapEntry(ctx.historyMemCache, cacheKey, { at: sparksAt, data: payload }, 400);
         return res.json(payload);
       }
+    }
+
+    const mem = ctx.historyMemCache.get(cacheKey);
+    if (mem && now - mem.at < ttlSec && mem.data?.points?.length >= 2) {
+      return res.json(mem.data);
     }
 
     const liveRefTs = item

@@ -116,6 +116,7 @@ export const CLIENT_APP_MODULES = [
       'normalizeClientSourceTag',
       'resolveChartCanonicalSource',
       'isDomesticMarketAsset',
+      'buildCanonicalSparkMeta',
       'renderSparkFromPoints',
       'spark',
       'lineChart',

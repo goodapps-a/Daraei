@@ -1442,6 +1442,34 @@ export async function history(env, url, ctx = null) {
     }
   };
 
+  // ۰. برای بازه 1D، اسنپ‌شات کانونیکال اسپارک سرور اولویت نخست است تا نمودار کوچک و نمودار روزانه ۱۰۰٪ یکسان باشند
+  if (range === '1D') {
+    try {
+      const sparksSnap = getIsolateSparksSnapshot() || (await getSparks(env));
+      const sparkEntry = sparksSnap?.sparks?.[id];
+      const sparksAt = Number(sparksSnap?.checkedAt || sparksSnap?.updatedAt || 0);
+      const sparkFreshLimit = Math.max(ttlSec, getSnapshotStaleS(env));
+      if (sparkEntry && (sparkEntry.r || '1D') === '1D' && Array.isArray(sparkEntry.p) && sparkEntry.p.length >= 2) {
+        const pricesSnap = await getPrices(env).catch(() => null);
+        const liveItem = pricesSnap?.items?.[id] || null;
+        const sparkPayload = buildHistoryPayloadFromSparkEntry({
+          id,
+          range: '1D',
+          sparkEntry,
+          liveItem,
+          nowSec: t
+        });
+        if (sparkPayload && sparkPayload.points.length >= 2) {
+          recordStaleCandidate(sparkPayload);
+          if (sparksAt > 0 && t - sparksAt < sparkFreshLimit) {
+            setBoundedMapEntry(historyMemCache, cacheKey, { at: sparksAt, cacheVersion: cacheVer, data: sparkPayload }, 400);
+            return json(sparkPayload, 200, makeCacheHeaders(sparkPayload, sparksAt));
+          }
+        }
+      }
+    } catch {}
+  }
+
   // ۱. بررسی کش حافظه Isolate (شامل باندل آماده سرور و کش هر نمودار)
   const mem = historyMemCache.get(cacheKey);
   if (mem && mem.data?.points?.length >= 2 && Number(mem.cacheVersion || 0) === cacheVer) {
@@ -1542,34 +1570,6 @@ export async function history(env, url, ctx = null) {
           if (!doEntry.data.stale && entryAt > 0 && t - entryAt < bundleReadTtlSec) {
             warmIsolateAndEdge(doEntry.data, entryAt);
             return json(doEntry.data, 200, makeCacheHeaders(doEntry.data, entryAt));
-          }
-        }
-      }
-    } catch {}
-  }
-
-  // ۳.۵. بازه 1D تمام دارایی‌ها مستقیماً از اسنپ‌شات کانونیکال اسپارک سرور سرو می‌شود (تطابق ۱۰۰٪ با نمودار کوچک و صفر درخواست خارجی)
-  if (range === '1D') {
-    try {
-      const sparksSnap = getIsolateSparksSnapshot() || (await getSparks(env));
-      const sparkEntry = sparksSnap?.sparks?.[id];
-      const sparksAt = Number(sparksSnap?.checkedAt || sparksSnap?.updatedAt || 0);
-      const sparkFreshLimit = Math.max(ttlSec, getSnapshotStaleS(env));
-      if (sparkEntry && (sparkEntry.r || '1D') === '1D' && Array.isArray(sparkEntry.p) && sparkEntry.p.length >= 2) {
-        const pricesSnap = await getPrices(env).catch(() => null);
-        const liveItem = pricesSnap?.items?.[id] || null;
-        const sparkPayload = buildHistoryPayloadFromSparkEntry({
-          id,
-          range: '1D',
-          sparkEntry,
-          liveItem,
-          nowSec: t
-        });
-        if (sparkPayload && sparkPayload.points.length >= 2) {
-          recordStaleCandidate(sparkPayload);
-          if (sparksAt > 0 && t - sparksAt < sparkFreshLimit) {
-            warmIsolateAndEdge(sparkPayload, sparksAt);
-            return json(sparkPayload, 200, makeCacheHeaders(sparkPayload, sparksAt));
           }
         }
       }

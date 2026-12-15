@@ -829,3 +829,71 @@ test('client-modules: shorter chart loading label, 3Y range button, and updated 
   assert.equal(ctx.getClientHistoryTtlMs('3Y'), 43200000);
 });
 
+test('client-modules: sparkline chartSVG applies identical gap segmentation and canonical meta as 1D detail chart', async () => {
+  const vm = await import('node:vm');
+  const engineSrc = fs.readFileSync(path.join(ROOT_DIR, 'src/client/charts/engine.js'), 'utf8');
+  let seq = 0;
+  const ctx = {
+    uid: () => `t${++seq}`,
+    asset: (id) => ({ id, cat: id === 'btc' ? 'crypto' : 'fx', currency: id === 'btc' ? 'USDT' : 'IRT', source: 'kucoin' }),
+    isClientTehranMarketOpen: () => true,
+    isStale: () => false,
+    Map, Set, Math, Date, Number, String, Boolean, Object, Array
+  };
+  vm.createContext(ctx);
+  vm.runInContext(engineSrc, ctx);
+
+  // Crypto 1D series with an 8-hour gap (> 21600s threshold) separating 2 multi-point segments + 1 isolated point
+  const t0 = 1765000000;
+  const gappedPts = [
+    [t0, 100],
+    [t0 + 1800, 105],
+    [t0 + 3600, 103],
+    [t0 + 3600 + 28800, 110],
+    [t0 + 3600 + 30600, 112],
+    [t0 + 3600 + 30600 + 28800, 115]
+  ];
+  const sparkSvg = ctx.chartSVG(gappedPts, '#10b981', true, true, '1D', false);
+  const detailSvg = ctx.chartSVG(gappedPts, '#10b981', true, false, '1D', false);
+
+  const countMoveCommands = (svg) => {
+    const strokeMatch = svg.match(/<path d="([^"]+)" fill="none"/);
+    return strokeMatch ? (strokeMatch[1].match(/M/g) || []).length : 0;
+  };
+  assert.equal(countMoveCommands(sparkSvg), 2, 'Sparkline stroke path must break into 2 disconnected segments across gaps');
+  assert.equal(countMoveCommands(detailSvg), 2, 'Detail 1D stroke path must break into 2 disconnected segments across gaps');
+  assert.ok(sparkSvg.includes('r="1.8"'), 'Sparkline must render isolated single-point dot just like detail chart');
+  assert.ok(detailSvg.includes('r="3"'), 'Detail chart must render isolated single-point dot');
+
+  // Canonical spark meta normalizes entry.s into chartSource when entry.u is omitted
+  const meta = ctx.buildCanonicalSparkMeta('btc', { r: '1D', s: 'kucoin', p: gappedPts });
+  assert.equal(meta.chartSource, 'kucoin', 'buildCanonicalSparkMeta must derive chartSource from entry.s when entry.u is missing');
+  assert.equal(meta.isDomestic, false);
+});
+
+test('client-modules: redesigned buyForm contains stacked cards, full asset sheet, interactive Jalali calendar, current price box, and keypad', () => {
+  const modalSrc = fs.readFileSync(path.join(ROOT_DIR, 'src/client/ui/navigation-modals.js'), 'utf8');
+  const cssSrc = fs.readFileSync(path.join(ROOT_DIR, 'src/client/styles/modals-forms.css'), 'utf8');
+  for (const token of [
+    'id="assetPickerBtn"',
+    'id="buyAssetSheet"',
+    'id="buyDateTrigger"',
+    'id="buyCalendarSheet"',
+    'id="calDaysGrid"',
+    'id="calTodayBtn"',
+    'id="buyCurrentPriceVal"',
+    'id="priceNow"',
+    'استفاده از قیمت فعلی',
+    'id="buyTotalPaid"',
+    'id="buyKeypad"',
+    'data-buy-key="back"',
+    'id="buySubmit"'
+  ]) {
+    assert.ok(modalSrc.includes(token), `navigation-modals.js buyForm must include ${token}`);
+  }
+  for (const cls of ['.buy-v2', '.buy-current-box', '.buy-use-current-btn', '.buy-keypad', '.buy-sheet-overlay', '.jalali-cal-grid']) {
+    assert.ok(cssSrc.includes(cls), `modals-forms.css must define ${cls}`);
+  }
+});
+
+

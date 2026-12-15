@@ -35,6 +35,27 @@ function isDomesticMarketAsset(a, meta = null) {
   }
   return Boolean(a && a.cat !== 'crypto');
 }
+function buildCanonicalSparkMeta(id, entry, curA = null) {
+  if (!entry || typeof entry !== 'object') return null;
+  const a = curA || (typeof asset === 'function' ? asset(id) : null);
+  const entryRange = entry.r === '1W' ? '1W' : '1D';
+  const isDom = entry.s === 'd1_intraday' || Boolean(a && a.id !== 'usdt' && a.cat !== 'crypto');
+  const pts = Array.isArray(entry.p) ? entry.p : [];
+  const lastPtTs = pts.length ? Number(pts[pts.length - 1]?.[0] || 0) : 0;
+  return {
+    source: entry.s || 'server-sparks-snapshot',
+    chartSource: entry.u || normalizeClientSourceTag(entry.s) || null,
+    priceSource: a?.source || entry.u || entry.s || null,
+    lastDataAt: lastPtTs > 1500000000 ? lastPtTs : null,
+    resolution: isDom ? (entryRange === '1W' ? '6h' : '5m') : (id === 'usdt' ? '15m' : '30m'),
+    dataStatus: isDom
+      ? (typeof isClientTehranMarketOpen === 'function' && isClientTehranMarketOpen() && typeof isStale === 'function' && !isStale(a) ? 'live' : 'published')
+      : (a?.stale ? 'published' : 'live'),
+    isDomestic: isDom,
+    currency: isDom || id === 'usdt' ? (a?.currency || 'IRT') : 'USDT',
+    isPrecomputedSpark: true
+  };
+}
 function renderSparkFromPoints(id, rawPts, usedRange = '1D', deferDom = false, sparkMeta = null) {
   if (!id) return '';
   const curA = asset(id);
@@ -64,13 +85,7 @@ function spark(a){
   let svgTpl = sparkSvgCache.get(a.id) || '';
   if (!svgTpl && serverSparksMap && serverSparksMap[a.id] && Array.isArray(serverSparksMap[a.id].p) && serverSparksMap[a.id].p.length >= 2) {
     const entry = serverSparksMap[a.id];
-    const isDom = entry.s === 'd1_intraday' || (a.id !== 'usdt' && a.cat !== 'crypto');
-    svgTpl = renderSparkFromPoints(a.id, entry.p, entry.r || '1D', true, {
-      source: entry.s || 'server-sparks-snapshot',
-      chartSource: entry.u || null,
-      isDomestic: isDom,
-      isPrecomputedSpark: true
-    });
+    svgTpl = renderSparkFromPoints(a.id, entry.p, entry.r || '1D', true, buildCanonicalSparkMeta(a.id, entry, a));
   }
   if (svgTpl) {
     return `<span data-spark="${escapeHtml(a.id)}" data-spark-state="ready" aria-label="${escapeHtml(label)}">${instantiateSparkSvg(svgTpl)}</span>`;
@@ -141,15 +156,18 @@ function smoothPath(p){if(p.length<2)return '';let d=`M${p[0][0]},${p[0][1]}`;fo
 function chartSVG(points,color,fill=true,sparkMode=false,range='1D',isDomestic=false,splitTs=null){
   points=normalizeChartPoints(points);
   if(points.length<2)return '';
+  const rawSegs=splitClientChartGapSegments(points,range,isDomestic);
   if(sparkMode){
     const vals=points.map(p=>p[1]),min=Math.min(...vals),max=Math.max(...vals),span=max-min||(min*0.01||1),t0=points[0][0],t1=points.at(-1)[0];
     const sp=points.map(p=>[4+((p[0]-t0)/(t1-t0||1))*115,41-((p[1]-min)/span)*34]);
-    const strokeD=smoothPath(sp);
-    const areaPath=fill&&strokeD?`<path d="${strokeD} L${sp[sp.length-1][0]},47 L${sp[0][0]},47 Z" fill="url(#__SGID__)"/>`:'';
-    const last=sp[sp.length-1],gid='__SGID__';
-    return `<svg style="direction:ltr;overflow:visible" viewBox="0 0 128 48" preserveAspectRatio="xMidYMid meet" role="img" aria-label="نمودار روند قیمت"><defs><linearGradient id="${gid}" x1="0" x2="0" y1="0" y2="1"><stop stop-color="${color}" stop-opacity=".34"/><stop offset="1" stop-color="${color}" stop-opacity="0"/></linearGradient></defs>${areaPath}${strokeD?`<path d="${strokeD}" fill="none" stroke="${color}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>`:''}<circle class="spark-dot-halo" cx="${last[0]}" cy="${last[1]}" r="5.2" fill="${color}"/><circle class="spark-dot-core" cx="${last[0]}" cy="${last[1]}" r="2.5" fill="${color}" stroke="var(--paper, #ffffff)" stroke-width="0.9"/></svg>`;
+    const geomSegs=rawSegs.map(seg=>seg.map(([,idx])=>sp[idx]));
+    const gid='__SGID__';
+    const areaPaths=fill?geomSegs.filter(seg=>seg.length>=2).map(seg=>{const d=smoothPath(seg);return `<path d="${d} L${seg[seg.length-1][0]},47 L${seg[0][0]},47 Z" fill="url(#${gid})"/>`;}).join(''):'';
+    const strokeD=geomSegs.filter(seg=>seg.length>=2).map(smoothPath).join(' ');
+    const singleDots=geomSegs.filter(seg=>seg.length===1).map(seg=>`<circle cx="${seg[0][0]}" cy="${seg[0][1]}" r="1.8" fill="${color}" stroke="var(--paper, #ffffff)" stroke-width="0.7"/>`).join('');
+    const last=sp[sp.length-1];
+    return `<svg style="direction:ltr;overflow:visible" viewBox="0 0 128 48" preserveAspectRatio="xMidYMid meet" role="img" aria-label="نمودار روند قیمت"><defs><linearGradient id="${gid}" x1="0" x2="0" y1="0" y2="1"><stop stop-color="${color}" stop-opacity=".34"/><stop offset="1" stop-color="${color}" stop-opacity="0"/></linearGradient></defs>${areaPaths}${strokeD?`<path d="${strokeD}" fill="none" stroke="${color}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>`:''}${singleDots}<circle class="spark-dot-halo" cx="${last[0]}" cy="${last[1]}" r="5.2" fill="${color}"/><circle class="spark-dot-core" cx="${last[0]}" cy="${last[1]}" r="2.5" fill="${color}" stroke="var(--paper, #ffffff)" stroke-width="0.9"/></svg>`;
   }
-  const rawSegs=splitClientChartGapSegments(points,range,isDomestic);
   const p=chartGeometry(points),gid='chart-'+uid();
   const hasPreSplit=Number.isFinite(splitTs)&&splitTs>points[0][0]&&splitTs<points[points.length-1][0];
   if(!hasPreSplit){
