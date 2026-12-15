@@ -40,15 +40,90 @@ export function computeRangeChangePct(points) {
   return ((last - first) / first) * 100;
 }
 
+export const HISTORY_RESAMPLE_BUCKET_SEC = {
+  '3D': 14400,
+  '1W': 21600,
+  '1M': 86400,
+  '1Y': 604800,
+  '3Y': 2592000
+};
+
+export const HISTORY_RESAMPLE_TARGET_POINTS = {
+  '3D': 18,
+  '1W': 28,
+  '1M': 30,
+  '1Y': 52,
+  '3Y': 36
+};
+
+export function resampleHistoryPointsForRange(points, range) {
+  if (!Array.isArray(points) || points.length < 3) return Array.isArray(points) ? points : [];
+  if (range !== '3D' && range !== '1W' && range !== '1M' && range !== '1Y' && range !== '3Y') {
+    return points;
+  }
+  const buckets = new Map();
+  for (let i = 0; i < points.length; i++) {
+    const pt = points[i];
+    if (!Array.isArray(pt) || pt.length < 2) continue;
+    const ts = Number(pt[0]);
+    const val = Number(pt[1]);
+    if (!Number.isFinite(ts) || !(val > 0)) continue;
+    let key;
+    if (range === '3Y') {
+      const d = new Date(ts * 1000);
+      key = d.getUTCFullYear() * 12 + d.getUTCMonth();
+    } else {
+      const step = HISTORY_RESAMPLE_BUCKET_SEC[range];
+      key = Math.floor(ts / step);
+    }
+    const prev = buckets.get(key);
+    if (!prev || ts >= prev[0]) {
+      buckets.set(key, [ts, val]);
+    }
+  }
+  const out = Array.from(buckets.values()).sort((a, b) => a[0] - b[0]);
+  return out.length >= 2 ? out : points;
+}
+
+export const MIN_HISTORY_RANGE_SPAN_SEC = {
+  '1H': 0,
+  '1D': 0,
+  '3D': 129600,    // >= 1.5 روز
+  '1W': 302400,    // >= 3.5 روز
+  '1M': 864000,    // >= 10 روز
+  '1Y': 5184000,   // >= 60 روز (حدود ۲ ماه)
+  '3Y': 34560000   // >= 400 روز (بیش از ۱ سال واقعی)
+};
+
+export function hasSufficientRangeCoverage(points, range) {
+  if (!Array.isArray(points) || points.length < 2) return false;
+  const minSpan = MIN_HISTORY_RANGE_SPAN_SEC[range] || 0;
+  if (minSpan <= 0) return true;
+  const firstTs = Number(points[0]?.[0] || 0);
+  const lastTs = Number(points[points.length - 1]?.[0] || 0);
+  if (!(firstTs > 1500000000) || !(lastTs > firstTs)) return false;
+  return (lastTs - firstTs) >= minSpan;
+}
+
 export function resolveHistoryResolution(range, source, isDomestic) {
   const src = String(source || '').toLowerCase();
   if (src === 'wallex' || src === 'wallex_cache') {
-    return { '1H': '1m', '1D': '15m', '3D': '1h', '1W': '1h', '1M': '1d', '1Y': '1d' }[range] || '15m';
+    return { '1H': '1m', '1D': '15m', '3D': '4h', '1W': '6h', '1M': '1d', '1Y': '1w', '3Y': '1mo' }[range] || '15m';
   }
   if (src === 'd1_intraday') return '5m';
-  if (src === 'd1_hourly') return '1h';
-  if (src === 'd1_daily' || src === 'archive' || src === 'iran_market' || src === 'nerkhara' || src === 'nerkhsanj') return '1d';
-  if (isDomestic) return (range === '1H' || range === '1D') ? '5m' : '1d';
+  if (src === 'd1_hourly') {
+    return { '3D': '4h', '1W': '6h', '1M': '1d', '1Y': '1w', '3Y': '1mo' }[range] || '1h';
+  }
+  if (src === 'd1_daily' || src === 'archive' || src === 'iran_market' || src === 'nerkhara' || src === 'nerkhsanj') {
+    if (range === '1Y') return '1w';
+    if (range === '3Y') return '1mo';
+    return '1d';
+  }
+  if (src === 'server-sparks-snapshot' || src === 'rolling') return isDomestic ? '5m' : '30m';
+  if (isDomestic) {
+    return { '1H': '5m', '1D': '5m', '3D': '4h', '1W': '6h', '1M': '1d', '1Y': '1w', '3Y': '1mo' }[range] || '1d';
+  }
+  if (range === '1D') return '30m';
   return (CHART_KLINE_CONFIG[range] && CHART_KLINE_CONFIG[range][0]) || '5m';
 }
 
@@ -136,10 +211,11 @@ export function splitHistoryGapSegments(points, range = '1D', isDomestic = false
   const gapThresholds = {
     '1H': 900,
     '1D': isDomestic ? 64800 : 7200,
-    '3D': isDomestic ? 86400 : 21600,
+    '3D': isDomestic ? 86400 : 28800,
     '1W': isDomestic ? 216000 : 86400,
     '1M': 432000,
-    '1Y': 864000
+    '1Y': 1814400,
+    '3Y': 5184000
   };
   const maxGap = gapThresholds[range] || (isDomestic ? 64800 : 7200);
   const firstTs = Number(points[0]?.[0] || 0);
@@ -378,7 +454,13 @@ export function validateHistoryPoints(rawPoints, range, now, isDomestic, refPric
   if (despiked.length < 2) return [];
 
   const isIntraday = range === '1H' || range === '1D';
-  const cryptoBucketLead = isIntraday ? 300 : 86400;
+  const cryptoBucketLead = isIntraday
+    ? 300
+    : range === '1Y'
+      ? 7 * 86400
+      : range === '3Y'
+        ? 32 * 86400
+        : 86400;
   const minTs = isDomestic ? (now - span) : (now - span - cryptoBucketLead);
   const maxTs = now + (isIntraday ? 60 : 3600);
   const pts = despiked.filter((p) => p[0] >= minTs && p[0] <= maxTs);
@@ -476,8 +558,25 @@ export function appendCompatibleUsdtLiveTail(points, { chartSource, liveItem, no
 
 export const HISTORY_BUNDLE_KEY = 'charts:bundle:v1';
 export const HISTORY_BUNDLE_VERSION = 1;
-export const PRECOMPUTED_HISTORY_ASSET_IDS = ['usd', 'usdt'];
-export const PRECOMPUTED_HISTORY_RANGES = ['1H', '1D', '3D', '1W', '1M', '1Y'];
+// فهرست ۱۵ دارایی پرمخاطب ویترین برای پیش‌ساخت نوبتی و بودجه‌دار در Cron (سازگار با سقف پلن رایگان کلادفلر)
+export const PRECOMPUTED_HISTORY_ASSET_IDS = [
+  'usd', 'usdt', 'eur', 'aed',
+  'gold18', 'coin', 'halfcoin', 'quartercoin', 'gram',
+  'btc', 'eth', 'sol', 'bnb', 'xrp', 'ton'
+];
+export const PRECOMPUTED_HISTORY_RANGES = ['1H', '1D', '3D', '1W', '1M', '1Y', '3Y'];
+export const STOREFRONT_HISTORY_TTL_SEC = {
+  '1H': 300,
+  '1D': 300,
+  '3D': 1800,
+  '1W': 1800,
+  '1M': 7200,
+  '1Y': 21600,
+  '3Y': 43200
+};
+export function getStorefrontHistoryTtlSec(range) {
+  return STOREFRONT_HISTORY_TTL_SEC[range] || 300;
+}
 
 function hashPointsCompact(points) {
   if (!Array.isArray(points) || !points.length) return '0';

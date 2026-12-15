@@ -1,7 +1,16 @@
 // @module charts/history — Client history validation, detail chart rendering, /api/sparks hydration, and icon/spark prefetching
 // تمام قیمت‌ها از جمله تتر (USDT/IRT) صرفاً از اسنپ‌شات مرکزی سرور (/api/prices) دریافت می‌شوند؛ مرورگر هرگز مستقیماً به صرافی‌ها متصل نمی‌شود.
-let chartReq=0;const RANGE_LABEL={'1H':'۱ ساعت اخیر','1D':'۲۴ ساعت اخیر','3D':'۳ روز اخیر','1W':'۱ هفته اخیر','1M':'۱ ماه اخیر','1Y':'۱ سال اخیر'};
-const CLIENT_RANGES={'1H':3600,'1D':86400,'3D':259200,'1W':604800,'1M':2592000,'1Y':31536000};
+let chartReq=0;const RANGE_LABEL={'1H':'۱ ساعت اخیر','1D':'۲۴ ساعت اخیر','3D':'۳ روز اخیر','1W':'۱ هفته اخیر','1M':'۱ ماه اخیر','1Y':'۱ سال اخیر','3Y':'۳ سال اخیر'};
+const CLIENT_RANGES={'1H':3600,'1D':86400,'3D':259200,'1W':604800,'1M':2592000,'1Y':31536000,'3Y':94608000};
+const CLIENT_MIN_RANGE_SPAN_SEC={'3D':129600,'1W':302400,'1M':864000,'1Y':5184000,'3Y':34560000};
+function hasClientRangeCoverage(pts, range, skipCoverage = false) {
+  if (!Array.isArray(pts) || pts.length < 2) return false;
+  if (skipCoverage) return true;
+  const minSpan = CLIENT_MIN_RANGE_SPAN_SEC[range];
+  if (!minSpan) return true;
+  const span = Number(pts[pts.length - 1]?.[0] || 0) - Number(pts[0]?.[0] || 0);
+  return span >= minSpan;
+}
 function validateDomesticArchivePoints(deduped, range, now, span, refPrice, extraSkewSec = 0) {
   const cacheSkewGrace = (range === '1H' || range === '1D') ? (120 + (Number(extraSkewSec) > 0 ? Number(extraSkewSec) : 0)) : 0;
   const minTs = now - span - cacheSkewGrace;
@@ -69,36 +78,62 @@ function validateClientHistory(rawPoints, range, a, opts = null) {
   }
   if (filtered.length < 2) return [];
 
+  const skipCoverage = Boolean(opts?.precomputedSpark && range === '1W');
   const refPrice = (a && a.price > 0) ? a.price : 0;
   if (isDomestic) {
-    return validateDomesticArchivePoints(filtered, range, now, span, refPrice, opts?.precomputedSpark ? 1680 : 0);
+    const domPts = validateDomesticArchivePoints(filtered, range, now, span, refPrice, opts?.precomputedSpark ? 1680 : 0);
+    return hasClientRangeCoverage(domPts, range, skipCoverage) ? domPts : [];
   }
 
   const isIntraday = range === '1H' || range === '1D';
-  const cryptoBucketLead = isIntraday ? 300 : 86400;
+  const cryptoBucketLead = isIntraday
+    ? 300
+    : range === '1Y'
+      ? 7 * 86400
+      : range === '3Y'
+        ? 32 * 86400
+        : 86400;
   const minTs = now - span - cryptoBucketLead;
   const maxTs = now + (isIntraday ? 60 : 3600);
   const pts = filtered.filter(p => p[0] >= minTs && p[0] <= maxTs);
-  return pts.length >= 2 ? pts : [];
+  return hasClientRangeCoverage(pts, range, skipCoverage) ? pts : [];
 }
 const RESOLUTION_LABELS = {
   '1m': '۱ دقیقه‌ای',
   '5m': '۵ دقیقه‌ای',
   '15m': '۱۵ دقیقه‌ای',
+  '30m': '۳۰ دقیقه‌ای',
   '1h': '۱ ساعته',
   '4h': '۴ ساعته',
-  '1d': 'روزانه'
+  '6h': '۶ ساعته',
+  '1d': 'روزانه',
+  '1w': 'هفتگی',
+  '1mo': 'ماهانه'
 };
 const DATA_STATUS_LABELS = {
   live: 'زنده',
   archived: 'آرشیوی',
   published: 'آخرین قیمت منتشرشده'
 };
+const CLIENT_HISTORY_TTL_MS = {
+  '1H': 300000,
+  '1D': 300000,
+  '3D': 1800000,
+  '1W': 1800000,
+  '1M': 7200000,
+  '1Y': 21600000,
+  '3Y': 43200000
+};
+function getClientHistoryTtlMs(range) {
+  return CLIENT_HISTORY_TTL_MS[range] || 300000;
+}
 function formatChartResolutionLabel(res, range, isDomestic) {
   const k = String(res || '').toLowerCase();
   if (RESOLUTION_LABELS[k]) return RESOLUTION_LABELS[k];
-  if (isDomestic) return (range === '1H' || range === '1D') ? '۵ دقیقه‌ای' : 'روزانه';
-  return { '1H': '۱ دقیقه‌ای', '1D': '۵ دقیقه‌ای', '3D': '۱ ساعته', '1W': '۴ ساعته', '1M': 'روزانه', '1Y': 'روزانه' }[range] || '۵ دقیقه‌ای';
+  if (isDomestic) {
+    return { '1H': '۵ دقیقه‌ای', '1D': '۵ دقیقه‌ای', '3D': '۴ ساعته', '1W': '۶ ساعته', '1M': 'روزانه', '1Y': 'هفتگی', '3Y': 'ماهانه' }[range] || 'روزانه';
+  }
+  return { '1H': '۱ دقیقه‌ای', '1D': '۳۰ دقیقه‌ای', '3D': '۴ ساعته', '1W': '۶ ساعته', '1M': 'روزانه', '1Y': 'هفتگی', '3Y': 'ماهانه' }[range] || '۳۰ دقیقه‌ای';
 }
 function renderDetailSourceMeta(a, range, pts, meta = null) {
   const box = $('#detailSourceMeta');
@@ -127,21 +162,60 @@ function renderDetailSourceMeta(a, range, pts, meta = null) {
     `<div class="detail-meta-item"><small>دقت نمونه‌برداری</small><b>${escapeHtml(resText)}</b></div>` +
     `<div class="detail-meta-item"><small>وضعیت داده</small><b class="${statusClass}">${escapeHtml(statusText)}</b></div>`;
 }
+function getCanonicalSparkSeries(id, requestedRange = '1D', allowHolidayFallback = false) {
+  if (!id || typeof serverSparksMap === 'undefined' || !serverSparksMap || typeof serverSparksMap !== 'object') return null;
+  const entry = serverSparksMap[id];
+  if (!entry || !Array.isArray(entry.p) || entry.p.length < 2) return null;
+  const entryRange = entry.r === '1W' ? '1W' : '1D';
+  const matches = entryRange === requestedRange || (allowHolidayFallback && requestedRange === '1D' && entryRange === '1W');
+  if (!matches) return null;
+  const a = typeof asset === 'function' ? asset(id) : null;
+  const isDom = entry.s === 'd1_intraday' || Boolean(a && a.id !== 'usdt' && a.cat !== 'crypto');
+  const valid = validateClientHistory(entry.p, entryRange, a, { precomputedSpark: true });
+  if (valid.length < 2) return null;
+  const lastPtTs = Number(valid[valid.length - 1]?.[0] || 0);
+  const meta = {
+    source: entry.s || 'server-sparks-snapshot',
+    chartSource: entry.u || normalizeClientSourceTag(entry.s) || null,
+    priceSource: a?.source || entry.u || entry.s || null,
+    lastDataAt: lastPtTs > 1500000000 ? lastPtTs : null,
+    resolution: isDom ? (entryRange === '1W' ? '6h' : '5m') : (id === 'usdt' ? '15m' : '30m'),
+    dataStatus: isDom
+      ? (isClientTehranMarketOpen() && !isStale(a) ? 'live' : 'published')
+      : (a?.stale ? 'published' : 'live'),
+    isDomestic: isDom,
+    currency: isDom || id === 'usdt' ? (a?.currency || 'IRT') : 'USDT',
+    isPrecomputedSpark: true
+  };
+  return { range: entryRange, points: valid, meta };
+}
 let detailChartInFlight = 0;
 async function loadChart(a, r, allowFallback = false) {
   const req = ++chartReq, box = $('#detailChart');
+  // نمایش فوری و بدون ارسال هیچ درخواست اضافی از اسنپ‌شات آماده سرور (تطابق ۱۰۰٪ با نمودار کوچک)
+  const sparkHit = getCanonicalSparkSeries(a.id, r, allowFallback);
+  if (sparkHit) {
+    if (sparkHit.range !== r) {
+      r = sparkHit.range;
+      $$('#detailRanges button').forEach(x => x.classList.toggle('active', x.dataset.detailRange === r));
+    }
+    histories.set(a.id + ':' + r, { at: Date.now(), points: sparkHit.points, meta: sparkHit.meta });
+    detailState = { id: a.id, range: r, points: sparkHit.points, meta: sparkHit.meta };
+    drawDetail();
+    return;
+  }
   const cachedKey = a.id + ':' + r;
   const cachedHit = histories.get(cachedKey);
-  const cachedTtlMs = (r === '1H' || r === '1D') ? 60000 : 600000;
+  const cachedTtlMs = getClientHistoryTtlMs(r);
   if (cachedHit && cachedHit.points?.length >= 2 && Date.now() - cachedHit.at < cachedTtlMs) {
-    const validCached = validateClientHistory(cachedHit.points, r, a);
+    const validCached = validateClientHistory(cachedHit.points, r, a, { precomputedSpark: Boolean(cachedHit.meta?.isPrecomputedSpark) });
     if (validCached.length >= 2) {
       detailState = { id: a.id, range: r, points: validCached, meta: cachedHit.meta || null };
       drawDetail();
       return;
     }
   }
-  box.innerHTML = '<span class="muted">در حال دریافت و راستی‌آزمایی تاریخچه…</span>';
+  box.innerHTML = '<span class="muted">در حال بارگذاری نمودار…</span>';
   renderDetailSourceMeta(a, r, [], null);
   detailChartInFlight++;
   try {
@@ -166,6 +240,9 @@ function formatAxisTime(ts, range, isDomestic) {
   if (range === '1H' || range === '1D') {
     return d.toLocaleTimeString('fa-IR', { hour: '2-digit', minute: '2-digit', hour12: false });
   }
+  if (range === '3Y') {
+    return d.toLocaleDateString('fa-IR', { year: 'numeric', month: 'short' });
+  }
   if (range === '1Y') {
     return d.toLocaleDateString('fa-IR', { year: 'numeric', month: 'short', day: 'numeric' });
   }
@@ -181,8 +258,8 @@ function drawDetail(){
   const box=$('#detailChart');
   const hdrChange=$('#detailHeaderChange');
   if(pts.length<2){
-    box.innerHTML='<span class="muted">تاریخچه در دسترس نیست</span>';
-    if($('#detailNote'))$('#detailNote').textContent=(isDomestic&&(range==='1D'||range==='1H'))?'تاریخچه کوتاه‌مدت در حال تکمیل است؛ بازه ۳ روزه یا هفتگی را مشاهده کنید.':'در حال حاضر داده تاریخی تاییدشده‌ای برای این بازه دریافت نشد.';
+    box.innerHTML='<span class="muted">اطلاعات تاریخی کافی برای این بازه موجود نیست</span>';
+    if($('#detailNote'))$('#detailNote').textContent=(isDomestic&&(range==='1D'||range==='1H'))?'تاریخچه کوتاه‌مدت در حال تکمیل است؛ بازه ۳ روزه یا هفتگی را مشاهده کنید.':('برای این ارز هنوز دادهٔ کافی در بازهٔ '+(RANGE_LABEL[range]||range)+' ثبت نشده است.');
     if($('#detailRangeStart'))$('#detailRangeStart').textContent='—';
     const end=$('.detail-chart-caption')?.lastElementChild;
     if(end)end.textContent='—';
@@ -196,7 +273,7 @@ function drawDetail(){
   const firstPrice=pts[0][1],lastPrice=pts.at(-1)[1];
   const rangePct=firstPrice>0?((lastPrice-firstPrice)/firstPrice)*100:0;
   const chartColor=rangePct>=0?'#16865b':'#d84b55';
-  const isDailyTooltip = range === '1M' || range === '1Y' || (isDomestic && range !== '1D' && range !== '1H');
+  const isDailyTooltip = range === '1M' || range === '1Y' || range === '3Y' || (isDomestic && range !== '1D' && range !== '1H');
   paintChart(box,pts,chartColor,(n,dec)=>quote(a,n,dec),{isDaily:isDailyTooltip,range,isDomestic});
   if(hdrChange){
     hdrChange.innerHTML=`${fmtPctSign(rangePct)} <bdi dir="rtl">(${escapeHtml(RANGE_LABEL[range]||range)})</bdi>`;
@@ -214,9 +291,14 @@ const histories=new Map(),historyBusy=new Map();
 async function getHistory(id,range='1D'){
   const a=asset(id);
   const key=id+':'+range,old=histories.get(key);
-  const ttlMs=(range==='1H'||range==='1D')?60000:600000;
+  const sparkHit=getCanonicalSparkSeries(id,range,false);
+  if(sparkHit){
+    histories.set(key,{at:Date.now(),points:sparkHit.points,meta:sparkHit.meta});
+    return sparkHit.points;
+  }
+  const ttlMs=getClientHistoryTtlMs(range);
   if(old&&old.points?.length>=2&&Date.now()-old.at<ttlMs){
-    const validOld=validateClientHistory(old.points,range,a);
+    const validOld=validateClientHistory(old.points,range,a,{precomputedSpark:Boolean(old.meta?.isPrecomputedSpark)});
     if(validOld.length>=2)return validOld;
     histories.delete(key);
   }
@@ -327,6 +409,23 @@ function applyServerSparks(sparksMap, opts = {}) {
     if (svg) built++;
   }
   if (!opts?.skipHydrate) hydrateSparks(!onlyMissing);
+  if (typeof detailState !== 'undefined' && detailState && detailState.id && typeof getCanonicalSparkSeries === 'function') {
+    const refreshedDetail = getCanonicalSparkSeries(detailState.id, detailState.range, false);
+    if (refreshedDetail && typeof $ === 'function' && $('#detailChart')) {
+      histories.set(detailState.id + ':' + refreshedDetail.range, {
+        at: Date.now(),
+        points: refreshedDetail.points,
+        meta: refreshedDetail.meta
+      });
+      detailState = {
+        id: detailState.id,
+        range: refreshedDetail.range,
+        points: refreshedDetail.points,
+        meta: refreshedDetail.meta
+      };
+      if (typeof drawDetail === 'function') drawDetail();
+    }
+  }
   return built;
 }
 function scheduleSparksRetry() {

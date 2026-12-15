@@ -116,8 +116,9 @@ function getClientGapThresholdSec(range='1D',isDomestic=false){
   if(range==='3D')return isDomestic?216000:43200;
   if(range==='1W')return isDomestic?345600:86400;
   if(range==='1M')return isDomestic?604800:432000;
-  if(range==='1Y')return isDomestic?1814400:1296000;
-  if(range==='ALL')return 2592000;
+  if(range==='1Y')return 1814400;
+  if(range==='3Y')return 5184000;
+  if(range==='ALL')return 5184000;
   return isDomestic?216000:43200;
 }
 function splitClientChartGapSegments(points,range='1D',isDomestic=false){

@@ -15,10 +15,13 @@ import {
   SPARK_MAX_POINTS,
   SPARK_WINDOW_SEC,
   downsampleSparkPoints,
+  hasSparkSeriesGap,
   mergeRollingSparkPoints,
   emptySparksSnapshot,
   normalizeSparksSnapshotMeta
 } from './normalize.js';
+
+const CRYPTO_EXCHANGE_TAGS = new Set(['binance', 'kucoin', 'okx', 'gate']);
 
 export const DOMESTIC_SPARK_PRIORITY = [
   'usd', 'eur', 'gbp', 'aed', 'try', 'gold18', 'gold24', 'coin', 'gram', 'silver999',
@@ -227,14 +230,14 @@ export async function buildSparksSnapshot({
       ? (d1Consistent.canonicalSource || usdtLiveSrc)
       : (normalizeHistorySourceTag(nextSparks.usdt?.u) || usdtLiveSrc);
 
-    if (usdtPts.length < 6 && !skipSparksBackfill && canAttemptBackfill('usdt', nowSec) && typeof adapters.fetchUsdt1DWallex === 'function') {
+    if ((usdtPts.length < 6 || hasSparkSeriesGap(usdtPts, nowSec)) && !skipSparksBackfill && canAttemptBackfill('usdt', nowSec) && typeof adapters.fetchUsdt1DWallex === 'function') {
       let usdtFilled = false;
       try {
         const wPts = await adapters.fetchUsdt1DWallex(usdtPrice);
         if (Array.isArray(wPts) && wPts.length >= 2) {
           const liveWallexPrice = (!usdtLiveSrc || usdtLiveSrc === 'wallex' || usdtLiveSrc === 'wallex_depth_mid') ? usdtPrice : 0;
           usdtPts = liveWallexPrice > 0
-            ? mergeRollingSparkPoints(wPts, usdtTs, liveWallexPrice, { windowSec: SPARK_WINDOW_SEC, maxPoints: SPARK_MAX_POINTS })
+            ? mergeRollingSparkPoints(wPts, usdtTs, liveWallexPrice, { windowSec: SPARK_WINDOW_SEC, maxPoints: SPARK_MAX_POINTS, minStepSec: 900 })
             : downsampleSparkPoints(wPts, SPARK_MAX_POINTS);
           usdtSrc = 'wallex';
           usdtUpSrc = 'wallex';
@@ -266,7 +269,7 @@ export async function buildSparksSnapshot({
     const lastPrevPrice = prevArr.length ? Number(prevArr[prevArr.length - 1]?.[1] || 0) : 0;
     const canAppendLive = !prevArr.length || isLivePointCompatibleWithChart(prevUpSrc, liveCryptoSrc, lastPrevPrice, curPrice, 0.025);
     const merged = canAppendLive
-      ? mergeRollingSparkPoints(prevArr, curTs, curPrice, { windowSec: SPARK_WINDOW_SEC, maxPoints: SPARK_MAX_POINTS })
+      ? mergeRollingSparkPoints(prevArr, curTs, curPrice, { windowSec: SPARK_WINDOW_SEC, maxPoints: SPARK_MAX_POINTS, minStepSec: 1800 })
       : downsampleSparkPoints(prevArr, SPARK_MAX_POINTS);
     if (merged.length >= 1) {
       nextSparks[id] = {
@@ -276,14 +279,24 @@ export async function buildSparksSnapshot({
         ...(prevUpSrc || liveCryptoSrc ? { u: prevUpSrc || liveCryptoSrc } : {})
       };
     }
-    if (merged.length < 6 && !skipSparksBackfill && canAttemptBackfill(id, nowSec)) {
+    const exchangeSwitched = Boolean(
+      prevUpSrc &&
+      liveCryptoSrc &&
+      prevUpSrc !== liveCryptoSrc &&
+      CRYPTO_EXCHANGE_TAGS.has(prevUpSrc) &&
+      CRYPTO_EXCHANGE_TAGS.has(liveCryptoSrc)
+    );
+    if ((merged.length < 6 || hasSparkSeriesGap(merged, nowSec) || exchangeSwitched) && !skipSparksBackfill && canAttemptBackfill(id, nowSec)) {
       backfillCandidates.push(id);
     }
   }
 
   // ۴. تکمیل تدریجی رمزارزهای بدون سابقه با اولویت‌بندی (رمزارزهای محبوب، بیشترین رشد/افت، حجم معاملات)
   let attempted = 0;
-  if (backfillCandidates.length > 0 && maxCryptoBackfill > 0 && !skipSparksBackfill && typeof adapters.fetchCrypto1HKlines === 'function') {
+  const cryptoKlineFetcher = typeof adapters.fetchCrypto1DKlines === 'function'
+    ? adapters.fetchCrypto1DKlines
+    : (typeof adapters.fetchCrypto1HKlines === 'function' ? adapters.fetchCrypto1HKlines : null);
+  if (backfillCandidates.length > 0 && maxCryptoBackfill > 0 && !skipSparksBackfill && cryptoKlineFetcher) {
     const ranked = rankCryptoSparkBackfillCandidates(backfillCandidates, items);
     const batch = ranked.slice(0, maxCryptoBackfill);
     attempted = batch.length;
@@ -296,13 +309,13 @@ export async function buildSparksSnapshot({
         const curTs = (rawTs > 1500000000 && rawTs <= nowSec + 60) ? rawTs : nowSec;
         let filled = false;
         try {
-          const res = await adapters.fetchCrypto1HKlines(id, item);
+          const res = await cryptoKlineFetcher(id, item);
           if (res && Array.isArray(res.points) && res.srcName) {
             const allowCryptoLive = !item?.src || normalizeHistorySourceTag(item.src) === normalizeHistorySourceTag(res.srcName);
             const validated = validateHistoryPoints(res.points, '1D', nowSec, false, Number(item.price) || 0, allowCryptoLive, curTs);
             if (validated.length >= 2) {
               const merged = allowCryptoLive
-                ? mergeRollingSparkPoints(validated, curTs, item.price, { windowSec: SPARK_WINDOW_SEC, maxPoints: SPARK_MAX_POINTS })
+                ? mergeRollingSparkPoints(validated, curTs, item.price, { windowSec: SPARK_WINDOW_SEC, maxPoints: SPARK_MAX_POINTS, minStepSec: 1800 })
                 : downsampleSparkPoints(validated, SPARK_MAX_POINTS);
               if (merged.length >= 2) {
                 nextSparks[id] = { r: '1D', p: merged, s: res.srcName, u: res.srcName };

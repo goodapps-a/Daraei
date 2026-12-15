@@ -2878,7 +2878,7 @@ test('candle timestamps standardize on openTime across Binance and other exchang
     const body = await res.json();
     assert.equal(body.source, 'binance');
     assert.deepEqual(body.points, [[openSecA, 91050], [openSecB, 91180]]);
-    assert.equal(body.resolution, '5m');
+    assert.equal(body.resolution, '30m');
     assert.equal(body.dataStatus, 'live');
     assert.equal(body.lastDataAt, openSecB);
   } finally {

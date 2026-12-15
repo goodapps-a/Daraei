@@ -1,6 +1,6 @@
 // Shared crypto exchange klines history orchestration (runtime-independent)
 import { CHART_KLINE_CONFIG, isPriceItemStale } from '../market/index.js';
-import { normalizeHistorySourceTag, validateHistoryPoints } from './series.js';
+import { normalizeHistorySourceTag, validateHistoryPoints, resampleHistoryPointsForRange, hasSufficientRangeCoverage } from './series.js';
 
 export function formatExchangePair(exchangeName, base, liveItem = null) {
   if (liveItem && exchangeName === liveItem.src && liveItem.pair) {
@@ -12,10 +12,10 @@ export function formatExchangePair(exchangeName, base, liveItem = null) {
 }
 
 export function resolveExchangeHistoryOrder(range, liveSrc = null) {
-  if (range === '1Y') {
-    return [...new Set([liveSrc && liveSrc !== 'okx' ? liveSrc : null, 'kucoin', 'gate', 'okx', 'binance'].filter(Boolean))];
+  if (range === '1Y' || range === '3Y') {
+    return [...new Set([liveSrc && liveSrc !== 'okx' ? liveSrc : null, 'binance', 'kucoin', 'gate', 'okx'].filter(Boolean))];
   }
-  return [...new Set([liveSrc || null, 'kucoin', 'okx', 'gate', 'binance'].filter(Boolean))];
+  return [...new Set([liveSrc || null, 'binance', 'kucoin', 'okx', 'gate'].filter(Boolean))];
 }
 
 export async function resolveExchangeCryptoHistory({
@@ -24,9 +24,14 @@ export async function resolveExchangeCryptoHistory({
   liveItem = null,
   nowSec = Math.floor(Date.now() / 1000),
   sources = {},
-  liveRefTs = 0
+  liveRefTs = 0,
+  overrideInterval = null,
+  overrideLimit = null,
+  skipResample = false
 }) {
-  const [iv, lim] = CHART_KLINE_CONFIG[range] || ['5m', 288];
+  const [defaultIv, defaultLim] = CHART_KLINE_CONFIG[range] || ['30m', 48];
+  const iv = overrideInterval || defaultIv;
+  const lim = Number(overrideLimit) > 0 ? Number(overrideLimit) : defaultLim;
   const base = String(liveItem?.sym || id).toUpperCase();
   const refP = (liveItem && !isPriceItemStale(liveItem, id, nowSec)) ? (liveItem.price || 0) : 0;
   const exchangeOrder = resolveExchangeHistoryOrder(range, liveItem?.src || null);
@@ -37,8 +42,11 @@ export async function resolveExchangeCryptoHistory({
     const pair = formatExchangePair(name, base, liveItem);
     const rawPts = await src.klines(pair, iv, lim);
     const allowCryptoLiveAppend = !liveItem?.src || normalizeHistorySourceTag(liveItem.src) === normalizeHistorySourceTag(name);
-    const points = validateHistoryPoints(rawPts, range, nowSec, false, refP, allowCryptoLiveAppend, liveRefTs);
-    if (points.length >= 2) return { name, points };
+    const validated = validateHistoryPoints(rawPts, range, nowSec, false, refP, allowCryptoLiveAppend, liveRefTs);
+    const points = skipResample ? validated : resampleHistoryPointsForRange(validated, range);
+    if (points.length >= 2 && (skipResample || hasSufficientRangeCoverage(points, range))) {
+      return { name, points };
+    }
     throw new Error('insufficient_points');
   };
 

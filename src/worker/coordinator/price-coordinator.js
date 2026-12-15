@@ -8,7 +8,8 @@ import {
 import {
   HISTORY_BUNDLE_KEY,
   emptyHistoryBundle,
-  normalizeHistoryBundleMeta
+  normalizeHistoryBundleMeta,
+  getStorefrontHistoryTtlSec
 } from '../../shared/history/index.js';
 import { nowS, json, IN_FLIGHT_WAIT_MS, isInFlightStateActive, waitForCoordinationState } from '../http.js';
 import { kvGet, hasPricesKv } from '../services/settings.js';
@@ -35,6 +36,8 @@ import { refreshPricesLocal } from '../market/refresh.js';
 export const MAX_DO_HISTORY_CACHE_ENTRIES = 150;
 export const HISTORY_CACHE_LRU_KEY = 'hist_cache:lru:v1';
 const HISTORY_CACHE_PREFIX = 'hist_cache:v1:';
+const HISTORY_BUNDLE_CHUNK_PREFIX = 'charts:bundle:asset:v1:';
+const HISTORY_BUNDLE_CHUNK_THRESHOLD_BYTES = 92 * 1024;
 
 export class PriceCoordinator {
   constructor(state, env) {
@@ -357,9 +360,32 @@ export class PriceCoordinator {
     try {
       if (this.ctx && this.ctx.storage) {
         const stored = await this.ctx.storage.get(HISTORY_BUNDLE_KEY);
-        if (stored && stored.assets && Object.keys(stored.assets).length > 0) {
-          this.historyBundle = normalizeHistoryBundleMeta(stored);
-          return this.historyBundle;
+        if (stored && stored.assets && typeof stored.assets === 'object') {
+          let mergedAssets = { ...stored.assets };
+          const chunkedIds = Array.isArray(stored._chunkedAssetIds) ? stored._chunkedAssetIds : [];
+          if (chunkedIds.length > 0) {
+            const loadedChunks = await Promise.all(
+              chunkedIds.map(async (aid) => {
+                try {
+                  const data = await this.ctx.storage.get(`${HISTORY_BUNDLE_CHUNK_PREFIX}${aid}`);
+                  return [aid, data];
+                } catch {
+                  return [aid, null];
+                }
+              })
+            );
+            for (const [aid, data] of loadedChunks) {
+              if (data && typeof data === 'object' && Object.keys(data).length > 0) {
+                mergedAssets[aid] = data;
+              }
+            }
+          }
+          if (Object.keys(mergedAssets).length > 0) {
+            const cleanStored = { ...stored, assets: mergedAssets };
+            delete cleanStored._chunkedAssetIds;
+            this.historyBundle = normalizeHistoryBundleMeta(cleanStored);
+            return this.historyBundle;
+          }
         }
       }
     } catch (e) {
@@ -391,7 +417,50 @@ export class PriceCoordinator {
     }
     try {
       if (this.ctx && this.ctx.storage) {
-        await this.ctx.storage.put(HISTORY_BUNDLE_KEY, normalized);
+        const prevChunkedIds = new Set(Object.keys(this.historyBundle?.assets || {}));
+        const serializedLen = JSON.stringify(normalized).length;
+        if (serializedLen <= HISTORY_BUNDLE_CHUNK_THRESHOLD_BYTES) {
+          await this.ctx.storage.put(HISTORY_BUNDLE_KEY, normalized);
+          if (typeof this.ctx.storage.list === 'function') {
+            try {
+              const oldChunks = await this.ctx.storage.list({ prefix: HISTORY_BUNDLE_CHUNK_PREFIX });
+              if (oldChunks && typeof oldChunks.keys === 'function') {
+                const delKeys = Array.from(oldChunks.keys());
+                if (delKeys.length > 0) {
+                  await Promise.allSettled(delKeys.map((k) => this.ctx.storage.delete(k)));
+                }
+              }
+            } catch {}
+          }
+        } else {
+          const coreAssets = {};
+          const chunkedIds = [];
+          const chunkPuts = [];
+          for (const [aid, rangesObj] of Object.entries(normalized.assets || {})) {
+            if (aid === 'usd' || aid === 'usdt') {
+              coreAssets[aid] = rangesObj;
+            } else {
+              chunkedIds.push(aid);
+              chunkPuts.push(this.ctx.storage.put(`${HISTORY_BUNDLE_CHUNK_PREFIX}${aid}`, rangesObj));
+            }
+          }
+          const manifest = {
+            ...normalized,
+            assets: coreAssets,
+            _chunkedAssetIds: chunkedIds
+          };
+          await Promise.all([this.ctx.storage.put(HISTORY_BUNDLE_KEY, manifest), ...chunkPuts]);
+          const nextChunkSet = new Set(chunkedIds);
+          const staleChunkKeys = [];
+          for (const prevAid of prevChunkedIds) {
+            if (prevAid !== 'usd' && prevAid !== 'usdt' && !nextChunkSet.has(prevAid)) {
+              staleChunkKeys.push(`${HISTORY_BUNDLE_CHUNK_PREFIX}${prevAid}`);
+            }
+          }
+          if (staleChunkKeys.length > 0) {
+            await Promise.allSettled(staleChunkKeys.map((k) => this.ctx.storage.delete(k)));
+          }
+        }
       }
       this.historyBundle = normalized;
       this.historyBundleLoaded = true;
@@ -556,7 +625,7 @@ export class PriceCoordinator {
     await this._ensureCacheVersionLoaded();
     const t = Number.isFinite(nowSec) ? Math.floor(nowSec) : nowS();
     const cacheKey = `${id}:${range}`;
-    const ttlSec = range === '1H' || range === '1D' ? 60 : 900;
+    const ttlSec = getStorefrontHistoryTtlSec(range);
 
     // ۱. بررسی کش تازه‌سازی‌شدهٔ موجود در DO (جلوگیری از کار تکراری حتی بعد از خطا/انقضای کش دیگر Isolateها)
     const cachedEntry = await this._getHistoryCacheEntry(id, range);
@@ -761,6 +830,14 @@ export class PriceCoordinator {
               }
             } catch (e) {
               failedOps.push({ op: 'list_hist_cache', error: e?.message || 'list_failed' });
+            }
+            try {
+              const listedChunks = await this.ctx.storage.list({ prefix: HISTORY_BUNDLE_CHUNK_PREFIX });
+              if (listedChunks && typeof listedChunks.keys === 'function') {
+                for (const k of listedChunks.keys()) keysToDelete.add(k);
+              }
+            } catch (e) {
+              failedOps.push({ op: 'list_bundle_chunks', error: e?.message || 'list_failed' });
             }
           }
           const keyList = Array.from(keysToDelete);

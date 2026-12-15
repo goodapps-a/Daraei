@@ -3,7 +3,7 @@ import { preservePricePrecision } from '../market/index.js';
 
 export const SPARKS_SNAPSHOT_KEY = 'sparks:snapshot:v1';
 export const SPARKS_SNAPSHOT_VERSION = 1;
-export const SPARK_MAX_POINTS = 28;
+export const SPARK_MAX_POINTS = 48;
 export const SPARK_WINDOW_SEC = 86400;
 
 export function downsampleSparkPoints(rawPoints, maxPoints = SPARK_MAX_POINTS) {
@@ -32,25 +32,142 @@ export function downsampleSparkPoints(rawPoints, maxPoints = SPARK_MAX_POINTS) {
   }
   if (deduped.length <= cap) return deduped;
 
-  const out = [deduped[0]];
-  const innerCount = cap - 2;
-  const span = deduped.length - 1;
-  let lastIdx = 0;
-  for (let i = 1; i <= innerCount; i++) {
-    const idx = Math.min(span - 1, Math.max(lastIdx + 1, Math.round((i * span) / (cap - 1))));
-    if (idx < span && idx > lastIdx) {
-      out.push(deduped[idx]);
-      lastIdx = idx;
+  // Time-based extrema-preserving (min/max) downsampling across interior buckets so peaks/troughs AND full time span stay balanced
+  const n = deduped.length;
+  const picked = new Set([0, n - 1]);
+  const innerTarget = cap - 2;
+  const innerStart = 1;
+  const innerEnd = n - 2;
+  const innerCount = n - 2;
+
+  if (innerTarget > 0 && innerCount > 0) {
+    const pairBuckets = Math.floor(innerTarget / 2);
+    const tFirst = deduped[0][0];
+    const tLast = deduped[n - 1][0];
+    const timeSpan = tLast - tFirst;
+    if (pairBuckets > 0) {
+      if (tFirst > 1500000000 && timeSpan > 0) {
+        let cursor = innerStart;
+        for (let b = 0; b < pairBuckets; b++) {
+          const bEndTs = tFirst + ((b + 1) * timeSpan) / pairBuckets;
+          let bStart = cursor;
+          while (cursor <= innerEnd && (b === pairBuckets - 1 || deduped[cursor][0] < bEndTs)) {
+            cursor++;
+          }
+          const bEnd = cursor - 1;
+          if (bStart > bEnd) continue;
+          let minIdx = bStart;
+          let maxIdx = bStart;
+          let minVal = deduped[bStart][1];
+          let maxVal = deduped[bStart][1];
+          for (let k = bStart + 1; k <= bEnd; k++) {
+            const v = deduped[k][1];
+            if (v < minVal) {
+              minVal = v;
+              minIdx = k;
+            }
+            if (v > maxVal) {
+              maxVal = v;
+              maxIdx = k;
+            }
+          }
+          picked.add(minIdx);
+          if (maxIdx !== minIdx) {
+            picked.add(maxIdx);
+          } else if (bEnd > bStart) {
+            picked.add(minIdx === bStart ? bEnd : bStart);
+          }
+        }
+      } else {
+        for (let b = 0; b < pairBuckets; b++) {
+          const bStart = innerStart + Math.floor((b * innerCount) / pairBuckets);
+          const bEnd = Math.min(innerEnd, innerStart + Math.floor(((b + 1) * innerCount) / pairBuckets) - 1);
+          if (bStart > bEnd) continue;
+          let minIdx = bStart;
+          let maxIdx = bStart;
+          let minVal = deduped[bStart][1];
+          let maxVal = deduped[bStart][1];
+          for (let k = bStart + 1; k <= bEnd; k++) {
+            const v = deduped[k][1];
+            if (v < minVal) {
+              minVal = v;
+              minIdx = k;
+            }
+            if (v > maxVal) {
+              maxVal = v;
+              maxIdx = k;
+            }
+          }
+          picked.add(minIdx);
+          if (maxIdx !== minIdx) {
+            picked.add(maxIdx);
+          } else if (bEnd > bStart) {
+            picked.add(minIdx === bStart ? bEnd : bStart);
+          }
+        }
+      }
+    }
+
+    // Fill any remaining slots evenly so output length is always exact `cap`
+    if (picked.size < cap) {
+      const remaining = [];
+      for (let i = 1; i < n - 1; i++) {
+        if (!picked.has(i)) remaining.push(i);
+      }
+      const need = cap - picked.size;
+      for (let j = 0; j < need && remaining.length > 0; j++) {
+        const rIdx = Math.min(remaining.length - 1, Math.floor(((j + 0.5) * remaining.length) / need));
+        picked.add(remaining[rIdx]);
+      }
+      if (picked.size < cap) {
+        for (let i = 1; i < n - 1 && picked.size < cap; i++) {
+          picked.add(i);
+        }
+      }
     }
   }
-  out.push(deduped[span]);
-  return out;
+
+  return Array.from(picked)
+    .sort((a, b) => a - b)
+    .slice(0, cap)
+    .map((idx) => deduped[idx]);
+}
+
+export function hasSparkSeriesGap(points, nowSec = Math.floor(Date.now() / 1000), opts = {}) {
+  if (!Array.isArray(points) || points.length < 6) return true;
+  const maxInteriorGapSec = Math.max(1800, Number(opts.maxInteriorGapSec) || 7200);
+  const maxTailGapSec = Math.max(1800, Number(opts.maxTailGapSec) || 7200);
+  let maxDiff = 0;
+  for (let i = 1; i < points.length; i++) {
+    const prevTs = Number(points[i - 1]?.[0] || 0);
+    const curTs = Number(points[i]?.[0] || 0);
+    if (!(prevTs > 1500000000) || !(curTs > prevTs)) continue;
+    const diff = curTs - prevTs;
+    if (diff > maxDiff) maxDiff = diff;
+    if (diff > maxInteriorGapSec) return true;
+  }
+  const firstTs = Number(points[0]?.[0] || 0);
+  const lastTs = Number(points[points.length - 1]?.[0] || 0);
+  if (!(firstTs > 1500000000) || !(lastTs > firstTs)) return true;
+  if (nowSec > 1500000000 && nowSec - lastTs > maxTailGapSec) return true;
+  // Detect lopsided 1-minute tail crowding when an earlier >90m gap exists
+  const span = lastTs - firstTs;
+  if (points.length >= 20 && span >= 21600 && maxDiff > 5400) {
+    const tailCutoff = lastTs - span * 0.15;
+    let tailCount = 0;
+    for (let i = 0; i < points.length; i++) {
+      if (Number(points[i]?.[0] || 0) >= tailCutoff) tailCount++;
+    }
+    if (tailCount / points.length > 0.6) return true;
+  }
+  return false;
 }
 
 export function mergeRollingSparkPoints(existingPoints, nowTs, livePrice, opts = {}) {
   const t = Math.floor(Number(nowTs) || 0);
   const windowSec = Math.max(3600, Math.floor(Number(opts.windowSec) || SPARK_WINDOW_SEC));
   const maxPoints = Math.max(2, Math.floor(Number(opts.maxPoints) || SPARK_MAX_POINTS));
+  const minStepSec = Math.max(0, Math.floor(Number(opts.minStepSec) || 0));
   const minTs = t > 1500000000 ? (t - windowSec - 300) : 0;
   const maxTs = t > 1500000000 ? (t + 600) : Number.MAX_SAFE_INTEGER;
   const combined = [];
@@ -66,9 +183,22 @@ export function mergeRollingSparkPoints(existingPoints, nowTs, livePrice, opts =
       }
     }
   }
+  combined.sort((a, b) => a[0] - b[0]);
   const cleanLive = preservePricePrecision(livePrice);
   if (t > 1500000000 && cleanLive > 0) {
-    combined.push([t, cleanLive]);
+    const last = combined.length ? combined[combined.length - 1] : null;
+    if (
+      minStepSec > 0 &&
+      last &&
+      t >= last[0] &&
+      (t - last[0] < minStepSec || Math.floor(t / minStepSec) === Math.floor(last[0] / minStepSec))
+    ) {
+      if (cleanLive !== last[1]) {
+        combined[combined.length - 1] = [t, cleanLive];
+      }
+    } else {
+      combined.push([t, cleanLive]);
+    }
   }
   return downsampleSparkPoints(combined, maxPoints);
 }

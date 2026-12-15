@@ -11,6 +11,7 @@ import { resetRateLimitState } from './worker/db/rate-limit.js';
 import { resetAlertsState } from './worker/services/alerts.js';
 import { resetUserDataState, ageUserDataCacheForTests } from './worker/services/user-data.js';
 import { resetSessionState } from './worker/auth/session.js';
+import { resetOAuthState } from './worker/auth/oauth.js';
 import { resetSettingsState } from './worker/services/settings.js';
 import { resetMigrationState } from './worker/db/migrations.js';
 import { resetSparksBuilderState } from './worker/market/sparks.js';
@@ -75,6 +76,7 @@ export function __resetWorkerStateForTests() {
   resetAlertsState();
   resetUserDataState();
   resetSessionState();
+  resetOAuthState();
   resetSettingsState();
   resetMigrationState();
   resetSparksBuilderState();

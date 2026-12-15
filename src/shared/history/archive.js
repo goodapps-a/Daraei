@@ -14,7 +14,9 @@ import {
   selectConsistentIntradaySeries,
   isArchiveAnchorCompatible,
   isLivePointCompatibleWithChart,
-  parseArchiveRecTs
+  parseArchiveRecTs,
+  resampleHistoryPointsForRange,
+  HISTORY_RESAMPLE_TARGET_POINTS
 } from './series.js';
 
 export function extractIranMarket1DAnchors(jIm, { windowStart, upperBoundTs, nowSec }) {
@@ -177,7 +179,7 @@ export async function resolveArchiveHistory({
 
   const span = CHART_RANGES[range] || 86400;
   const minTs = nowSec - span;
-  const maxSlice = range === '3D' ? 10 : range === '1W' ? 18 : range === '1M' ? 45 : 400;
+  const maxSlice = range === '3D' ? 10 : range === '1W' ? 18 : range === '1M' ? 45 : range === '3Y' ? 1200 : 400;
   const liveSrc = normalizeHistorySourceTag(liveItem?.src);
   const curPrice = (liveItem && Number(liveItem.price) > 0 && !isPriceItemStale(liveItem, id, nowSec))
     ? preservePricePrecision(liveItem.price)
@@ -296,9 +298,19 @@ export async function resolveArchiveHistory({
     }
   };
 
-  // ۲. برای بازه‌های چندروزه و بلندمدت (3D, 1W, 1M, 1Y): ابتدا اولویت با تاریخچه سه‌لایه D1 مرحله ۳ در صورت پوشش کافی بازه (صفر درخواست خارجی اضافه)
+  const finalizeMultiDaySeries = (pts, sourceTag) => {
+    if (!Array.isArray(pts) || pts.length < 2) return pts || [];
+    // برای داده‌های خام d1_intraday در دیتابیس تازه/کم‌داده، نقاط دقیق فقط وقتی بیش از سقف بازه باشند نمونه‌برداری می‌شوند
+    const targetCap = HISTORY_RESAMPLE_TARGET_POINTS[range] || 0;
+    if (sourceTag === 'd1_intraday' && targetCap > 0 && pts.length <= targetCap) {
+      return pts;
+    }
+    return resampleHistoryPointsForRange(pts, range);
+  };
+
+  // ۲. برای بازه‌های چندروزه و بلندمدت (3D, 1W, 1M, 1Y, 3Y): ابتدا اولویت با تاریخچه سه‌لایه D1 مرحله ۳ در صورت پوشش کافی بازه (صفر درخواست خارجی اضافه)
   let preloadedD1Fallback = null;
-  if ((range === '3D' || range === '1W' || range === '1M' || range === '1Y') && typeof adapters.getMultiDayFallbackPoints === 'function') {
+  if ((range === '3D' || range === '1W' || range === '1M' || range === '1Y' || range === '3Y') && typeof adapters.getMultiDayFallbackPoints === 'function') {
     const rawFallbackRes = await adapters.getMultiDayFallbackPoints(id, minTs, nowSec, range);
     const rawFallback = Array.isArray(rawFallbackRes)
       ? rawFallbackRes
@@ -315,7 +327,7 @@ export async function resolveArchiveHistory({
     });
     if (consistentObjFallback.points.length >= 2) {
       preloadedD1Fallback = {
-        points: consistentObjFallback.points,
+        points: finalizeMultiDaySeries(consistentObjFallback.points, fallbackSource),
         source: fallbackSource,
         chartSource: consistentObjFallback.canonicalSource || null
       };
@@ -339,7 +351,7 @@ export async function resolveArchiveHistory({
       const out = extractIranMarketMultiDay(imMultiSettled.value, { minTs, nowSec, maxSlice });
       if (out.length >= 2 || (out.length >= 1 && (recentIntradayForTail.length || curPrice > 0))) {
         appendCompatibleMultiLiveTail(out, 'iran_market');
-        if (out.length >= 2) return { points: out, source: 'iran_market', chartSource: 'iran_market' };
+        if (out.length >= 2) return { points: finalizeMultiDaySeries(out, 'iran_market'), source: 'iran_market', chartSource: 'iran_market' };
       }
     } catch {}
     return null;
@@ -351,7 +363,7 @@ export async function resolveArchiveHistory({
       const out = extractNerkharaMultiDay(naMultiSettled.value, { minTs, nowSec, maxSlice });
       if (out.length >= 2 || (out.length >= 1 && (recentIntradayForTail.length || curPrice > 0))) {
         appendCompatibleMultiLiveTail(out, 'nerkhara');
-        if (out.length >= 2) return { points: out, source: 'nerkhara', chartSource: 'nerkhara' };
+        if (out.length >= 2) return { points: finalizeMultiDaySeries(out, 'nerkhara'), source: 'nerkhara', chartSource: 'nerkhara' };
       }
     } catch {}
     return null;
@@ -372,7 +384,7 @@ export async function resolveArchiveHistory({
         const out = extractNerkhsanjMultiDay(text, key, { minTs, nowSec, maxSlice });
         if (out.length >= 2 || (out.length >= 1 && (recentIntradayForTail.length || curPrice > 0))) {
           appendCompatibleMultiLiveTail(out, 'nerkhsanj');
-          if (out.length >= 2) return { points: out, source: 'nerkhsanj', chartSource: 'nerkhsanj' };
+          if (out.length >= 2) return { points: finalizeMultiDaySeries(out, 'nerkhsanj'), source: 'nerkhsanj', chartSource: 'nerkhsanj' };
         }
       }
     } catch {}
@@ -393,6 +405,6 @@ export function hasSufficientD1MultiDayCoverage(points, range, nowSec = Math.flo
   if (range === '3D') return points.length >= 6 && firstTs <= nowSec - 36 * 3600;
   if (range === '1W') return points.length >= 8 && firstTs <= nowSec - 3 * 86400;
   if (range === '1M') return points.length >= 12 && firstTs <= nowSec - 10 * 86400;
-  if (range === '1Y') return points.length >= 15 && firstTs <= nowSec - 60 * 86400;
+  if (range === '1Y' || range === '3Y') return points.length >= 15 && firstTs <= nowSec - 60 * 86400;
   return false;
 }

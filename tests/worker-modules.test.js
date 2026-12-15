@@ -42,7 +42,7 @@ import worker, {
 import { D1_HISTORY_ASSET_IDS } from '../src/shared/market/index.js';
 import { SPARK_WINDOW_SEC, SPARKS_SNAPSHOT_KEY } from '../src/shared/sparks/index.js';
 
-import { sha256 } from '../src/shared/security/index.js';
+import { sha256, sha256Hex, b64u, createSignedOAuthState } from '../src/shared/security/index.js';
 import { HttpError, verifyCsrf, withIsolatedPrivateHeaders } from '../src/worker/http.js';
 import { getLastD1RecordedMap, getDirtySparksSinceMap } from '../src/worker/market/d1-history.js';
 import { createSignedToken, verifySignedToken, currentUser, requireAdmin, requirePrimaryAdmin } from '../src/worker/auth/session.js';
@@ -1959,7 +1959,10 @@ test('worker-modules: Stage 3 preserves legacy WITHOUT ROWID / pre-src raw data,
   db.prepare('INSERT INTO price_history_v2 (asset_id, t, price, src) VALUES (?, ?, ?, ?)').run('usd', now - 1200, 91900, 'nerkhara');
   db.prepare('INSERT INTO price_history_v2 (asset_id, t, price, src) VALUES (?, ?, ?, ?)').run('usd', now - 900, 99999, 'bonbast');
 
-  // Seed permanent daily point from 250 days ago (simulating post-1Y / long-term daily archive without raw/hourly)
+  // Seed permanent daily points from 450d and 250d ago (simulating post-3Y & post-1Y daily archive without raw/hourly)
+  db.prepare(
+    'INSERT INTO price_history_daily (asset_id, day_ts, price, open_price, high_price, low_price, samples, src, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
+  ).run('usd', baseDay - 450 * 86400, 74000, 73800, 74200, 73700, 8, 'nerkhara', now);
   db.prepare(
     'INSERT INTO price_history_daily (asset_id, day_ts, price, open_price, high_price, low_price, samples, src, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
   ).run('usd', baseDay - 250 * 86400, 79500, 79200, 79800, 79100, 8, 'nerkhara', now);
@@ -2016,17 +2019,23 @@ test('worker-modules: Stage 3 preserves legacy WITHOUT ROWID / pre-src raw data,
 
     const res1M = await history(histEnv, new URL('https://darayi.example/api/history?id=usd&range=1M'));
     const body1M = await res1M.json();
-    assert.ok(body1M.points.length >= 15, `1M fallback must recover hourly D1 summaries after raw >7d cleanup, got ${body1M.points.length}`);
+    assert.ok(body1M.points.length >= 6, `1M fallback must recover daily-resampled hourly D1 summaries after raw >7d cleanup, got ${body1M.points.length}`);
     assert.equal(body1M.source, 'd1_hourly');
-    assert.equal(body1M.resolution, '1h');
+    assert.equal(body1M.resolution, '1d');
     assert.equal(body1M.dataStatus, 'archived');
 
     const res1Y = await history(histEnv, new URL('https://darayi.example/api/history?id=usd&range=1Y'));
     const body1Y = await res1Y.json();
-    assert.ok(body1Y.points.length >= 5, `1Y fallback must recover permanent daily D1 summaries, got ${body1Y.points.length}`);
+    assert.ok(body1Y.points.length >= 4, `1Y fallback must recover weekly-resampled permanent daily D1 summaries, got ${body1Y.points.length}`);
     assert.equal(body1Y.source, 'd1_daily');
-    assert.equal(body1Y.resolution, '1d');
+    assert.equal(body1Y.resolution, '1w');
     assert.equal(body1Y.points[0][1], 79500, '250-day-old permanent daily point must appear in 1Y fallback');
+
+    const res3Y = await history(histEnv, new URL('https://darayi.example/api/history?id=usd&range=3Y'));
+    const body3Y = await res3Y.json();
+    assert.ok(body3Y.points.length >= 2, `3Y fallback must recover monthly-resampled permanent daily D1 summaries, got ${body3Y.points.length}`);
+    assert.equal(body3Y.source, 'd1_daily');
+    assert.equal(body3Y.resolution, '1mo');
 
     // Stage 2 sparklines compatibility: build once then verify steady-state keeps 0 D1 SELECTs / 0 Rows Read
     const itemsLive = { usd: { price: 92000, src: 'nerkhara', t: now, sourceTimestamp: now } };
@@ -2355,11 +2364,11 @@ test('worker-modules (Stage 4 Part A): Cron precomputes USD (3-tier D1) & USDT b
   const now = Math.floor(Date.now() / 1000);
   const baseDay = Math.floor(now / 86400) * 86400;
 
-  // Seed rich 3-tier USD history in D1 so multi-day ranges satisfy hasSufficientD1MultiDayCoverage with 0 external archive fetches
-  for (let d = 90; d >= 2; d -= 4) {
+  // Seed rich 3-tier USD history in D1 spanning >400d so all multi-day ranges (including 3Y) satisfy coverage with 0 external archive fetches
+  for (let d = 450; d >= 2; d -= 15) {
     dbRaw.prepare(
       'INSERT INTO price_history_daily (asset_id, day_ts, price, open_price, high_price, low_price, samples, src, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
-    ).run('usd', baseDay - d * 86400, 86000 + (90 - d) * 60, 85900, 86200, 85800, 6, 'nerkhara', now);
+    ).run('usd', baseDay - d * 86400, 78000 + (450 - d) * 30, 77900, 78200, 77800, 6, 'nerkhara', now);
   }
   for (let h = 15 * 24; h >= 2; h -= 4) {
     dbRaw.prepare(
@@ -2414,11 +2423,23 @@ test('worker-modules (Stage 4 Part A): Cron precomputes USD (3-tier D1) & USDT b
       fetchStats.wallex++;
       const parsed = new URL(u);
       const res = parsed.searchParams.get('resolution') || '15';
-      const step = res === '1' ? 120 : res === '15' ? 900 : res === '60' ? 14400 : 5 * 86400;
       const ptsT = [], ptsC = [];
-      for (let i = 18; i >= 1; i--) {
-        ptsT.push(now - i * step);
-        ptsC.push(91800 + (18 - i) * 20);
+      if (res === '1D') {
+        for (let d = 450; d >= 40; d -= 20) {
+          ptsT.push(now - d * 86400);
+          ptsC.push(84000 + (450 - d) * 18);
+        }
+        for (let d = 30; d >= 2; d -= 2) {
+          ptsT.push(now - d * 86400);
+          ptsC.push(91200 + (30 - d) * 30);
+        }
+      } else {
+        const step = res === '1' ? 120 : res === '15' ? 900 : 14400;
+        const count = res === '60' ? 30 : 18;
+        for (let i = count; i >= 1; i--) {
+          ptsT.push(now - i * step);
+          ptsC.push(91800 + (count - i) * 20);
+        }
       }
       return new Response(JSON.stringify({ s: 'ok', t: ptsT, c: ptsC }), { status: 200, headers: { 'content-type': 'application/json' } });
     }
@@ -2440,10 +2461,16 @@ test('worker-modules (Stage 4 Part A): Cron precomputes USD (3-tier D1) & USDT b
 
     const storedBundle = JSON.parse(kvMap.get('charts:bundle:v1'));
     for (const aid of ['usd', 'usdt']) {
-      for (const r of ['1H', '1D', '3D', '1W', '1M', '1Y']) {
+      for (const r of ['1H', '1D', '3D', '1W', '1M', '1Y', '3Y']) {
         assert.ok(storedBundle.assets[aid]?.[r]?.data?.points?.length >= 2, `Missing precomputed ${aid}:${r}`);
       }
     }
+    assert.equal(storedBundle.assets.usd['3Y'].data.resolution, '1mo');
+    assert.equal(storedBundle.assets.usdt['3D'].data.resolution, '4h');
+    assert.equal(storedBundle.assets.usdt['1W'].data.resolution, '6h');
+    assert.equal(storedBundle.assets.usdt['1M'].data.resolution, '1d');
+    assert.equal(storedBundle.assets.usdt['1Y'].data.resolution, '1w');
+    assert.equal(storedBundle.assets.usdt['3Y'].data.resolution, '1mo');
     assert.equal(storedBundle.assets.usd['1Y'].data.source, 'd1_daily');
     assert.equal(storedBundle.assets.usd['1M'].data.source, 'd1_hourly');
     assert.equal(storedBundle.assets.usd['1D'].data.points.some((p) => p[1] === 99999), false);
@@ -2641,7 +2668,7 @@ test('worker-modules (Stage 4 Part B): Cross-Isolate single-flight crypto coales
 
     // 2. Scenario 5 & 6: Expire cache + inject external upstream 503 -> preserves valid prior BTC points with stale metadata & cooldown!
     const origDateNow = Date.now;
-    Date.now = () => origDateNow() + 90 * 1000; // Past 60s TTL for 1D
+    Date.now = () => origDateNow() + 320 * 1000; // Past 300s storefront TTL for 1D
     try {
       failUpstream = true;
       __resetWorkerStateForTests();
@@ -2666,7 +2693,7 @@ test('worker-modules (Stage 4 Part B): Cross-Isolate single-flight crypto coales
 
       // Heal upstream + verify expiry recovers cleanly
       failUpstream = false;
-      Date.now = () => origDateNow() + 140 * 1000; // Past 30s failure cooldown
+      Date.now = () => origDateNow() + 370 * 1000; // Past 30s failure cooldown
       __resetWorkerStateForTests();
       const recoveredBtcRes = await history(env, new URL('https://darayi.example/api/history?id=btc&range=1D'), { waitUntil() {} });
       const recoveredBtcBody = await recoveredBtcRes.json();
@@ -5030,12 +5057,520 @@ test('worker-modules (Fix B final audit): warm-isolate crypto updates persist to
   }
 });
 
+test('worker-modules (Storefront Parity): canonical 1D history matches sparks with 0 external fetches, Cron respects Free Tier subrequest budget, and DO shards large bundles safely', async () => {
+  __resetWorkerStateForTests();
+  const schemaSql = fs.readFileSync(path.join(rootDir, 'schema.sql'), 'utf8');
+  const dbRaw = new DatabaseSync(':memory:');
+  dbRaw.exec(schemaSql);
 
+  const now = Math.floor(Date.now() / 1000);
+  for (let h = 24; h >= 1; h--) {
+    dbRaw.prepare('INSERT INTO price_history_v2 (asset_id, t, price, src) VALUES (?, ?, ?, ?)').run('usd', now - h * 3600, 91000 + (24 - h) * 30, 'nerkhara');
+    dbRaw.prepare('INSERT INTO price_history_v2 (asset_id, t, price, src) VALUES (?, ?, ?, ?)').run('gold18', now - h * 3600, 6200000 + (24 - h) * 5000, 'nerkhara');
+  }
 
+  const { env, doStore, kvMap } = createStage4InstrumentedEnv(dbRaw);
+  let klineFetchCount = 0;
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (input) => {
+    const u = typeof input === 'string' ? input : input?.url || '';
+    if (u === 'https://nerkhara.com/api/v1/latest.json') {
+      const iso = new Date().toISOString();
+      return new Response(JSON.stringify({
+        stale: false,
+        generated_utc: iso,
+        items: [
+          { id: 'usd', price: 91800, unit: 'IRT', updated_utc: iso },
+          { id: 'usdt', price: 92000, unit: 'IRT', updated_utc: iso },
+          { id: 'gold-18k', price: 6330000, unit: 'IRT', updated_utc: iso }
+        ]
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (u === 'https://api.kucoin.com/api/v1/market/allTickers') {
+      const ticker = [
+        { symbol: 'BTC-USDT', last: '96000', changeRate: '0.02', volValue: '9999999' },
+        { symbol: 'ETH-USDT', last: '3400', changeRate: '0.01', volValue: '8888888' },
+        { symbol: 'SOL-USDT', last: '210', changeRate: '0.03', volValue: '7777777' },
+        { symbol: 'BNB-USDT', last: '650', changeRate: '0.01', volValue: '6666666' },
+        { symbol: 'XRP-USDT', last: '2.4', changeRate: '0.02', volValue: '5555555' },
+        { symbol: 'TON-USDT', last: '5.5', changeRate: '0.01', volValue: '4444444' },
+        { symbol: 'DOGE-USDT', last: '0.35', changeRate: '0.04', volValue: '3333333' },
+        ...Array.from({ length: 15 }, (_, idx) => ({
+          symbol: `TOK${idx + 1}-USDT`,
+          last: String(10 + idx),
+          changeRate: '0.01',
+          volValue: String(200000 - idx * 5000)
+        }))
+      ];
+      return new Response(JSON.stringify({ data: { time: Date.now(), ticker } }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (u.startsWith('https://api.kucoin.com/api/v1/market/candles?')) {
+      klineFetchCount++;
+      const parsed = new URL(u);
+      const sym = parsed.searchParams.get('symbol') || 'BTC-USDT';
+      const type = parsed.searchParams.get('type') || '30min';
+      const step = type === '30min' ? 1800 : type === '1day' ? 86400 : type === '4hour' ? 14400 : 300;
+      const base = sym.startsWith('BTC') ? 95000 : sym.startsWith('ETH') ? 3300 : sym.startsWith('DOGE') ? 0.32 : 100;
+      const candles = [];
+      for (let i = 20; i >= 1; i--) {
+        candles.push([String(now - i * step), String(base), String(+(base * (1 + (20 - i) * 0.002)).toFixed(4))]);
+      }
+      return new Response(JSON.stringify({ data: candles }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (u.startsWith('https://api.wallex.ir/v1/udf/history?')) {
+      const parsed = new URL(u);
+      const res = parsed.searchParams.get('resolution') || '15';
+      const step = res === '1' ? 120 : res === '15' ? 900 : res === '60' ? 14400 : 5 * 86400;
+      const ptsT = [], ptsC = [];
+      for (let i = 18; i >= 1; i--) {
+        ptsT.push(now - i * step);
+        ptsC.push(91600 + (18 - i) * 20);
+      }
+      return new Response(JSON.stringify({ s: 'ok', t: ptsT, c: ptsC }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    return new Response('{}', { status: 404 });
+  };
 
+  try {
+    // 1. Run Cron with strict Free-Tier extra external fetch cap (maxExtraExternalFetches: 6)
+    await runCron(env, { maxExtraExternalFetches: 6 });
+    const sparksBody = await (await worker.fetch(new Request('https://darayi.example/api/sparks'), env, { waitUntil() {} })).json();
+    assert.ok(sparksBody.sparks.doge?.p?.length >= 2, 'Non-precomputed DOGE must have canonical 1D sparkline');
+    assert.ok(sparksBody.sparks.btc?.p?.length >= 2, 'Priority BTC must have canonical 1D sparkline');
+    assert.ok(sparksBody.sparks.gold18?.p?.length >= 2, 'Priority gold18 must have canonical 1D sparkline');
 
+    // 2. Cold Isolate /api/history?range=1D for BTC, gold18, and non-precomputed DOGE -> 0 external fetches and 100% identical points to sparks!
+    __resetWorkerStateForTests();
+    const klinesBeforeUsers = klineFetchCount;
+    const [btcHist, dogeHist, goldHist] = await Promise.all([
+      history(env, new URL('https://darayi.example/api/history?id=btc&range=1D'), { waitUntil() {} }).then((r) => r.json()),
+      history(env, new URL('https://darayi.example/api/history?id=doge&range=1D'), { waitUntil() {} }).then((r) => r.json()),
+      history(env, new URL('https://darayi.example/api/history?id=gold18&range=1D'), { waitUntil() {} }).then((r) => r.json())
+    ]);
+    assert.equal(klineFetchCount, klinesBeforeUsers, 'Opening 1D history for precomputed AND non-precomputed assets must make 0 external exchange calls');
+    assert.deepEqual(btcHist.points, sparksBody.sparks.btc.p, 'BTC 1D history points must match mini sparkline 100%');
+    assert.deepEqual(dogeHist.points, sparksBody.sparks.doge.p, 'DOGE 1D history points must match mini sparkline 100%');
+    assert.deepEqual(goldHist.points, sparksBody.sparks.gold18.p, 'gold18 1D history points must match mini sparkline 100%');
 
+    // 3. Verify DO bundle chunking (>92KB) persists and reloads seamlessly across DO restarts without exceeding DO 128KiB per-key limit
+    const bigAssets = {};
+    const bigPts = Array.from({ length: 240 }, (_, i) => [now - (240 - i) * 3600, 90000 + i]);
+    for (const aid of ['usd', 'usdt', 'btc', 'eth', 'sol', 'bnb', 'xrp', 'ton', 'gold18', 'coin']) {
+      bigAssets[aid] = {};
+      for (const r of ['1H', '1D', '3D', '1W', '1M', '1Y']) {
+        bigAssets[aid][r] = { cachedAt: now, data: { id: aid, range: r, currency: 'USDT', points: bigPts } };
+      }
+    }
+    const bigBundle = {
+      version: 1,
+      bundleId: `hbundle_${now + 500}_99`,
+      bundleSeq: 99,
+      updatedAt: now + 500,
+      checkedAt: now + 500,
+      sig: 'sig_big_chunked',
+      assets: bigAssets
+    };
+    const stub = env.PRICE_COORDINATOR.get(env.PRICE_COORDINATOR.idFromName('global-price-coordinator'));
+    const saveRes = await stub.fetch(new Request('https://price-coordinator.internal/history-bundle', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ fromCron: true, bundle: bigBundle })
+    }));
+    assert.equal(saveRes.status, 200);
+    assert.ok(Array.isArray(doStore.get('charts:bundle:v1')?._chunkedAssetIds), 'Oversized bundle must transparently shard extra assets in DO storage');
+    assert.ok(doStore.has('charts:bundle:asset:v1:btc'), 'Chunked asset key must exist in DO storage');
+    assert.ok(JSON.stringify(doStore.get('charts:bundle:v1')).length < 120 * 1024, 'Root charts:bundle:v1 key must stay safely under DO 128KiB limit');
 
+    // Simulate fresh PriceCoordinator instance reloading from DO storage
+    const freshDo = new PriceCoordinator({ storage: {
+      async get(k) { return doStore.get(k); },
+      async put(k, v) { doStore.set(k, v); },
+      async delete(k) { doStore.delete(k); },
+      async list(opts = {}) {
+        const out = new Map();
+        const p = opts?.prefix || '';
+        for (const [k, v] of doStore.entries()) if (!p || k.startsWith(p)) out.set(k, v);
+        return out;
+      }
+    } }, env);
+    const reloadedRes = await freshDo.fetch(new Request('https://price-coordinator.internal/history-bundle', { method: 'GET' }));
+    const reloadedBody = await reloadedRes.json();
+    assert.equal(reloadedBody.bundle.assets.btc['1Y'].data.points.length, 240, 'Reloaded DO must transparently reassemble chunked extra assets');
+    assert.equal(reloadedBody.bundle.assets.usd['1D'].data.points.length, 240, 'Core USD asset must remain intact');
+    assert.ok(kvMap.size >= 0);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
 
+test('worker-modules (Android Google OAuth): success, cancel, callback errors, expired state, prefetch bypass, and duplicate callback coalescing', async () => {
+  __resetWorkerStateForTests();
+  const db = new DatabaseSync(':memory:');
+  db.exec(fs.readFileSync(path.join(rootDir, 'schema.sql'), 'utf8'));
+  const DB = {
+    prepare(sql) {
+      const stmt = db.prepare(sql);
+      return {
+        bind(...args) {
+          return {
+            async run() {
+              const r = stmt.run(...args);
+              return { success: true, meta: { changes: Number(r.changes || 0) } };
+            },
+            async first() {
+              return stmt.get(...args) ?? null;
+            },
+            async all() {
+              return { results: stmt.all(...args) };
+            }
+          };
+        },
+        async run() {
+          const r = stmt.run();
+          return { success: true, meta: { changes: Number(r.changes || 0) } };
+        },
+        async first() {
+          return stmt.get() ?? null;
+        },
+        async all() {
+          return { results: stmt.all() };
+        }
+      };
+    },
+    async batch(list) {
+      const out = [];
+      for (const item of list) out.push(await item.run());
+      return out;
+    }
+  };
 
+  const makeJwt = (payload) => {
+    const h = b64u(new TextEncoder().encode(JSON.stringify({ alg: 'RS256', typ: 'JWT' })));
+    const p = b64u(new TextEncoder().encode(JSON.stringify(payload)));
+    return `${h}.${p}.fakesig`;
+  };
+  const getSetCookies = (res) => (typeof res.headers.getSetCookie === 'function' ? res.headers.getSetCookie() : [res.headers.get('set-cookie') || '']);
+  const readCookieVal = (res, name) => {
+    for (const raw of getSetCookies(res)) {
+      const m = new RegExp(`(?:^|;\\s*)${name}=([^;]*)`).exec(raw);
+      if (m) return decodeURIComponent(m[1]);
+    }
+    return null;
+  };
+
+  const pkg = 'com.aistudio.daraei.k7m2px';
+  const env = {
+    DB,
+    APP_URL: 'https://darayi.example/', // trailing slash must be normalized cleanly
+    AUTH_SECRET: 'test-auth-secret-key-minimum-32-chars!!',
+    GOOGLE_CLIENT_ID: 'google-client-android-oauth.apps.googleusercontent.com',
+    GOOGLE_CLIENT_SECRET: 'google-secret-oauth-test',
+    ANDROID_PACKAGE_NAME: pkg,
+    ANDROID_SHA256_CERT_FINGERPRINTS: 'AF:2E:89:BB:1A:42:43:58:E1:76:90:85:0D:32:34:C2:E9:4B:0B:79:D8:6A:CE:4E:BD:A2:81:EE:9D:60:F0:41'
+  };
+
+  let tokenCalls = 0;
+  let tokenDelayMs = 0;
+  let tokenShouldFail = false;
+  let lastTokenRedirectUri = '';
+  let userSeq = 0;
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (input, init) => {
+    const u = typeof input === 'string' ? input : input?.url || '';
+    if (u === 'https://oauth2.googleapis.com/token') {
+      tokenCalls++;
+      const bodyStr = init?.body ? String(init.body) : '';
+      lastTokenRedirectUri = new URLSearchParams(bodyStr).get('redirect_uri') || '';
+      if (tokenDelayMs > 0) await new Promise((r) => setTimeout(r, tokenDelayMs));
+      if (tokenShouldFail) return new Response('{"error":"invalid_grant"}', { status: 400 });
+      userSeq++;
+      return new Response(JSON.stringify({
+        id_token: makeJwt({
+          iss: 'https://accounts.google.com',
+          aud: env.GOOGLE_CLIENT_ID,
+          exp: Math.floor(Date.now() / 1000) + 3600,
+          email_verified: true,
+          sub: `g-sub-${userSeq}`,
+          email: `android-oauth-${userSeq}@example.com`,
+          name: `کاربر ${userSeq}`
+        })
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    throw new Error('Unexpected fetch: ' + u);
+  };
+
+  try {
+    // 1. Success flow + cookie attributes preserved (SameSite=Lax; Secure; HttpOnly) + APP_URL trailing slash normalization + 60s TTL
+    const start1 = await worker.fetch(
+      new Request('https://darayi.example/api/auth/google/start?app=android', {
+        method: 'GET',
+        headers: { 'cf-connecting-ip': '198.51.100.1' }
+      }),
+      env
+    );
+    assert.equal(start1.status, 302);
+    const startCookieRaw = getSetCookies(start1).find((c) => c.startsWith('oauth_state=')) || '';
+    assert.match(startCookieRaw, /HttpOnly/i);
+    assert.match(startCookieRaw, /SameSite=Lax/i);
+    assert.match(startCookieRaw, /Secure/i);
+    const authUrl1 = new URL(start1.headers.get('location'));
+    assert.equal(authUrl1.searchParams.get('redirect_uri'), 'https://darayi.example/api/auth/google/callback');
+    const state1 = authUrl1.searchParams.get('state');
+    assert.equal(readCookieVal(start1, 'oauth_state'), state1);
+
+    // 1b. Prefetch request to callback MUST NOT consume oauth_state or call Google /token
+    const prefetchRes = await worker.fetch(
+      new Request(`https://darayi.example/api/auth/google/callback?code=g_ok_1&state=${encodeURIComponent(state1)}`, {
+        method: 'GET',
+        headers: {
+          'cf-connecting-ip': '198.51.100.1',
+          cookie: `oauth_state=${state1}`,
+          'sec-purpose': 'prefetch'
+        }
+      }),
+      env
+    );
+    assert.equal(prefetchRes.status, 204);
+    assert.equal(tokenCalls, 0, 'Prefetch must not call Google token endpoint');
+    assert.equal(db.prepare('SELECT COUNT(*) AS c FROM oauth_states').get().c, 1, 'Prefetch must not consume oauth_states');
+
+    // 1c. Real callback succeeds and issues 60s code
+    const cb1 = await worker.fetch(
+      new Request(`https://darayi.example/api/auth/google/callback?code=g_ok_1&state=${encodeURIComponent(state1)}`, {
+        method: 'GET',
+        headers: { 'cf-connecting-ip': '198.51.100.1', cookie: `oauth_state=${state1}` }
+      }),
+      env
+    );
+    assert.equal(cb1.status, 302);
+    assert.equal(lastTokenRedirectUri, 'https://darayi.example/api/auth/google/callback');
+    const cb1Loc = new URL(cb1.headers.get('location'));
+    assert.equal(cb1Loc.pathname, '/auth/app-callback');
+    const code1 = cb1Loc.searchParams.get('code');
+    assert.ok(code1 && code1.length >= 43);
+    const row1 = db.prepare('SELECT created_at, expires_at, consumed_at FROM app_auth_codes WHERE code_hash=?').get(await sha256Hex(code1));
+    assert.equal(row1.expires_at - row1.created_at, 60, 'One-time exchange code TTL must stay strictly 60 seconds');
+
+    // 1d. /auth/app-callback?code=... renders package-pinned HTTPS App Link intent button (no unverified custom scheme)
+    const appCbOk = await worker.fetch(
+      new Request(`https://darayi.example/auth/app-callback?code=${encodeURIComponent(code1)}`, {
+        method: 'GET',
+        headers: { 'cf-connecting-ip': '198.51.100.1' }
+      }),
+      env
+    );
+    assert.equal(appCbOk.status, 200);
+    const appCbOkHtml = await appCbOk.text();
+    assert.ok(appCbOkHtml.includes(`intent://darayi.example/auth/app-callback?code=${encodeURIComponent(code1)}#Intent;scheme=https;package=${pkg};end`));
+    assert.equal(appCbOkHtml.includes('daraei://'), false);
+
+    // 1e. Exchange succeeds once and authenticates /api/me
+    const ex1 = await worker.fetch(
+      new Request('https://darayi.example/api/auth/app/exchange', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'cf-connecting-ip': '198.51.100.1' },
+        body: JSON.stringify({ code: code1 })
+      }),
+      env
+    );
+    assert.equal(ex1.status, 200);
+    const ex1Json = await ex1.json();
+    assert.equal(ex1Json.ok, true);
+    const me1 = await worker.fetch(
+      new Request('https://darayi.example/api/me', {
+        method: 'GET',
+        headers: { authorization: `Bearer ${ex1Json.token}` }
+      }),
+      env
+    );
+    assert.equal(me1.status, 200);
+    assert.equal((await me1.json()).user.email, 'android-oauth-1@example.com');
+
+    // 2. Login cancellation (error=access_denied) -> redirects to /auth/app-callback?error=denied -> page HAS return-to-app button
+    const startCancel = await worker.fetch(
+      new Request('https://darayi.example/api/auth/google/start?app=android', {
+        method: 'GET',
+        headers: { 'cf-connecting-ip': '198.51.100.2' }
+      }),
+      env
+    );
+    const stateCancel = new URL(startCancel.headers.get('location')).searchParams.get('state');
+    const cbCancel = await worker.fetch(
+      new Request(`https://darayi.example/api/auth/google/callback?error=access_denied&state=${encodeURIComponent(stateCancel)}`, {
+        method: 'GET',
+        headers: { 'cf-connecting-ip': '198.51.100.2', cookie: `oauth_state=${stateCancel}` }
+      }),
+      env
+    );
+    assert.equal(cbCancel.status, 302);
+    assert.equal(cbCancel.headers.get('location'), 'https://darayi.example/auth/app-callback?error=denied');
+    assert.equal(readCookieVal(cbCancel, 'oauth_state'), '');
+    assert.equal(db.prepare('SELECT COUNT(*) AS c FROM oauth_states WHERE state_hash=?').get(await sha256(stateCancel)).c, 0);
+
+    const appCbDenied = await worker.fetch(
+      new Request('https://darayi.example/auth/app-callback?error=denied', {
+        method: 'GET',
+        headers: { 'cf-connecting-ip': '198.51.100.2' }
+      }),
+      env
+    );
+    assert.equal(appCbDenied.status, 200);
+    assert.match(appCbDenied.headers.get('content-security-policy') || '', /default-src 'none'/);
+    const appCbDeniedHtml = await appCbDenied.text();
+    assert.ok(appCbDeniedHtml.includes('ورود با حساب گوگل لغو شد'));
+    assert.ok(
+      appCbDeniedHtml.includes(`intent://darayi.example/auth/app-callback?error=denied#Intent;scheme=https;package=${pkg};end`),
+      'Error callback page must render older-Android-compatible Return to App intent button'
+    );
+    assert.ok(appCbDeniedHtml.includes('بازگشت به اپلیکیشن دارایی من'));
+
+    // 3. Callback errors: expired Android state routes to /auth/app-callback?error=state (NOT Web /?auth_error=invalid), token failure, invalid 400 & XSS all render safe Return to App button
+    const expiredAndroidState = await createSignedOAuthState(env.AUTH_SECRET, 'android', 60, Math.floor(Date.now() / 1000) - 120);
+    const cbExpired = await worker.fetch(
+      new Request(`https://darayi.example/api/auth/google/callback?code=g_exp&state=${encodeURIComponent(expiredAndroidState)}`, {
+        method: 'GET',
+        headers: { 'cf-connecting-ip': '198.51.100.3', cookie: `oauth_state=${expiredAndroidState}` }
+      }),
+      env
+    );
+    assert.equal(cbExpired.status, 302);
+    assert.equal(cbExpired.headers.get('location'), 'https://darayi.example/auth/app-callback?error=state');
+
+    const startTokFail = await worker.fetch(
+      new Request('https://darayi.example/api/auth/google/start?app=android', {
+        method: 'GET',
+        headers: { 'cf-connecting-ip': '198.51.100.3' }
+      }),
+      env
+    );
+    const stateTokFail = new URL(startTokFail.headers.get('location')).searchParams.get('state');
+    tokenShouldFail = true;
+    const cbTokFail = await worker.fetch(
+      new Request(`https://darayi.example/api/auth/google/callback?code=g_fail&state=${encodeURIComponent(stateTokFail)}`, {
+        method: 'GET',
+        headers: { 'cf-connecting-ip': '198.51.100.3', cookie: `oauth_state=${stateTokFail}` }
+      }),
+      env
+    );
+    tokenShouldFail = false;
+    assert.equal(cbTokFail.status, 302);
+    assert.equal(cbTokFail.headers.get('location'), 'https://darayi.example/auth/app-callback?error=token');
+
+    const appCbInvalid = await worker.fetch(
+      new Request('https://darayi.example/auth/app-callback?code=bad', {
+        method: 'GET',
+        headers: { 'cf-connecting-ip': '198.51.100.3' }
+      }),
+      env
+    );
+    assert.equal(appCbInvalid.status, 400);
+    const appCbInvalidHtml = await appCbInvalid.text();
+    assert.ok(appCbInvalidHtml.includes(`intent://darayi.example/auth/app-callback?error=invalid#Intent;scheme=https;package=${pkg};end`));
+
+    const appCbXss = await worker.fetch(
+      new Request('https://darayi.example/auth/app-callback?error=%3Cscript%3Ealert(1)%3C/script%3E', {
+        method: 'GET',
+        headers: { 'cf-connecting-ip': '198.51.100.3' }
+      }),
+      env
+    );
+    assert.equal(appCbXss.status, 200);
+    const appCbXssHtml = await appCbXss.text();
+    assert.equal(appCbXssHtml.includes('<script>'), false);
+    assert.ok(appCbXssHtml.includes(`intent://darayi.example/auth/app-callback?error=invalid#Intent;scheme=https;package=${pkg};end`));
+
+    // 4. Duplicate callbacks: concurrent race coalesces cleanly without double oauth_state consumption; sequential duplicate while unconsumed returns same code; after consumption or without cookie -> rejected!
+    const startDup = await worker.fetch(
+      new Request('https://darayi.example/api/auth/google/start?app=android', {
+        method: 'GET',
+        headers: { 'cf-connecting-ip': '198.51.100.4' }
+      }),
+      env
+    );
+    const stateDup = new URL(startDup.headers.get('location')).searchParams.get('state');
+    const tokenCallsBeforeDup = tokenCalls;
+    const codesBeforeDup = db.prepare('SELECT COUNT(*) AS c FROM app_auth_codes').get().c;
+    tokenDelayMs = 60;
+    const [dupA, dupB] = await Promise.all([
+      worker.fetch(
+        new Request(`https://darayi.example/api/auth/google/callback?code=g_dup_same&state=${encodeURIComponent(stateDup)}`, {
+          method: 'GET',
+          headers: { 'cf-connecting-ip': '198.51.100.4', cookie: `oauth_state=${stateDup}` }
+        }),
+        env
+      ),
+      worker.fetch(
+        new Request(`https://darayi.example/api/auth/google/callback?code=g_dup_same&state=${encodeURIComponent(stateDup)}`, {
+          method: 'GET',
+          headers: { 'cf-connecting-ip': '198.51.100.4', cookie: `oauth_state=${stateDup}` }
+        }),
+        env
+      )
+    ]);
+    tokenDelayMs = 0;
+
+    assert.equal(tokenCalls - tokenCallsBeforeDup, 1, 'Concurrent duplicate callbacks must call Google /token strictly ONCE');
+    assert.equal(db.prepare('SELECT COUNT(*) AS c FROM app_auth_codes').get().c - codesBeforeDup, 1, 'Concurrent duplicate callbacks must mint strictly ONE exchange code');
+    assert.equal(dupA.status, 302);
+    assert.equal(dupB.status, 302);
+    assert.equal(dupA.headers.get('location'), dupB.headers.get('location'), 'Both concurrent callbacks must receive the exact same app-callback redirect');
+    const dupCode = new URL(dupA.headers.get('location')).searchParams.get('code');
+    assert.ok(dupCode && dupCode.length >= 43);
+
+    // Sequential duplicate immediately after completion (same cookie + same code + still unconsumed) -> returns same code with 0 extra Google calls
+    const dupSeq = await worker.fetch(
+      new Request(`https://darayi.example/api/auth/google/callback?code=g_dup_same&state=${encodeURIComponent(stateDup)}`, {
+        method: 'GET',
+        headers: { 'cf-connecting-ip': '198.51.100.4', cookie: `oauth_state=${stateDup}` }
+      }),
+      env
+    );
+    assert.equal(tokenCalls - tokenCallsBeforeDup, 1, 'Sequential duplicate while unconsumed must NOT call Google /token again');
+    assert.equal(dupSeq.headers.get('location'), dupA.headers.get('location'));
+
+    // Duplicate callback WITHOUT oauth_state cookie MUST still be rejected with error=invalid (CSRF protection intact)
+    const dupNoCookie = await worker.fetch(
+      new Request(`https://darayi.example/api/auth/google/callback?code=g_dup_same&state=${encodeURIComponent(stateDup)}`, {
+        method: 'GET',
+        headers: { 'cf-connecting-ip': '198.51.100.4' }
+      }),
+      env
+    );
+    assert.equal(dupNoCookie.status, 302);
+    assert.equal(dupNoCookie.headers.get('location'), 'https://darayi.example/auth/app-callback?error=invalid');
+
+    // Exchange dupCode strictly ONCE -> 2nd exchange rejected with 401
+    const exDup1 = await worker.fetch(
+      new Request('https://darayi.example/api/auth/app/exchange', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'cf-connecting-ip': '198.51.100.4' },
+        body: JSON.stringify({ code: dupCode })
+      }),
+      env
+    );
+    assert.equal(exDup1.status, 200);
+    const exDup2 = await worker.fetch(
+      new Request('https://darayi.example/api/auth/app/exchange', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'cf-connecting-ip': '198.51.100.4' },
+        body: JSON.stringify({ code: dupCode })
+      }),
+      env
+    );
+    assert.equal(exDup2.status, 401);
+
+    // Duplicate callback AFTER code was consumed MUST be rejected with error=state (no replay!)
+    const dupAfterConsume = await worker.fetch(
+      new Request(`https://darayi.example/api/auth/google/callback?code=g_dup_same&state=${encodeURIComponent(stateDup)}`, {
+        method: 'GET',
+        headers: { 'cf-connecting-ip': '198.51.100.4', cookie: `oauth_state=${stateDup}` }
+      }),
+      env
+    );
+    assert.equal(dupAfterConsume.status, 302);
+    assert.equal(dupAfterConsume.headers.get('location'), 'https://darayi.example/auth/app-callback?error=state');
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
 

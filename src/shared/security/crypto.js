@@ -51,7 +51,7 @@ export async function createSignedOAuthState(secret, flow = 'web', ttlSec = 600,
   return `${payloadB64}.${sig}`;
 }
 
-export async function verifySignedOAuthState(secret, rawState, nowSec = Math.floor(Date.now() / 1000)) {
+export async function verifySignedOAuthState(secret, rawState, nowSec = Math.floor(Date.now() / 1000), opts = null) {
   if (typeof rawState !== 'string' || rawState.length < 32 || rawState.length > 512) return null;
   const parts = rawState.split('.');
   if (parts.length !== 2) return null;
@@ -70,12 +70,15 @@ export async function verifySignedOAuthState(secret, rawState, nowSec = Math.flo
     if (parsed.v !== 1) return null;
     if (typeof parsed.n !== 'string' || parsed.n.length < 16) return null;
     if (parsed.f !== 'web' && parsed.f !== 'android') return null;
-    if (!Number.isFinite(parsed.exp) || parsed.exp <= nowSec) return null;
+    if (!Number.isFinite(parsed.exp)) return null;
+    const isExpired = parsed.exp <= nowSec;
+    if (isExpired && !opts?.allowExpired) return null;
     return {
       flow: parsed.f,
       nonce: parsed.n,
       iat: Number(parsed.iat) || 0,
-      exp: Number(parsed.exp)
+      exp: Number(parsed.exp),
+      ...(isExpired ? { expired: true } : {})
     };
   } catch {
     return null;

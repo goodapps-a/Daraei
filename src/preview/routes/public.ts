@@ -19,8 +19,10 @@ import {
   isLivePointCompatibleWithChart,
   buildHistoryMetadata,
   validateHistoryPoints,
+  hasSufficientRangeCoverage,
   appendCompatibleUsdtLiveTail,
-  resolveExchangeCryptoHistory
+  resolveExchangeCryptoHistory,
+  getStorefrontHistoryTtlSec
 } from '../../shared/history/index.js';
 import { SPARKS_SNAPSHOT_VERSION, normalizeSparksSnapshotMeta } from '../../shared/sparks/index.js';
 import { getClientIp, checkRateLimit } from '../middleware/security.ts';
@@ -222,10 +224,11 @@ export function registerPublicRoutes(app: express.Express, ctx: PreviewContext) 
     if (!/^[a-z0-9]{1,20}$/.test(id) || !Object.prototype.hasOwnProperty.call(RANGES_MAP, range)) {
       return res.status(400).json({ error: 'پارامتر نامعتبر است.' });
     }
-    res.setHeader('Cache-Control', 'public, max-age=30, stale-while-revalidate=60');
     const cacheKey = `${id}:${range}`;
     const now = Math.floor(Date.now() / 1000);
-    const ttlSec = range === '1H' || range === '1D' ? 60 : 300;
+    const ttlSec = getStorefrontHistoryTtlSec(range);
+    const swrSec = Math.min(ttlSec, 600);
+    res.setHeader('Cache-Control', `public, max-age=${ttlSec}, stale-while-revalidate=${swrSec}`);
     const mem = ctx.historyMemCache.get(cacheKey);
     if (mem && now - mem.at < ttlSec && mem.data?.points?.length >= 2) {
       return res.json(mem.data);
@@ -242,6 +245,42 @@ export function registerPublicRoutes(app: express.Express, ctx: PreviewContext) 
     if (Object.keys(ctx.cachedPrices.items || {}).length > 0 && !item && id !== 'usdt' && !isDomesticAsset && !ctx.assets[id]) {
       res.setHeader('Cache-Control', 'public, max-age=60');
       return res.json({ id, range, currency: 'USDT', points: [], unavailable: true, reason: 'unknown_asset' });
+    }
+
+    // Serve canonical 1D history directly from precomputed server sparks snapshot (100% parity with sparklines, 0 upstream calls)
+    if (range === '1D') {
+      const sparkEntry = (ctx.cachedSparks?.sparks as Record<string, any> | undefined)?.[id];
+      const sparksAt = Number(ctx.cachedSparks?.checkedAt || ctx.cachedSparks?.updatedAt || 0);
+      const sparkFreshLimit = Math.max(ttlSec, ctx.config.snapshotStaleSec);
+      if (
+        sparkEntry &&
+        (sparkEntry.r || '1D') === '1D' &&
+        Array.isArray(sparkEntry.p) &&
+        sparkEntry.p.length >= 2 &&
+        sparksAt > 0 &&
+        now - sparksAt < sparkFreshLimit
+      ) {
+        const isDom = id === 'usdt' || isDomesticAsset;
+        const meta = buildHistoryMetadata({
+          id,
+          range: '1D',
+          source: sparkEntry.s || 'server-sparks-snapshot',
+          chartSource: sparkEntry.u || sparkEntry.s || null,
+          points: sparkEntry.p,
+          liveItem: item || null,
+          nowSec: now,
+          isDomestic: isDom
+        });
+        const payload = {
+          id,
+          range: '1D',
+          currency: isDom ? (item?.unit || 'IRT') : 'USDT',
+          ...meta,
+          points: sparkEntry.p
+        };
+        setBoundedMapEntry(ctx.historyMemCache, cacheKey, { at: sparksAt, data: payload }, 400);
+        return res.json(payload);
+      }
     }
 
     const liveRefTs = item
@@ -266,6 +305,9 @@ export function registerPublicRoutes(app: express.Express, ctx: PreviewContext) 
           archChartSource = archRes.chartSource || null;
         }
         if (pts.length >= 2) {
+          if (!hasSufficientRangeCoverage(pts, range)) {
+            return res.json({ id, range, currency: 'IRT', points: [], unavailable: true, reason: 'insufficient_range_history' });
+          }
           const usdtChartSource =
             srcUsed === 'wallex' || srcUsed === 'wallex_cache'
               ? 'wallex'
@@ -335,6 +377,16 @@ export function registerPublicRoutes(app: express.Express, ctx: PreviewContext) 
           points: [],
           unavailable: true,
           reason: isIntraday ? 'insufficient_intraday_history' : 'archive_unavailable'
+        });
+      }
+      if (!hasSufficientRangeCoverage(points, range)) {
+        return res.json({
+          id,
+          range,
+          currency: item?.unit || 'IRT',
+          points: [],
+          unavailable: true,
+          reason: 'insufficient_range_history'
         });
       }
 

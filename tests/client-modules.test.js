@@ -681,4 +681,151 @@ test('client-modules (Fix H): offline & hidden-tab suppress all retries, complet
   assert.equal(pollRemoteCalls, 0, 'Offline state must suppress scheduled account poll callback');
 });
 
+test('client-modules (Storefront Parity): loadChart opens 1D and holiday 1W charts with 0 network requests and 100% sparkline point parity', async () => {
+  const vm = await import('node:vm');
+  const engineSrc = fs.readFileSync(path.join(ROOT_DIR, 'src/client/charts/engine.js'), 'utf8');
+  const historySrc = fs.readFileSync(path.join(ROOT_DIR, 'src/client/charts/history.js'), 'utf8');
+  const now = Math.floor(Date.now() / 1000);
+  const btcPts = Array.from({ length: 48 }, (_, i) => [now - (48 - i) * 1800, 94000 + i * 40]);
+  const goldHolidayPts = Array.from({ length: 24 }, (_, i) => [now - (24 - i) * 14400, 6200000 + i * 8000]);
+
+  let apiCalls = 0;
+  let lastPaintedPts = null;
+  let lastSparkPts = null;
+  const activeBtns = [
+    { dataset: { detailRange: '1D' }, classes: new Set(['active']), classList: { toggle(c, on) { if (on) activeBtns[0].classes.add(c); else activeBtns[0].classes.delete(c); } } },
+    { dataset: { detailRange: '1W' }, classes: new Set(), classList: { toggle(c, on) { if (on) activeBtns[1].classes.add(c); else activeBtns[1].classes.delete(c); } } }
+  ];
+  const fakeChartBox = { innerHTML: '' };
+  const fakeNote = { textContent: '' };
+  const fakeStart = { textContent: '' };
+  const fakeMeta = { innerHTML: '' };
+  const fakeHdr = { innerHTML: '', className: '' };
+
+  const assetsMap = {
+    btc: { id: 'btc', cat: 'crypto', currency: 'USDT', price: btcPts[btcPts.length - 1][1], source: 'kucoin', updatedAt: now - 30, change: 2.1, stale: false },
+    gold18: { id: 'gold18', cat: 'gold', currency: 'IRT', price: goldHolidayPts[goldHolidayPts.length - 1][1], source: 'nerkhara', updatedAt: now - 30, change: 1.4, stale: false }
+  };
+
+  const ctx = {
+    Math,
+    Number,
+    String,
+    Array,
+    Object,
+    Map,
+    Set,
+    Date,
+    Boolean,
+    encodeURIComponent,
+    setTimeout,
+    clearTimeout,
+    window: { innerHeight: 800, addEventListener() {} },
+    document: { hidden: false, querySelector: () => null, querySelectorAll: () => [] },
+    navigator: { onLine: true },
+    $: (sel) => {
+      if (sel === '#detailChart') return fakeChartBox;
+      if (sel === '#detailNote') return fakeNote;
+      if (sel === '#detailRangeStart') return fakeStart;
+      if (sel === '#detailSourceMeta') return fakeMeta;
+      if (sel === '#detailHeaderChange') return fakeHdr;
+      return null;
+    },
+    $$: (sel) => (sel === '#detailRanges button' ? activeBtns : []),
+    asset: (id) => assetsMap[id],
+    quote: (_a, n) => String(n),
+    fmtPctSign: (v) => `${v >= 0 ? '+' : ''}${v.toFixed(2)}%`,
+    escapeHtml: (s) => String(s),
+    formatApiSourceName: (s) => String(s),
+    formatRelativeDate: () => 'هم‌اکنون',
+    isClientTehranMarketOpen: () => true,
+    isStale: () => false,
+    uid: () => 'u1',
+    paintChart: (_box, pts) => { lastPaintedPts = pts; },
+    paintLivePrices: () => {},
+    getCountryFlag: () => '',
+    getCryptoIcon: () => '',
+    lastFilteredMarket: [],
+    marketLimit: 20,
+    checkMarketAutoLoad: () => {},
+    serverSparksMap: {
+      btc: { r: '1D', p: btcPts, s: 'kucoin', u: 'kucoin' },
+      gold18: { r: '1W', p: goldHolidayPts, s: 'd1_intraday', u: 'nerkhara' }
+    },
+    serverSparksLoadedOnce: true,
+    serverSparksUnavailable: false,
+    serverSparksStatus: 'fresh',
+    serverSparksStale: false,
+    sparksJob: null,
+    sparksRetryCount: 0,
+    sparksRetryTimer: 0,
+    lastSparksLoadedAt: Date.now(),
+    lastSparksSnapshotId: 'sp_1',
+    api: async () => {
+      apiCalls++;
+      return { points: [] };
+    }
+  };
+  vm.createContext(ctx);
+  vm.runInContext(engineSrc + '\n' + historySrc, ctx);
+
+  // Wrap paintChart & chartSVG AFTER engineSrc defines them so we capture exact points
+  ctx.paintChart = (_box, pts) => { lastPaintedPts = pts; };
+  const origChartSvg = ctx.chartSVG;
+  ctx.chartSVG = (pts, color, fill, sparkMode, range, isDom, splitTs) => {
+    if (sparkMode) lastSparkPts = pts;
+    return origChartSvg(pts, color, fill, sparkMode, range, isDom, splitTs);
+  };
+
+  // 1. BTC: mini sparkline and opened 1D detail chart render IDENTICAL points with 0 network calls!
+  ctx.renderSparkFromPoints('btc', btcPts, '1D', true, {
+    source: 'kucoin',
+    chartSource: 'kucoin',
+    isDomestic: false,
+    isPrecomputedSpark: true
+  });
+  await ctx.loadChart(assetsMap.btc, '1D', true);
+  assert.equal(apiCalls, 0, 'Opening 1D detail chart when serverSparksMap is loaded MUST make 0 API requests');
+  assert.deepEqual(lastPaintedPts, lastSparkPts, 'Opened 1D detail chart points MUST match mini sparkline 100%');
+
+  // 2. Domestic holiday fallback: gold18 sparkline is 1W -> opening 1D with allowFallback=true switches to 1W with 0 API calls & identical points!
+  ctx.renderSparkFromPoints('gold18', goldHolidayPts, '1W', true, {
+    source: 'd1_intraday',
+    chartSource: 'nerkhara',
+    isDomestic: true,
+    isPrecomputedSpark: true
+  });
+  await ctx.loadChart(assetsMap.gold18, '1D', true);
+  assert.equal(apiCalls, 0, 'Opening domestic holiday fallback chart MUST make 0 API requests');
+  assert.equal(activeBtns[1].classes.has('active'), true, 'Holiday fallback must activate 1W range tab');
+  assert.deepEqual(lastPaintedPts, lastSparkPts, 'Opened holiday fallback chart points MUST match mini sparkline 100%');
+});
+
+test('client-modules: shorter chart loading label, 3Y range button, and updated resolution labels (4h/6h/1d/1w/1mo)', async () => {
+  const vm = await import('node:vm');
+  const historySrc = fs.readFileSync(path.join(ROOT_DIR, 'src/client/charts/history.js'), 'utf8');
+  const modalSrc = fs.readFileSync(path.join(ROOT_DIR, 'src/client/ui/navigation-modals.js'), 'utf8');
+  assert.ok(historySrc.includes('در حال بارگذاری نمودار…'), 'history.js must use concise chart loading label');
+  assert.equal(historySrc.includes('راستی‌آزمایی'), false, 'history.js loading label must no longer mention راستی‌آزمایی');
+  assert.ok(modalSrc.includes('در حال بارگذاری نمودار…'), 'navigation-modals.js must use concise detailNote loading label');
+  assert.equal(modalSrc.includes('راستی‌آزمایی'), false, 'navigation-modals.js detailNote must no longer mention راستی‌آزمایی');
+  assert.ok(modalSrc.includes('data-detail-range="3Y">۳ سال</button>'), 'Detail modal must include 3Y range tab button');
+
+  const ctx = {
+    window: { addEventListener: () => {} },
+    document: { querySelectorAll: () => [], hidden: false },
+    navigator: { onLine: true },
+    Map, Set, Math, Date, Number, String, Boolean, Object, Array
+  };
+  vm.createContext(ctx);
+  vm.runInContext(historySrc, ctx);
+
+  assert.equal(ctx.formatChartResolutionLabel('4h', '3D', false), '۴ ساعته');
+  assert.equal(ctx.formatChartResolutionLabel('6h', '1W', false), '۶ ساعته');
+  assert.equal(ctx.formatChartResolutionLabel('1d', '1M', false), 'روزانه');
+  assert.equal(ctx.formatChartResolutionLabel('1w', '1Y', false), 'هفتگی');
+  assert.equal(ctx.formatChartResolutionLabel('1mo', '3Y', false), 'ماهانه');
+  assert.equal(ctx.formatChartResolutionLabel('', '3Y', true), 'ماهانه');
+  assert.equal(ctx.getClientHistoryTtlMs('3Y'), 43200000);
+});
 

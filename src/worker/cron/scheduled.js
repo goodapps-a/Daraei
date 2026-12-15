@@ -49,11 +49,15 @@ export async function runCron(env, opts = {}) {
   // ۲. آماده‌سازی و ذخیره مرکزی نمودارهای کوچک (Sparklines) تمام ارزها روی سرور قبل از انتشار متادیتای اسنپ‌شات قیمت‌ها
   let sparksSnap = null;
   let deferredDirtyInfo = null;
+  let sparksBackfillAttempted = 0;
   if (updatedCount > 0 && currentPrices && Object.keys(currentPrices.items || {}).length) {
     try {
       sparksSnap = await buildAndPersistServerSparks(env, currentPrices, t, {
         ...opts,
         deferDirtyClearForIds: PRECOMPUTED_HISTORY_ASSET_IDS,
+        onBuildStats: (stats) => {
+          sparksBackfillAttempted = Number(stats?.attempted || 0);
+        },
         onDirtyConsumed: (info) => {
           deferredDirtyInfo = info;
         }
@@ -102,6 +106,8 @@ export async function runCron(env, opts = {}) {
         ...opts,
         updatedIds: refreshed?.updated || [],
         dirtyAssetIds: deferredDirtyIds,
+        sparksSnapshot: sparksSnap || getIsolateSparksSnapshot(),
+        sparksBackfillAttempted,
         onPersistResult: (res) => {
           bundlePersistResult = res;
         }

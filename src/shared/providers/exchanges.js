@@ -3,7 +3,7 @@ import { EXCLUDED_STABLES, SKIP_BASES, NON_CRYPTO } from '../market/index.js';
 import { normalizeCandleOpenTimeSec, parseBinanceKlineEntry } from '../history/series.js';
 import { createFetchJson } from './http.js';
 
-export const DEFAULT_CRYPTO_FEED_ORDER = ['kucoin', 'okx', 'gate', 'binance'];
+export const DEFAULT_CRYPTO_FEED_ORDER = ['binance', 'kucoin', 'okx', 'gate'];
 
 /** @param {any} [opts] */
 export function createExchangeSources({
@@ -59,10 +59,12 @@ export function createExchangeSources({
         });
       },
       async klines(pair, iv, lim) {
-        const sec = { '1m': 60, '5m': 300, '1h': 3600, '4h': 14400, '1d': 86400 }[iv] || 300;
-        const type = { '1m': '1min', '5m': '5min', '1h': '1hour', '4h': '4hour', '1d': '1day' }[iv] || '5min';
+        const effIv = iv === '1mo' ? '1w' : iv;
+        const effLim = iv === '1mo' ? Math.min(Math.max(lim * 5, 160), 200) : lim;
+        const sec = { '1m': 60, '5m': 300, '15m': 900, '30m': 1800, '1h': 3600, '4h': 14400, '6h': 21600, '1d': 86400, '1w': 604800 }[effIv] || 300;
+        const type = { '1m': '1min', '5m': '5min', '15m': '15min', '30m': '30min', '1h': '1hour', '4h': '4hour', '6h': '6hour', '1d': '1day', '1w': '1week' }[effIv] || '5min';
         const end = nowSec();
-        const j = await fetcher(`https://api.kucoin.com/api/v1/market/candles?type=${type}&symbol=${encodeURIComponent(pair)}&startAt=${end - sec * lim}&endAt=${end}`, kucoinKlineT);
+        const j = await fetcher(`https://api.kucoin.com/api/v1/market/candles?type=${type}&symbol=${encodeURIComponent(pair)}&startAt=${end - sec * effLim}&endAt=${end}`, kucoinKlineT);
         return (j.data || []).map((c) => [normalizeCandleOpenTimeSec(c[0]), +c[2]]);
       }
     },
@@ -80,7 +82,7 @@ export function createExchangeSources({
         }));
       },
       async klines(pair, iv, lim) {
-        const bar = { '1m': '1m', '5m': '5m', '1h': '1H', '4h': '4H', '1d': '1D' }[iv] || '5m';
+        const bar = { '1m': '1m', '5m': '5m', '15m': '15m', '30m': '30m', '1h': '1H', '4h': '4H', '6h': '6H', '1d': '1D', '1w': '1W', '1mo': '1M' }[iv] || '5m';
         const firstLimit = Math.min(lim, 300);
         const j1 = await fetcher(`https://www.okx.com/api/v5/market/candles?instId=${encodeURIComponent(pair)}&bar=${bar}&limit=${firstLimit}`, okxKlineT);
         const rows1 = Array.isArray(j1?.data) ? j1.data : [];
@@ -119,7 +121,9 @@ export function createExchangeSources({
         });
       },
       async klines(pair, iv, lim) {
-        const j = await fetcher(`https://api.gateio.ws/api/v4/spot/candlesticks?currency_pair=${encodeURIComponent(pair)}&interval=${iv}&limit=${Math.min(lim, 999)}`, gateKlineT);
+        const gateIv = iv === '6h' ? '1h' : (iv === '1w' ? '7d' : (iv === '1mo' ? '30d' : iv));
+        const gateLim = iv === '6h' ? Math.min(lim * 6, 999) : Math.min(lim, 999);
+        const j = await fetcher(`https://api.gateio.ws/api/v4/spot/candlesticks?currency_pair=${encodeURIComponent(pair)}&interval=${gateIv}&limit=${gateLim}`, gateKlineT);
         return Array.isArray(j) ? j.map((c) => [normalizeCandleOpenTimeSec(c[0]), +c[2]]) : [];
       }
     },
@@ -127,17 +131,32 @@ export function createExchangeSources({
       async tickers() {
         const rows = await fetchBinance('/ticker/24hr?type=MINI');
         if (!Array.isArray(rows)) throw new Error('Binance bad response');
-        return rows.filter((x) => String(x.symbol).endsWith('USDT')).map((x) => ({
-          base: String(x.symbol).slice(0, -4),
-          pair: x.symbol,
-          last: +x.lastPrice,
-          open: +x.openPrice,
-          vol: +x.quoteVolume,
-          ts: Number(x.closeTime) > 0 ? Math.floor(+x.closeTime / 1000) : null
-        }));
+        const usdtRows = rows.filter((x) => x && String(x.symbol).endsWith('USDT'));
+        let maxCloseTs = 0;
+        for (const x of usdtRows) {
+          const ts = Number(x.closeTime) > 0 ? Math.floor(+x.closeTime / 1000) : 0;
+          if (ts > maxCloseTs) maxCloseTs = ts;
+        }
+        const activeCutoff = maxCloseTs > 1500000000 ? maxCloseTs - 3600 : 0;
+        return usdtRows
+          .filter((x) => {
+            if (x.count !== undefined && Number(x.count) <= 0) return false;
+            const ts = Number(x.closeTime) > 0 ? Math.floor(+x.closeTime / 1000) : 0;
+            if (activeCutoff > 0 && ts > 0 && ts < activeCutoff) return false;
+            return true;
+          })
+          .map((x) => ({
+            base: String(x.symbol).slice(0, -4),
+            pair: x.symbol,
+            last: +x.lastPrice,
+            open: +x.openPrice,
+            vol: +x.quoteVolume,
+            ts: Number(x.closeTime) > 0 ? Math.floor(+x.closeTime / 1000) : null
+          }));
       },
       async klines(pair, iv, lim) {
-        const rows = await fetchBinance(`/klines?symbol=${encodeURIComponent(pair)}&interval=${iv}&limit=${Math.min(lim, 1000)}`);
+        const binanceIv = iv === '1mo' ? '1M' : iv;
+        const rows = await fetchBinance(`/klines?symbol=${encodeURIComponent(pair)}&interval=${binanceIv}&limit=${Math.min(lim, 1000)}`);
         return Array.isArray(rows) ? rows.map(parseBinanceKlineEntry).filter(Boolean) : [];
       }
     }

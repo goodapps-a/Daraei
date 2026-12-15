@@ -365,6 +365,24 @@ test('3. Tether 6-tier fallback order and crypto exchange priority/filtering', a
     }
   };
 
+  // Binance is now primary #1 when healthy
+  const primaryRes = await providers.fetchCryptoTickersWithFallback({
+    sources: fakeSources,
+    systemFeeds: market.DEFAULT_SYSTEM_FEEDS,
+    cap: 50
+  });
+  assert.equal(primaryRes.ok, true);
+  assert.equal(primaryRes.source, 'binance');
+  assert.deepEqual(calls, ['binance']);
+
+  // Fallback chain when Binance is down -> kucoin (too few after filter) -> okx (timeout) -> gate
+  calls.length = 0;
+  fakeSources.binance = {
+    async tickers() {
+      calls.push('binance');
+      throw new Error('rate limit');
+    }
+  };
   const cryptoRes = await providers.fetchCryptoTickersWithFallback({
     sources: fakeSources,
     systemFeeds: market.DEFAULT_SYSTEM_FEEDS,
@@ -372,7 +390,7 @@ test('3. Tether 6-tier fallback order and crypto exchange priority/filtering', a
   });
   assert.equal(cryptoRes.ok, true);
   assert.equal(cryptoRes.source, 'gate');
-  assert.deepEqual(calls, ['kucoin', 'okx', 'gate']);
+  assert.deepEqual(calls, ['binance', 'kucoin', 'okx', 'gate']);
   assert.equal(cryptoRes.rows.length, 20);
   assert.equal(cryptoRes.rows.some((r) => r.base === 'USDC' || r.base === 'ETH3S'), false);
 });
@@ -591,11 +609,56 @@ test('6. Domestic 1H/1D source continuity, anchor compatibility, and multi-day s
   assert.equal(res1W.points.at(-1)[1], 91500);
 });
 
-test('7. Exchange crypto history (1Y avoids OKX first + fallback race) & sparkline builder', async () => {
+test('7. Exchange crypto history (Binance primary, 1Y avoids OKX first + fallback race) & sparkline builder', async () => {
   const now = 1790000000;
+  assert.equal(providers.DEFAULT_CRYPTO_FEED_ORDER[0], 'binance');
   const order1Y = history.resolveExchangeHistoryOrder('1Y', 'okx');
-  assert.equal(order1Y[0], 'kucoin');
+  assert.equal(order1Y[0], 'binance');
   assert.ok(order1Y.indexOf('gate') < order1Y.indexOf('okx'));
+
+  // Minimum range coverage validation: short-listed coins must NOT impersonate 1M/1Y/3Y charts
+  const sevenDayPts = [
+    [now - 7 * 86400, 1.0],
+    [now - 3 * 86400, 1.1],
+    [now - 3600, 1.2]
+  ];
+  assert.equal(history.hasSufficientRangeCoverage(sevenDayPts, '1W'), true);
+  assert.equal(history.hasSufficientRangeCoverage(sevenDayPts, '1M'), false);
+  assert.equal(history.hasSufficientRangeCoverage(sevenDayPts, '1Y'), false);
+  assert.equal(history.hasSufficientRangeCoverage(sevenDayPts, '3Y'), false);
+  const elevenMonthPts = [
+    [now - 315 * 86400, 1.0],
+    [now - 150 * 86400, 1.4],
+    [now - 86400, 1.8]
+  ];
+  assert.equal(history.hasSufficientRangeCoverage(elevenMonthPts, '1Y'), true);
+  assert.equal(history.hasSufficientRangeCoverage(elevenMonthPts, '3Y'), false);
+  const fifteenMonthPts = [
+    [now - 450 * 86400, 1.0],
+    [now - 200 * 86400, 1.5],
+    [now - 86400, 2.0]
+  ];
+  assert.equal(history.hasSufficientRangeCoverage(fifteenMonthPts, '3Y'), true);
+
+  // Sparkline gap detector & bucketed rolling merge (prevents 10-hour holes + 1m tail crowding)
+  const gappedSpark = [];
+  for (let i = 0; i < 12; i++) gappedSpark.push([now - 86400 + i * 3600, 48000 + i * 40]);
+  for (let i = 0; i < 36; i++) gappedSpark.push([now - 2160 + i * 60, 48700 + i]);
+  assert.equal(sparks.hasSparkSeriesGap(gappedSpark, now), true);
+
+  const smoothSpark = [];
+  for (let i = 0; i < 48; i++) smoothSpark.push([now - 47 * 1800 + i * 1800, 48000 + i * 15]);
+  assert.equal(sparks.hasSparkSeriesGap(smoothSpark, now), false);
+
+  const mergedBucketed = sparks.mergeRollingSparkPoints(
+    smoothSpark,
+    now + 60,
+    49123,
+    { minStepSec: 1800 }
+  );
+  assert.equal(mergedBucketed.length, 48, 'Within same 30m bucket must update tail in-place instead of appending 1m ticks');
+  assert.equal(mergedBucketed.at(-1)[1], 49123);
+  assert.equal(sparks.hasSparkSeriesGap(mergedBucketed, now + 60), false);
 
   const tried = [];
   const exHit = await history.resolveExchangeCryptoHistory({
@@ -885,3 +948,113 @@ test('shared-core (Stage 5): WebSocket feed entries (f_nobitex_ws and wss://) ar
   assert.equal(market.isWebSocketFeed(formattedKucoin), false);
   assert.equal(market.isWebSocketFeed(formattedNobitex), true);
 });
+
+test('shared-core (Storefront Parity): extrema-preserving 48-pt sparklines, 30m 1D config, and storefront TTLs', () => {
+  assert.equal(sparks.SPARK_MAX_POINTS, 48);
+  assert.deepEqual(market.CHART_KLINE_CONFIG['1D'], ['30m', 48]);
+  assert.equal(history.getStorefrontHistoryTtlSec('1H'), 300);
+  assert.equal(history.getStorefrontHistoryTtlSec('1D'), 300);
+  assert.equal(history.getStorefrontHistoryTtlSec('3D'), 1800);
+  assert.equal(history.getStorefrontHistoryTtlSec('1W'), 1800);
+  assert.equal(history.getStorefrontHistoryTtlSec('1M'), 7200);
+  assert.equal(history.getStorefrontHistoryTtlSec('1Y'), 21600);
+  assert.equal(history.PRECOMPUTED_HISTORY_ASSET_IDS.length, 15);
+  assert.ok(history.PRECOMPUTED_HISTORY_ASSET_IDS.includes('gold18'));
+  assert.ok(history.PRECOMPUTED_HISTORY_ASSET_IDS.includes('btc'));
+
+  // Build dense 200-point series with sharp peak (125000) and sharp trough (82000) in interior
+  const baseTs = 1790000000;
+  const dense = [];
+  for (let i = 0; i < 200; i++) {
+    let val = 95000 + Math.sin(i / 15) * 1000;
+    if (i === 57) val = 125000;
+    if (i === 131) val = 82000;
+    dense.push([baseTs + i * 300, Math.round(val)]);
+  }
+  const sampled = sparks.downsampleSparkPoints(dense, sparks.SPARK_MAX_POINTS);
+  assert.equal(sampled.length, 48, 'Downsampled spark must contain exact SPARK_MAX_POINTS (48) points');
+  assert.deepEqual(sampled[0], dense[0], 'First point must be preserved');
+  assert.deepEqual(sampled[sampled.length - 1], dense[dense.length - 1], 'Last point must be preserved');
+  assert.ok(sampled.some((p) => p[1] === 125000), 'Extrema-preserving downsampler MUST keep true peak');
+  assert.ok(sampled.some((p) => p[1] === 82000), 'Extrema-preserving downsampler MUST keep true trough');
+  for (let i = 1; i < sampled.length; i++) {
+    assert.ok(sampled[i][0] > sampled[i - 1][0], 'Downsampled timestamps must stay strictly ascending');
+  }
+});
+
+test('shared-core: sampling intervals (3D=4h, 1W=6h, 1M=1d, 1Y=1w, 3Y=1mo), resampling, and exchange adapters', async () => {
+  assert.equal(market.CHART_RANGES['3Y'], 94608000);
+  assert.deepEqual(market.CHART_KLINE_CONFIG['3D'], ['4h', 18]);
+  assert.deepEqual(market.CHART_KLINE_CONFIG['1W'], ['6h', 28]);
+  assert.deepEqual(market.CHART_KLINE_CONFIG['1M'], ['1d', 30]);
+  assert.deepEqual(market.CHART_KLINE_CONFIG['1Y'], ['1w', 52]);
+  assert.deepEqual(market.CHART_KLINE_CONFIG['3Y'], ['1mo', 36]);
+  assert.equal(history.getStorefrontHistoryTtlSec('3Y'), 43200);
+  assert.ok(history.PRECOMPUTED_HISTORY_RANGES.includes('3Y'));
+
+  assert.equal(history.resolveHistoryResolution('3D', 'kucoin', false), '4h');
+  assert.equal(history.resolveHistoryResolution('1W', 'kucoin', false), '6h');
+  assert.equal(history.resolveHistoryResolution('1M', 'kucoin', false), '1d');
+  assert.equal(history.resolveHistoryResolution('1Y', 'kucoin', false), '1w');
+  assert.equal(history.resolveHistoryResolution('3Y', 'kucoin', false), '1mo');
+  assert.equal(history.resolveHistoryResolution('3D', 'wallex', true), '4h');
+  assert.equal(history.resolveHistoryResolution('1W', 'wallex', true), '6h');
+  assert.equal(history.resolveHistoryResolution('1Y', 'wallex', true), '1w');
+  assert.equal(history.resolveHistoryResolution('3Y', 'wallex', true), '1mo');
+  assert.equal(history.resolveHistoryResolution('1Y', 'd1_daily', true), '1w');
+  assert.equal(history.resolveHistoryResolution('3Y', 'd1_daily', true), '1mo');
+
+  // Resampling hourly 7-day data (168 pts) -> 4h (3D) and 6h (1W)
+  const baseTs = 1770000000 - (1770000000 % 86400);
+  const hourly7d = [];
+  for (let h = 0; h < 168; h++) {
+    hourly7d.push([baseTs + h * 3600, 100 + h]);
+  }
+  const rs3d = history.resampleHistoryPointsForRange(hourly7d.slice(-72), '3D');
+  const rs1w = history.resampleHistoryPointsForRange(hourly7d, '1W');
+  assert.equal(rs3d.length, 18, '72 hourly points resampled to 4h must yield 18 points');
+  assert.equal(rs1w.length, 28, '168 hourly points resampled to 6h must yield 28 points');
+
+  // Resampling 3 years of daily data -> weekly (1Y) and monthly (3Y)
+  const daily3y = [];
+  for (let d = 0; d < 1095; d++) {
+    daily3y.push([baseTs + d * 86400, 50000 + d * 10]);
+  }
+  const rs1y = history.resampleHistoryPointsForRange(daily3y.slice(-365), '1Y');
+  const rs3y = history.resampleHistoryPointsForRange(daily3y, '3Y');
+  assert.ok(rs1y.length >= 51 && rs1y.length <= 54, `1Y weekly resample expected ~52 pts, got ${rs1y.length}`);
+  assert.ok(rs3y.length >= 35 && rs3y.length <= 38, `3Y monthly resample expected ~36 pts, got ${rs3y.length}`);
+
+  // Exchange adapter interval translations (KuCoin 1mo->1week, OKX 6H/1W/1M, Gate 6h->1h & 1w->7d & 1mo->30d, Binance 1mo->1M)
+  const seenUrls = [];
+  const sources = providers.createExchangeSources({
+    nowSec: () => 1790000000,
+    fetchJson: async (url) => {
+      seenUrls.push(url);
+      if (url.includes('okx.com')) return { code: '0', data: [] };
+      if (url.includes('kucoin.com')) return { data: [] };
+      return [];
+    }
+  });
+  await sources.kucoin.klines('BTC-USDT', '1mo', 36);
+  await sources.kucoin.klines('BTC-USDT', '6h', 28);
+  await sources.okx.klines('BTC-USDT', '6h', 28);
+  await sources.okx.klines('BTC-USDT', '1w', 52);
+  await sources.okx.klines('BTC-USDT', '1mo', 36);
+  await sources.gate.klines('BTC_USDT', '6h', 28);
+  await sources.gate.klines('BTC_USDT', '1w', 52);
+  await sources.gate.klines('BTC_USDT', '1mo', 36);
+  await sources.binance.klines('BTCUSDT', '1mo', 36);
+
+  assert.ok(seenUrls.some((u) => u.includes('kucoin.com') && u.includes('type=1week')), 'KuCoin 1mo must fetch 1week');
+  assert.ok(seenUrls.some((u) => u.includes('kucoin.com') && u.includes('type=6hour')), 'KuCoin 6h must fetch 6hour');
+  assert.ok(seenUrls.some((u) => u.includes('okx.com') && u.includes('bar=6H')), 'OKX 6h must fetch bar=6H');
+  assert.ok(seenUrls.some((u) => u.includes('okx.com') && u.includes('bar=1W')), 'OKX 1w must fetch bar=1W');
+  assert.ok(seenUrls.some((u) => u.includes('okx.com') && u.includes('bar=1M')), 'OKX 1mo must fetch bar=1M');
+  assert.ok(seenUrls.some((u) => u.includes('gateio.ws') && u.includes('interval=1h&limit=168')), 'Gate 6h must fetch 1h×168');
+  assert.ok(seenUrls.some((u) => u.includes('gateio.ws') && u.includes('interval=7d')), 'Gate 1w must map to 7d');
+  assert.ok(seenUrls.some((u) => u.includes('gateio.ws') && u.includes('interval=30d')), 'Gate 1mo must map to 30d');
+  assert.ok(seenUrls.some((u) => u.includes('binance') && u.includes('interval=1M')), 'Binance 1mo must map to 1M');
+});
+
+

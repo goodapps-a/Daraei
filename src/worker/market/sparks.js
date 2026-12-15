@@ -490,17 +490,31 @@ export async function buildAndPersistServerSparks(env, pricesSnap, now = nowS(),
       },
       fetchDomestic1DArchive: (id, item) => archiveHistory(id, '1D', item, env),
       fetchUsdt1DWallex: (usdtPrice) => wallexHistory('USDTTMN', '1D', usdtPrice),
-      fetchCrypto1HKlines: async (id, item) => {
-        const srcName = item?.src && SOURCES[item.src] ? item.src : 'kucoin';
-        const src = SOURCES[srcName];
-        if (!src || typeof src.klines !== 'function') return null;
+      fetchCrypto1DKlines: async (id, item) => {
+        const preferred = item?.src && SOURCES[item.src] ? item.src : 'binance';
+        const order = [preferred, ...['binance', 'kucoin', 'okx', 'gate'].filter((x) => x !== preferred)];
         const base = String(item?.sym || id).toUpperCase();
-        const pair = item?.pair ? item.pair : formatExchangePair(srcName, base, item);
-        const points = await src.klines(pair, '1h', 25);
-        return { srcName, points };
+        for (const srcName of order) {
+          const src = SOURCES[srcName];
+          if (!src || typeof src.klines !== 'function') continue;
+          const pair = srcName === item?.src && item?.pair ? item.pair : formatExchangePair(srcName, base, item);
+          const points = await src.klines(pair, '30m', 48);
+          if (Array.isArray(points) && points.length >= 2) {
+            return { srcName, points };
+          }
+        }
+        return null;
       }
     }
   });
+  if (typeof opts.onBuildStats === 'function') {
+    try {
+      opts.onBuildStats({
+        attempted: Number(builtSparks?.attempted || 0),
+        remainingCandidates: Number(builtSparks?.remainingCandidates || 0)
+      });
+    } catch {}
+  }
 
   const dirtyConsumedIds = !d1QueryFailed && Array.isArray(plan.dirtyConsumedIds) ? plan.dirtyConsumedIds : [];
   const deferSet = new Set(Array.isArray(opts.deferDirtyClearForIds) ? opts.deferDirtyClearForIds : []);

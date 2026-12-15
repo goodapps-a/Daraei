@@ -34,7 +34,11 @@ export {
   normalizeHistorySourceTag,
   isLivePointCompatibleWithChart,
   selectConsistentIntradaySeries,
-  isArchiveAnchorCompatible
+  isArchiveAnchorCompatible,
+  resampleHistoryPointsForRange,
+  hasSufficientRangeCoverage,
+  STOREFRONT_HISTORY_TTL_SEC,
+  getStorefrontHistoryTtlSec
 } from '../shared/history/series.js';
 
 export {
@@ -48,6 +52,7 @@ export {
   SPARK_MAX_POINTS,
   SPARK_WINDOW_SEC,
   downsampleSparkPoints,
+  hasSparkSeriesGap,
   mergeRollingSparkPoints,
   emptySparksSnapshot,
   normalizeSparksSnapshotMeta

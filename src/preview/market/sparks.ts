@@ -61,14 +61,20 @@ export async function updateServerSparks(
       },
       fetchDomestic1DArchive: (id: string, item: any) => archiveHistory(ctx, id, '1D', item),
       fetchUsdt1DWallex: (usdtPrice: number) => wallexHistory(ctx, 'USDTTMN', '1D', usdtPrice),
-      fetchCrypto1HKlines: async (id: string, item: any) => {
-        const srcName = item?.src && ctx.exchangeSources[item.src] ? item.src : 'kucoin';
-        const src = ctx.exchangeSources[srcName];
-        if (!src || typeof src.klines !== 'function') return null;
+      fetchCrypto1DKlines: async (id: string, item: any) => {
+        const preferred = item?.src && ctx.exchangeSources[item.src] ? item.src : 'binance';
+        const order = [preferred, ...['binance', 'kucoin', 'okx', 'gate'].filter((x) => x !== preferred)];
         const base = String(item?.sym || id).toUpperCase();
-        const pair = item?.pair ? item.pair : formatExchangePair(srcName, base, item);
-        const points = await src.klines(pair, '1h', 25);
-        return { srcName, points };
+        for (const srcName of order) {
+          const src = ctx.exchangeSources[srcName];
+          if (!src || typeof src.klines !== 'function') continue;
+          const pair = srcName === item?.src && item?.pair ? item.pair : formatExchangePair(srcName, base, item);
+          const points = await src.klines(pair, '30m', 48);
+          if (Array.isArray(points) && points.length >= 2) {
+            return { srcName, points };
+          }
+        }
+        return null;
       }
     }
   });

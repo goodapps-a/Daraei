@@ -20,9 +20,12 @@ import {
   normalizeHistorySourceTag,
   buildHistoryMetadata,
   validateHistoryPoints,
+  hasSufficientRangeCoverage,
+  resampleHistoryPointsForRange,
   appendCompatibleUsdtLiveTail,
   resolveArchiveHistory,
-  resolveExchangeCryptoHistory
+  resolveExchangeCryptoHistory,
+  getStorefrontHistoryTtlSec
 } from '../../shared/history/index.js';
 import { nowS, json, HttpError, IN_FLIGHT_WAIT_MS, isInFlightStateActive, waitForCoordinationState } from '../http.js';
 import { kvGet, kvPut, hasPricesKv, recordKvPut, recordKvSkip } from '../services/settings.js';
@@ -36,6 +39,8 @@ import {
 import {
   ASSETS,
   getPrices,
+  getSparks,
+  getIsolateSparksSnapshot,
   getSnapshotStaleS,
   getIsolateCacheVersion,
   syncIsolateCacheVersion,
@@ -64,6 +69,8 @@ const WALLEX_MEMO_TTL_S = 30;
 const BUNDLE_INTRADAY_TTL_MIN_S = 360;
 const BUNDLE_MULTIDAY_TTL_S = 1800;
 const BUNDLE_MULTIDAY_BUILD_INTERVAL_S = 900;
+const CORE_PRECOMPUTED_IDS = new Set(['usd', 'usdt']);
+const DEFAULT_MAX_EXTRA_BUNDLE_EXTERNAL_FETCHES = 8;
 export const BUNDLE_KV_MIN_INTERVAL_WITH_DO_S = 600;
 export const BUNDLE_KV_MIN_INTERVAL_NO_DO_S = 240;
 export const BUNDLE_KV_EXPIRATION_TTL_S = 86400;
@@ -74,6 +81,45 @@ export const SHARED_HIST_KV_MULTIDAY_INTERVAL_WITH_DO_S = 3600;
 export const SHARED_HIST_KV_EXPIRATION_TTL_S = 86400;
 export const SHARED_HIST_KV_UNCHANGED_TTL_S = 3600;
 export const SHARED_HIST_KV_UNCHANGED_TTL_WITH_DO_S = 21600;
+
+function isDomesticAssetId(id, liveItem = null) {
+  return (
+    id !== 'usdt' &&
+    (Boolean(NERKH[id]) ||
+      Boolean(DOMESTIC_EXTRA[id]) ||
+      Boolean(IRAN_MARKET_MAP[id]) ||
+      Boolean(DOMESTIC_META[id]) ||
+      liveItem?.kind === 'domestic')
+  );
+}
+
+export function buildHistoryPayloadFromSparkEntry({ id, range = '1D', sparkEntry, liveItem = null, nowSec = nowS() }) {
+  if (!sparkEntry || !Array.isArray(sparkEntry.p) || sparkEntry.p.length < 2) return null;
+  const entryRange = sparkEntry.r === '1W' ? '1W' : '1D';
+  if (entryRange !== range) return null;
+  const isDomestic = id === 'usdt' || isDomesticAssetId(id, liveItem);
+  const currency = isDomestic ? (liveItem?.unit || 'IRT') : 'USDT';
+  const source = sparkEntry.s || 'server-sparks-snapshot';
+  const chartSource = sparkEntry.u || sparkEntry.s || null;
+  const points = sparkEntry.p;
+  const meta = buildHistoryMetadata({
+    id,
+    range,
+    source,
+    chartSource,
+    points,
+    liveItem,
+    nowSec,
+    isDomestic
+  });
+  return {
+    id,
+    range,
+    currency,
+    ...meta,
+    points
+  };
+}
 
 export function clearHistoryCaches() {
   dailyArchiveMemCache.clear();
@@ -353,7 +399,7 @@ export async function fetchNerkhsanjRatesTextWorker() {
 }
 
 function buildMultiTierD1ResultFromArrays({ daily = [], hourly = [], raw = [], minTs, nowSec, range }) {
-  if (range === '1Y') {
+  if (range === '1Y' || range === '3Y') {
     const filteredDaily = daily.filter((p) => p[0] >= Math.floor(minTs / 86400) * 86400 && p[0] <= nowSec + 3600);
     const lastDailyEnd = filteredDaily.length ? filteredDaily[filteredDaily.length - 1][0] + 86400 : minTs;
     const tailHourly = lastDailyEnd <= nowSec
@@ -407,8 +453,8 @@ function buildMultiTierD1ResultFromArrays({ daily = [], hourly = [], raw = [], m
 async function resolveMultiTierD1Fallback(env, assetId, minTs, nowSec, range) {
   if (!env || !env.DB || !assetId) return { points: [], source: 'd1_intraday' };
 
-  if (range === '1Y') {
-    const daily = await queryD1DailyHistoryRaw(env, assetId, Math.floor(minTs / 86400) * 86400, 600);
+  if (range === '1Y' || range === '3Y') {
+    const daily = await queryD1DailyHistoryRaw(env, assetId, Math.floor(minTs / 86400) * 86400, range === '3Y' ? 1200 : 600);
     const lastDailyEnd = daily.length ? daily[daily.length - 1][0] + 86400 : minTs;
     const tailHourly = lastDailyEnd <= nowSec
       ? await queryD1HourlyHistoryRaw(env, assetId, Math.max(minTs, lastDailyEnd), 1200)
@@ -517,7 +563,8 @@ export async function loadUsdtHistoryCache(env, cacheKey) {
 
 export async function wallexHistory(symbol, range, refPrice = 0, opts = {}) {
   const tNow = Number.isFinite(Number(opts?.nowSec)) ? Math.floor(Number(opts.nowSec)) : nowS();
-  const memoKey = `${symbol}:${range}`;
+  const skipResample = Boolean(opts?.skipResample);
+  const memoKey = `${symbol}:${range}:${skipResample ? 'raw' : 'rs'}`;
   if (!opts?.force) {
     const memoHit = wallexMemoCache.get(memoKey);
     if (memoHit && Array.isArray(memoHit.points) && memoHit.points.length >= 2 && Math.abs(tNow - memoHit.at) < WALLEX_MEMO_TTL_S) {
@@ -530,7 +577,8 @@ export async function wallexHistory(symbol, range, refPrice = 0, opts = {}) {
     refPrice,
     nowSec: tNow,
     fetchJson: fetchJSON,
-    timeoutSec: 5
+    timeoutSec: 5,
+    skipResample
   });
   if (Array.isArray(pts) && pts.length >= 2) {
     setBoundedMapEntry(wallexMemoCache, memoKey, { at: tNow, points: pts }, 24);
@@ -599,7 +647,7 @@ export async function resolveSingleChartPayload(env, opts = {}) {
           const saved = await loadUsdtHistoryCache(env, usdtCacheKey);
           const maxAge = 21600;
           if (saved && Array.isArray(saved.points) && saved.points.length >= 2 && t - (saved.t || 0) <= maxAge) {
-            pts = validateHistoryPoints(saved.points, range, t, true, refP, false, liveRefTs);
+            pts = resampleHistoryPointsForRange(validateHistoryPoints(saved.points, range, t, true, refP, false, liveRefTs), range);
             srcUsed = 'wallex_cache';
           }
         } catch {}
@@ -615,6 +663,13 @@ export async function resolveSingleChartPayload(env, opts = {}) {
         archChartSource = archRes.chartSource || null;
       }
       if (Array.isArray(pts) && pts.length >= 2) {
+        if (!hasSufficientRangeCoverage(pts, range)) {
+          return {
+            ok: false,
+            reason: 'insufficient_range_history',
+            payload: { id, range, currency: 'IRT', points: [], unavailable: true, reason: 'insufficient_range_history' }
+          };
+        }
         const usdtChartSource =
           srcUsed === 'wallex' || srcUsed === 'wallex_cache'
             ? 'wallex'
@@ -703,6 +758,20 @@ export async function resolveSingleChartPayload(env, opts = {}) {
         points: [],
         unavailable: true,
         reason
+      }
+    };
+  }
+  if (!hasSufficientRangeCoverage(points, range)) {
+    return {
+      ok: false,
+      reason: 'insufficient_range_history',
+      payload: {
+        id,
+        range,
+        currency: it?.unit || 'IRT',
+        points: [],
+        unavailable: true,
+        reason: 'insufficient_range_history'
       }
     };
   }
@@ -798,47 +867,66 @@ export async function buildAndPersistServerHistoryBundle(env, pricesSnap, nowSec
   const forceAll = Boolean(opts.force || opts.source === 'admin');
   const updatedSet = new Set(Array.isArray(opts.updatedIds) ? opts.updatedIds : []);
 
+  const getExtraRebuildIntervalSec = (range) => {
+    if (range === '1D') return 300;
+    if (range === '1H') return 600;
+    return getStorefrontHistoryTtlSec(range);
+  };
+
   const shouldRebuildRange = (assetId, range) => {
     const prevEntry = prevAssets[assetId]?.[range];
     if (!prevEntry?.data?.points || prevEntry.data.points.length < 2) return true;
     if (prevEntry.data.stale) return true;
     if (forceAll) return true;
+    const isCore = CORE_PRECOMPUTED_IDS.has(assetId);
     const isIntraday = range === '1H' || range === '1D';
     const age = Math.max(0, t - Number(prevEntry.cachedAt || prevBundle.checkedAt || 0));
-    if (isIntraday) {
-      if (updatedSet.has(assetId)) return true;
+    if (isCore) {
+      if (isIntraday) {
+        if (updatedSet.has(assetId)) return true;
+        if (dirtyAssetSet.has(assetId)) return true;
+        return age >= 240;
+      }
       if (dirtyAssetSet.has(assetId)) return true;
-      return age >= 240;
+      return age >= BUNDLE_MULTIDAY_BUILD_INTERVAL_S;
     }
     if (dirtyAssetSet.has(assetId)) return true;
-    return age >= BUNDLE_MULTIDAY_BUILD_INTERVAL_S;
+    if (range === '1D' && updatedSet.has(assetId)) return true;
+    return age >= getExtraRebuildIntervalSec(range);
   };
 
-  // ۱. پیش‌بارگذاری یک‌باره تاریخچه سه‌لایه D1 برای usd (جلوگیری از کوئری‌های تکراری در تمام بازه‌ها)
-  const usdNeedIntraday = ['1H', '1D'].some((r) => shouldRebuildRange('usd', r));
-  const usdNeedMulti = ['3D', '1W', '1M', '1Y'].some((r) => shouldRebuildRange('usd', r));
-  let usdPreloadedAdapters = null;
-  if (env && env.DB && (usdNeedIntraday || usdNeedMulti)) {
+  const sparksSnap = opts.sparksSnapshot && opts.sparksSnapshot.sparks ? opts.sparksSnapshot : null;
+  const sparksCheckedAt = Number(sparksSnap?.checkedAt || sparksSnap?.updatedAt || 0);
+  const canReuseSpark1D = (assetId) => {
+    const entry = sparksSnap?.sparks?.[assetId];
+    if (!entry || !Array.isArray(entry.p) || entry.p.length < 2) return false;
+    if ((entry.r || '1D') !== '1D') return false;
+    if (dirtyAssetSet.has(assetId) && sparksCheckedAt < t - 60) return false;
+    return true;
+  };
+
+  const preloadDomesticD1Adapters = async (assetId, needMulti, budgetGuard = null) => {
+    if (!env || !env.DB) return null;
     try {
       const [rawPts, hourlyPts, dailyPts] = await Promise.all([
-        queryD1DomesticHistoryRaw(env, 'usd', t - (usdNeedMulti ? RANGES['1W'] : RANGES['1D']), usdNeedMulti ? 2000 : 800),
-        usdNeedMulti
-          ? queryD1HourlyHistoryRaw(env, 'usd', Math.floor((t - RANGES['1M']) / 3600) * 3600, 1500)
+        queryD1DomesticHistoryRaw(env, assetId, t - (needMulti ? RANGES['1W'] : RANGES['1D']), needMulti ? 2000 : 800),
+        needMulti
+          ? queryD1HourlyHistoryRaw(env, assetId, Math.floor((t - RANGES['1M']) / 3600) * 3600, 1500)
           : Promise.resolve([]),
-        usdNeedMulti
-          ? queryD1DailyHistoryRaw(env, 'usd', Math.floor((t - RANGES['1Y']) / 86400) * 86400, 600)
+        needMulti
+          ? queryD1DailyHistoryRaw(env, assetId, Math.floor((t - RANGES['3Y']) / 86400) * 86400, 1200)
           : Promise.resolve([])
       ]);
-      usdPreloadedAdapters = {
-        getIntradayPoints: async (assetId, windowStart, nSec) => {
+      const baseAdapters = {
+        getIntradayPoints: async (aid, windowStart, nSec) => {
           const d1Slice = rawPts.filter((p) => p[0] >= windowStart && p[0] <= nSec + 60);
           const memSlice =
-            assetId === 'usdt' && d1Slice.length >= 4
+            aid === 'usdt' && d1Slice.length >= 4
               ? []
-              : getDomesticIntradayTicks(assetId).filter((p) => p[0] >= windowStart && p[0] <= nSec + 60);
+              : getDomesticIntradayTicks(aid).filter((p) => p[0] >= windowStart && p[0] <= nSec + 60);
           return [...d1Slice, ...memSlice];
         },
-        getMultiDayFallbackPoints: async (_assetId, minTs, nSec, r) =>
+        getMultiDayFallbackPoints: async (_aid, minTs, nSec, r) =>
           buildMultiTierD1ResultFromArrays({
             daily: dailyPts,
             hourly: hourlyPts,
@@ -848,42 +936,164 @@ export async function buildAndPersistServerHistoryBundle(env, pricesSnap, nowSec
             range: r
           })
       };
-    } catch {}
-  }
+      if (typeof budgetGuard === 'function') {
+        baseAdapters.fetchIranMarketDaily = async (sym) => {
+          if (!budgetGuard()) return null;
+          return fetchIranMarketDailyRaw(sym);
+        };
+        baseAdapters.fetchNerkharaDaily = async (naId) => {
+          if (!budgetGuard()) return null;
+          return fetchNerkharaDailyRaw(naId);
+        };
+        baseAdapters.fetchNerkhsanjRatesText = async () => {
+          if (!budgetGuard()) return null;
+          return fetchNerkhsanjRatesTextWorker();
+        };
+      }
+      return baseAdapters;
+    } catch {
+      return null;
+    }
+  };
 
-  // ۲. پیش‌بارگذاری اشتراکی کندل‌های Wallex برای تتر (اشتراک 1W->3D و 1Y->1M و اشتراک 1D با اسپارک‌ها)
+  // ۱. پیش‌بارگذاری یک‌باره تاریخچه سه‌لایه D1 برای usd (جلوگیری از کوئری‌های تکراری در تمام بازه‌ها)
+  const usdNeedIntraday = ['1H', '1D'].some((r) => shouldRebuildRange('usd', r));
+  const usdNeedMulti = ['3D', '1W', '1M', '1Y', '3Y'].some((r) => shouldRebuildRange('usd', r));
+  const usdPreloadedAdapters = usdNeedIntraday || usdNeedMulti
+    ? await preloadDomesticD1Adapters('usd', usdNeedMulti, null)
+    : null;
+
+  // ۲. پیش‌بارگذاری اشتراکی کندل‌های Wallex برای تتر (اشتراک 1W->3D/1W و 3Y->1M/1Y/3Y بدون درخواست اضافه)
   const usdtRefPrice = items.usdt && !isPriceItemStale(items.usdt, 'usdt', t) ? items.usdt.price || 0 : 0;
   let wallex1WCandles = null;
-  let wallex1YCandles = null;
+  let wallex3YCandles = null;
   let triedUsdt1W = false;
-  let triedUsdt1Y = false;
+  let triedUsdt3Y = false;
   const needUsdt3D = shouldRebuildRange('usdt', '3D');
   const needUsdt1W = shouldRebuildRange('usdt', '1W');
   const needUsdt1M = shouldRebuildRange('usdt', '1M');
   const needUsdt1Y = shouldRebuildRange('usdt', '1Y');
+  const needUsdt3Y = shouldRebuildRange('usdt', '3Y');
 
-  if (needUsdt3D || needUsdt1W || needUsdt1M || needUsdt1Y) {
+  if (needUsdt3D || needUsdt1W || needUsdt1M || needUsdt1Y || needUsdt3Y) {
     triedUsdt1W = Boolean(needUsdt3D || needUsdt1W);
-    triedUsdt1Y = Boolean(needUsdt1M || needUsdt1Y);
-    const [w1wSettled, w1ySettled] = await Promise.allSettled([
+    triedUsdt3Y = Boolean(needUsdt1M || needUsdt1Y || needUsdt3Y);
+    const [w1wSettled, w3ySettled] = await Promise.allSettled([
       triedUsdt1W
-        ? wallexHistory('USDTTMN', '1W', usdtRefPrice, { nowSec: t })
+        ? wallexHistory('USDTTMN', '1W', usdtRefPrice, { nowSec: t, skipResample: true })
         : Promise.resolve(null),
-      triedUsdt1Y
-        ? wallexHistory('USDTTMN', '1Y', usdtRefPrice, { nowSec: t })
+      triedUsdt3Y
+        ? wallexHistory('USDTTMN', '3Y', usdtRefPrice, { nowSec: t, skipResample: true })
         : Promise.resolve(null)
     ]);
     wallex1WCandles = w1wSettled.status === 'fulfilled' ? w1wSettled.value : null;
-    wallex1YCandles = w1ySettled.status === 'fulfilled' ? w1ySettled.value : null;
+    wallex3YCandles = w3ySettled.status === 'fulfilled' ? w3ySettled.value : null;
   }
 
+  // ۳. مرتب‌سازی دارایی‌های اولویت‌دار اضافه (فقط دارایی‌های فعال در اسنپ‌شات فعلی یا باندل قبلی) با اولویت کسری بازه و قدیمی‌ترین کش
+  const activeCoreIds = PRECOMPUTED_HISTORY_ASSET_IDS.filter(
+    (aid) => CORE_PRECOMPUTED_IDS.has(aid) && (Number(items[aid]?.price) > 0 || Boolean(prevAssets[aid]))
+  );
+  const activeExtraIds = PRECOMPUTED_HISTORY_ASSET_IDS.filter(
+    (aid) => !CORE_PRECOMPUTED_IDS.has(aid) && (Number(items[aid]?.price) > 0 || Boolean(prevAssets[aid]))
+  ).sort((a, b) => {
+    const aMissing = PRECOMPUTED_HISTORY_RANGES.filter((r) => !(prevAssets[a]?.[r]?.data?.points?.length >= 2)).length;
+    const bMissing = PRECOMPUTED_HISTORY_RANGES.filter((r) => !(prevAssets[b]?.[r]?.data?.points?.length >= 2)).length;
+    if (aMissing !== bMissing) return bMissing - aMissing;
+    const aOldest = Math.min(...PRECOMPUTED_HISTORY_RANGES.map((r) => Number(prevAssets[a]?.[r]?.cachedAt || 0)));
+    const bOldest = Math.min(...PRECOMPUTED_HISTORY_RANGES.map((r) => Number(prevAssets[b]?.[r]?.cachedAt || 0)));
+    return aOldest - bOldest;
+  });
+
+  const defaultExtraBudget = Math.max(
+    0,
+    DEFAULT_MAX_EXTRA_BUNDLE_EXTERNAL_FETCHES - Math.max(0, Number(opts.sparksBackfillAttempted || 0))
+  );
+  const maxExtraExternalFetches = Math.max(
+    0,
+    Math.min(20, Number(opts.maxExtraExternalFetches ?? defaultExtraBudget))
+  );
+  let extraExternalFetches = 0;
+  const consumeExtraFetchBudget = () => {
+    if (extraExternalFetches >= maxExtraExternalFetches) return false;
+    extraExternalFetches++;
+    return true;
+  };
+
+  const orderedAssetIds = [...activeCoreIds, ...activeExtraIds];
   const nextAssets = {};
   let anyUpdated = false;
   const dirtyFailedAssets = new Set();
 
-  for (const assetId of PRECOMPUTED_HISTORY_ASSET_IDS) {
+  for (const assetId of orderedAssetIds) {
+    const isCore = CORE_PRECOMPUTED_IDS.has(assetId);
+    const liveItem = items[assetId] || null;
+    const isDomAsset = isDomesticAssetId(assetId, liveItem);
+    const isCryptoAsset = !isDomAsset && assetId !== 'usdt';
     const prevAssetRanges = prevAssets[assetId] && typeof prevAssets[assetId] === 'object' ? prevAssets[assetId] : {};
     const nextAssetRanges = {};
+
+    let extraDomAdapters = null;
+    if (!isCore && isDomAsset) {
+      const needAnyDom = PRECOMPUTED_HISTORY_RANGES.some(
+        (r) => !(r === '1D' && canReuseSpark1D(assetId)) && shouldRebuildRange(assetId, r)
+      );
+      if (needAnyDom) {
+        const needMultiDom = ['3D', '1W', '1M', '1Y', '3Y'].some((r) => shouldRebuildRange(assetId, r));
+        extraDomAdapters = await preloadDomesticD1Adapters(assetId, needMultiDom, consumeExtraFetchBudget);
+      }
+    }
+
+    // اشتراک کندل‌های رمزارزهای اولویت‌دار (1h×168 -> 3D[4h] + 1W[6h] و 1w×158 -> 1Y[1w] + 3Y[1mo]) با رعایت سقف بودجه ساب‌ریکوئست کلادفلر رایگان
+    let crypto1WHit = null;
+    let crypto3YHit = null;
+    let triedCrypto1W = false;
+    let triedCrypto3Y = false;
+    const liveRefTs = liveItem
+      ? Number(liveItem.sourceTimestamp) > 1500000000
+        ? Math.floor(Number(liveItem.sourceTimestamp))
+        : Number(liveItem.t) > 1500000000
+          ? Math.floor(Number(liveItem.t))
+          : 0
+      : 0;
+    const curCryptoPrice = liveItem && !isPriceItemStale(liveItem, assetId, t) ? liveItem.price || 0 : 0;
+
+    if (!isCore && isCryptoAsset && liveItem && Number(liveItem.price) > 0) {
+      const need1WOr3D = shouldRebuildRange(assetId, '1W') || shouldRebuildRange(assetId, '3D');
+      const need3YOr1Y = shouldRebuildRange(assetId, '3Y') || shouldRebuildRange(assetId, '1Y');
+      if (need1WOr3D && consumeExtraFetchBudget()) {
+        triedCrypto1W = true;
+        try {
+          crypto1WHit = await resolveExchangeCryptoHistory({
+            id: assetId,
+            range: '1W',
+            liveItem,
+            nowSec: t,
+            sources: SOURCES,
+            liveRefTs,
+            overrideInterval: '1h',
+            overrideLimit: 168,
+            skipResample: true
+          });
+        } catch {}
+      }
+      if (need3YOr1Y && consumeExtraFetchBudget()) {
+        triedCrypto3Y = true;
+        try {
+          crypto3YHit = await resolveExchangeCryptoHistory({
+            id: assetId,
+            range: '3Y',
+            liveItem,
+            nowSec: t,
+            sources: SOURCES,
+            liveRefTs,
+            overrideInterval: '1w',
+            overrideLimit: 158,
+            skipResample: true
+          });
+        } catch {}
+      }
+    }
 
     for (const range of PRECOMPUTED_HISTORY_RANGES) {
       const prevEntry = prevAssetRanges[range];
@@ -892,23 +1102,135 @@ export async function buildAndPersistServerHistoryBundle(env, pricesSnap, nowSec
         continue;
       }
 
+      // همگام‌سازی ۱۰۰٪ بازه 1D با اسپارک کانونیکال سرور (صفر درخواست خارجی اضافه!)
+      if (range === '1D' && canReuseSpark1D(assetId)) {
+        const sparkPayload = buildHistoryPayloadFromSparkEntry({
+          id: assetId,
+          range: '1D',
+          sparkEntry: sparksSnap.sparks[assetId],
+          liveItem,
+          nowSec: t
+        });
+        if (sparkPayload && sparkPayload.points.length >= 2) {
+          nextAssetRanges[range] = {
+            cachedAt: t,
+            data: sparkPayload
+          };
+          anyUpdated = true;
+          continue;
+        }
+      }
+
+      // اشتراک کندل‌های 1W->(3D[4h], 1W[6h]) و 3Y->(1Y[1w], 3Y[1mo]) برای رمزارزهای اولویت‌دار
+      if (!isCore && isCryptoAsset) {
+        if ((range === '3D' || range === '1W') && triedCrypto1W) {
+          const basePts = crypto1WHit?.points
+            ? (range === '3D'
+              ? validateHistoryPoints(crypto1WHit.points, '3D', t, false, curCryptoPrice, false, liveRefTs)
+              : crypto1WHit.points)
+            : [];
+          const pts = basePts.length >= 2 ? resampleHistoryPointsForRange(basePts, range) : [];
+          if (pts.length >= 2 && hasSufficientRangeCoverage(pts, range)) {
+            const meta = buildHistoryMetadata({
+              id: assetId,
+              range,
+              source: crypto1WHit.name,
+              chartSource: crypto1WHit.name,
+              points: pts,
+              liveItem,
+              nowSec: t,
+              isDomestic: false
+            });
+            nextAssetRanges[range] = {
+              cachedAt: t,
+              data: { id: assetId, range, currency: 'USDT', ...meta, points: pts }
+            };
+            anyUpdated = true;
+            continue;
+          }
+          if (prevEntry?.data?.points?.length >= 2) {
+            nextAssetRanges[range] = {
+              cachedAt: Number(prevEntry.cachedAt) || Number(prevBundle.checkedAt) || t,
+              data: {
+                ...prevEntry.data,
+                stale: true,
+                cachedFallback: true,
+                dataStatus: 'published',
+                sourceError: 'exchange_klines_unavailable'
+              }
+            };
+          }
+          continue;
+        }
+
+        if ((range === '1Y' || range === '3Y') && triedCrypto3Y) {
+          const basePts = crypto3YHit?.points
+            ? (range === '1Y'
+              ? validateHistoryPoints(crypto3YHit.points, '1Y', t, false, curCryptoPrice, false, liveRefTs)
+              : crypto3YHit.points)
+            : [];
+          const pts = basePts.length >= 2 ? resampleHistoryPointsForRange(basePts, range) : [];
+          if (pts.length >= 2 && hasSufficientRangeCoverage(pts, range)) {
+            const meta = buildHistoryMetadata({
+              id: assetId,
+              range,
+              source: crypto3YHit.name,
+              chartSource: crypto3YHit.name,
+              points: pts,
+              liveItem,
+              nowSec: t,
+              isDomestic: false
+            });
+            nextAssetRanges[range] = {
+              cachedAt: t,
+              data: { id: assetId, range, currency: 'USDT', ...meta, points: pts }
+            };
+            anyUpdated = true;
+            continue;
+          }
+          if (prevEntry?.data?.points?.length >= 2) {
+            nextAssetRanges[range] = {
+              cachedAt: Number(prevEntry.cachedAt) || Number(prevBundle.checkedAt) || t,
+              data: {
+                ...prevEntry.data,
+                stale: true,
+                cachedFallback: true,
+                dataStatus: 'published',
+                sourceError: 'exchange_klines_unavailable'
+              }
+            };
+          }
+          continue;
+        }
+
+        // اگر بودجه ساب‌ریکوئست این نوبت Cron پر شده، نسخه قبلی را دست‌نخورده نگه دار و نوبت بعد تازه کن
+        if (!consumeExtraFetchBudget()) {
+          if (prevEntry?.data?.points?.length >= 2) {
+            nextAssetRanges[range] = prevEntry;
+          }
+          continue;
+        }
+      }
+
       const wallexFetcherForRange = assetId === 'usdt'
         ? async (symbol, r, refP) => {
             if (r === '3D' || r === '1W') {
               if (Array.isArray(wallex1WCandles) && wallex1WCandles.length >= 2) {
-                return r === '3D'
+                const sliced = r === '3D'
                   ? validateHistoryPoints(wallex1WCandles, '3D', t, true, refP, false)
                   : wallex1WCandles;
+                return resampleHistoryPointsForRange(sliced, r);
               }
               if (triedUsdt1W) return [];
             }
-            if (r === '1M' || r === '1Y') {
-              if (Array.isArray(wallex1YCandles) && wallex1YCandles.length >= 2) {
-                return r === '1M'
-                  ? validateHistoryPoints(wallex1YCandles, '1M', t, true, refP, false)
-                  : wallex1YCandles;
+            if (r === '1M' || r === '1Y' || r === '3Y') {
+              if (Array.isArray(wallex3YCandles) && wallex3YCandles.length >= 2) {
+                const sliced = r === '3Y'
+                  ? wallex3YCandles
+                  : validateHistoryPoints(wallex3YCandles, r, t, true, refP, false);
+                return resampleHistoryPointsForRange(sliced, r);
               }
-              if (triedUsdt1Y) return [];
+              if (triedUsdt3Y) return [];
             }
             return wallexHistory(symbol, r, refP, { nowSec: t });
           }
@@ -919,11 +1241,11 @@ export async function buildAndPersistServerHistoryBundle(env, pricesSnap, nowSec
         resolved = await resolveSingleChartPayload(env, {
           id: assetId,
           range,
-          liveItem: items[assetId] || null,
+          liveItem,
           pricesItems: items,
           nowSec: t,
           allowLegacyUsdtKvWrite: false,
-          preloadedArchiveAdapters: assetId === 'usd' ? usdPreloadedAdapters : null,
+          preloadedArchiveAdapters: assetId === 'usd' ? usdPreloadedAdapters : extraDomAdapters,
           wallexFetcher: wallexFetcherForRange
         });
       } catch (err) {
@@ -1088,18 +1410,26 @@ export async function history(env, url, ctx = null) {
   const cacheKey = `${id}:${range}`;
   const t = nowS();
   const isPrecomputed = PRECOMPUTED_HISTORY_ASSET_IDS.includes(id);
-  const ttlSec = range === '1H' || range === '1D' ? 60 : 900;
+  const ttlSec = getStorefrontHistoryTtlSec(range);
   const bundleReadTtlSec = isPrecomputed
-    ? (range === '1H' || range === '1D' ? Math.max(BUNDLE_INTRADAY_TTL_MIN_S, getSnapshotStaleS(env)) : BUNDLE_MULTIDAY_TTL_S)
+    ? Math.max(
+        ttlSec,
+        range === '1H' || range === '1D'
+          ? Math.max(BUNDLE_INTRADAY_TTL_MIN_S, getSnapshotStaleS(env))
+          : BUNDLE_MULTIDAY_TTL_S
+      )
     : ttlSec;
   const readFreshLimitSec = isPrecomputed ? bundleReadTtlSec : ttlSec;
 
   const cacheVer = await readCacheVersion(env);
   const makeCacheHeaders = (payload, ageBaseTs = t) => {
     const isStaleFallback = Boolean(payload?.stale);
+    const swrSec = Math.min(ttlSec, 600);
     return {
       'access-control-allow-origin': '*',
-      'cache-control': isStaleFallback ? 'public, max-age=15' : `public, max-age=${ttlSec}`,
+      'cache-control': isStaleFallback
+        ? 'public, max-age=15'
+        : `public, max-age=${ttlSec}, s-maxage=${ttlSec}, stale-while-revalidate=${swrSec}`,
       'x-darayi-cached-at': String(ageBaseTs),
       'x-darayi-cache-ver': String(cacheVer)
     };
@@ -1164,7 +1494,7 @@ export async function history(env, url, ctx = null) {
     }
   };
 
-  // ۳. بررسی مخزن مشترک بین تمام Isolateها (KV و باندل در DO)
+  // ۳. بررسی مخزن مشترک بین تمام Isolateها (ابتدا KV سراسری بدون تماس با DO، سپس باندل در DO)
   if (isPrecomputed) {
     try {
       const kvBundle = await readHistoryBundleKv(env, cacheVer);
@@ -1180,31 +1510,6 @@ export async function history(env, url, ctx = null) {
         }
       }
     } catch {}
-
-    if (hasPriceCoordinator(env)) {
-      try {
-        const stub = getPriceCoordinatorStub(env);
-        const doRes = await stub.fetch('https://price-coordinator.internal/history-bundle', { method: 'GET' });
-        if (doRes && doRes.ok) {
-          const doBody = await doRes.json();
-          if (Number.isFinite(Number(doBody?.cacheVersion))) {
-            syncIsolateCacheVersion(doBody.cacheVersion, t);
-          }
-          const doBundle = normalizeHistoryBundleMeta(doBody?.bundle);
-          const doEntry = doBundle.assets?.[id]?.[range];
-          if (doEntry?.data?.points?.length >= 2) {
-            inMemoryHistoryBundle = { ...doBundle, cacheVersion: getIsolateCacheVersion() };
-            inMemoryBundleLoadedAt = t;
-            recordStaleCandidate(doEntry.data);
-            const entryAt = Number(doEntry.cachedAt || doBundle.checkedAt || 0);
-            if (!doEntry.data.stale && entryAt > 0 && t - entryAt < bundleReadTtlSec) {
-              warmIsolateAndEdge(doEntry.data, entryAt);
-              return json(doEntry.data, 200, makeCacheHeaders(doEntry.data, entryAt));
-            }
-          }
-        }
-      } catch {}
-    }
   }
 
   try {
@@ -1217,6 +1522,59 @@ export async function history(env, url, ctx = null) {
       }
     }
   } catch {}
+
+  if (isPrecomputed && hasPriceCoordinator(env)) {
+    try {
+      const stub = getPriceCoordinatorStub(env);
+      const doRes = await stub.fetch('https://price-coordinator.internal/history-bundle', { method: 'GET' });
+      if (doRes && doRes.ok) {
+        const doBody = await doRes.json();
+        if (Number.isFinite(Number(doBody?.cacheVersion))) {
+          syncIsolateCacheVersion(doBody.cacheVersion, t);
+        }
+        const doBundle = normalizeHistoryBundleMeta(doBody?.bundle);
+        const doEntry = doBundle.assets?.[id]?.[range];
+        if (doEntry?.data?.points?.length >= 2) {
+          inMemoryHistoryBundle = { ...doBundle, cacheVersion: getIsolateCacheVersion() };
+          inMemoryBundleLoadedAt = t;
+          recordStaleCandidate(doEntry.data);
+          const entryAt = Number(doEntry.cachedAt || doBundle.checkedAt || 0);
+          if (!doEntry.data.stale && entryAt > 0 && t - entryAt < bundleReadTtlSec) {
+            warmIsolateAndEdge(doEntry.data, entryAt);
+            return json(doEntry.data, 200, makeCacheHeaders(doEntry.data, entryAt));
+          }
+        }
+      }
+    } catch {}
+  }
+
+  // ۳.۵. بازه 1D تمام دارایی‌ها مستقیماً از اسنپ‌شات کانونیکال اسپارک سرور سرو می‌شود (تطابق ۱۰۰٪ با نمودار کوچک و صفر درخواست خارجی)
+  if (range === '1D') {
+    try {
+      const sparksSnap = getIsolateSparksSnapshot() || (await getSparks(env));
+      const sparkEntry = sparksSnap?.sparks?.[id];
+      const sparksAt = Number(sparksSnap?.checkedAt || sparksSnap?.updatedAt || 0);
+      const sparkFreshLimit = Math.max(ttlSec, getSnapshotStaleS(env));
+      if (sparkEntry && (sparkEntry.r || '1D') === '1D' && Array.isArray(sparkEntry.p) && sparkEntry.p.length >= 2) {
+        const pricesSnap = await getPrices(env).catch(() => null);
+        const liveItem = pricesSnap?.items?.[id] || null;
+        const sparkPayload = buildHistoryPayloadFromSparkEntry({
+          id,
+          range: '1D',
+          sparkEntry,
+          liveItem,
+          nowSec: t
+        });
+        if (sparkPayload && sparkPayload.points.length >= 2) {
+          recordStaleCandidate(sparkPayload);
+          if (sparksAt > 0 && t - sparksAt < sparkFreshLimit) {
+            warmIsolateAndEdge(sparkPayload, sparksAt);
+            return json(sparkPayload, 200, makeCacheHeaders(sparkPayload, sparksAt));
+          }
+        }
+      }
+    } catch {}
+  }
 
   // ۴. ادغام درخواست‌های هم‌زمان داخل Isolate (In-Flight Coalescing)
   const existingHistState = historyInFlight.get(cacheKey);
@@ -1314,7 +1672,10 @@ export async function history(env, url, ctx = null) {
       return json(resPayload.body, 200, resPayload.headers);
     }
 
-    if (staleFallbackCandidate?.points?.length >= 2) {
+    if (
+      staleFallbackCandidate?.points?.length >= 2 &&
+      hasSufficientRangeCoverage(staleFallbackCandidate.points, range)
+    ) {
       const stalePayload = {
         ...staleFallbackCandidate,
         stale: true,

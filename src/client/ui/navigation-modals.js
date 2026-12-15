@@ -544,7 +544,8 @@ function detail(id) {
   const heroPrimary = t.isCrypto ? symText : t.title;
   const heroSymbolOnly = '';
   const has1H = (a.cat === 'crypto' && a.id !== 'usdt');
-  const defaultRange = '1D';
+  const sparkEntry = (typeof serverSparksMap !== 'undefined' && serverSparksMap && serverSparksMap[id]) ? serverSparksMap[id] : null;
+  const defaultRange = (sparkEntry && sparkEntry.r === '1W' && Array.isArray(sparkEntry.p) && sparkEntry.p.length >= 2) ? '1W' : '1D';
   openModal(modalTitle, `
     <div class="detail-hero">
       <div style="display:flex;align-items:center;gap:10px">
@@ -558,14 +559,15 @@ function detail(id) {
       <div class="detail-chart" id="detailChart"></div>
       <div class="detail-chart-caption"><span id="detailRangeStart">—</span><span>—</span></div>
       <div class="detail-source-meta" id="detailSourceMeta"></div>
-      <div class="table-note" id="detailNote">در حال بارگذاری و راستی‌آزمایی نمودار…</div>
+      <div class="table-note" id="detailNote">در حال بارگذاری نمودار…</div>
       <div class="detail-range-tabs" id="detailRanges">
         ${has1H ? `<button data-detail-range="1H">۱ ساعته</button>` : ''}
-        <button class="active" data-detail-range="1D">۱ روزه</button>
+        <button${defaultRange === '1D' ? ' class="active"' : ''} data-detail-range="1D">۱ روزه</button>
         <button data-detail-range="3D">۳ روزه</button>
-        <button data-detail-range="1W">۱ هفته</button>
+        <button${defaultRange === '1W' ? ' class="active"' : ''} data-detail-range="1W">۱ هفته</button>
         <button data-detail-range="1M">۱ ماه</button>
         <button data-detail-range="1Y">۱ سال</button>
+        <button data-detail-range="3Y">۳ سال</button>
       </div>
     </div>
     <div class="asset-detail-grid">
