@@ -116,6 +116,13 @@ function buildAndroidAppLinkIntentUri(targetHost, pkg, queryKey, queryVal) {
   return `intent://${targetHost}/auth/app-callback?${queryKey}=${encodeURIComponent(queryVal)}#Intent;scheme=https;package=${pkg};end`;
 }
 
+function buildAndroidAutoReturnIntentUri(env, url, queryKey, queryVal) {
+  const { pkg, targetHost } = resolveAndroidCallbackTarget(env, url);
+  const httpsCallbackUrl = `${getAppCallbackBaseUrl(env, url)}?${queryKey}=${encodeURIComponent(queryVal)}`;
+  if (!pkg || !targetHost) return httpsCallbackUrl;
+  return `intent://${targetHost}/auth/app-callback?${queryKey}=${encodeURIComponent(queryVal)}#Intent;scheme=https;package=${pkg};S.browser_fallback_url=${encodeURIComponent(httpsCallbackUrl)};end`;
+}
+
 function decodeJwt(t) {
   const p = t.split('.')[1];
   const bin = atob(p.replace(/-/g, '+').replace(/_/g, '/'));
@@ -304,7 +311,7 @@ export async function googleCallback(env, url, req) {
       }
       return {
         ok: true,
-        location: `${getAppCallbackBaseUrl(env, url)}?code=${encodeURIComponent(rawExchangeCode)}`
+        location: buildAndroidAutoReturnIntentUri(env, url, 'code', rawExchangeCode)
       };
     }
 
@@ -498,7 +505,7 @@ export async function googleCallback(env, url, req) {
             return persistErrorState('invalid');
           }
         }
-        const location = `${getAppCallbackBaseUrl(env, url)}?code=${encodeURIComponent(rawExchangeCode)}`;
+        const location = buildAndroidAutoReturnIntentUri(env, url, 'code', rawExchangeCode);
         try {
           const encCode = await encryptOAuthCallbackPayload(secret, state, code, stateHash, rawExchangeCode);
           const dupExpiresAt = Math.min(createdAt + OAUTH_ANDROID_DUPLICATE_WINDOW_S, expiresAt);

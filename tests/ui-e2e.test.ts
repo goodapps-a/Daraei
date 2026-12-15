@@ -583,8 +583,14 @@ test('ui-e2e: interactive Vanilla JS frontend journeys execute end-to-end in hea
       'Buy modal open'
     );
 
-    // Select USD asset option via full asset sheet, test interactive Jalali calendar, Use Current Price, and built-in keypad
+    // Select USD asset option via full asset sheet, test interactive Jalali calendar, Use Current Price, and live total with native input
     const buyV2Check = await cdp.eval(() => {
+      const watchFilterExists = Boolean(document.querySelector('#marketFilters [data-filter="watch"]'));
+      const modalEl = document.querySelector('#modalBackdrop .modal') as HTMLElement | null;
+      const modalHeight = modalEl ? modalEl.getBoundingClientRect().height : 0;
+      const viewportH = window.innerHeight || 0;
+      const keypadExists = Boolean(document.getElementById('buyKeypad'));
+
       const pickerBtn = document.getElementById('assetPickerBtn') as HTMLElement | null;
       const assetSheet = document.getElementById('buyAssetSheet') as HTMLElement | null;
       pickerBtn?.click();
@@ -605,42 +611,46 @@ test('ui-e2e: interactive Vanilla JS frontend journeys execute end-to-end in hea
       dateTrigger?.click();
       (document.getElementById('calTodayBtn') as HTMLElement | null)?.click();
 
-      // Test Use Current Price button & built-in keypad
+      // Test Use Current Price button & native input live calculation
       (document.getElementById('priceNow') as HTMLElement | null)?.click();
       const currentPriceApplied = (document.getElementById('buyPrice') as HTMLInputElement).value;
-      const qtyCard = document.querySelector('#buyForm [data-buy-card="qty"]') as HTMLElement | null;
-      qtyCard?.click();
-      (document.querySelector('#buyKeypad [data-buy-key="2"]') as HTMLElement | null)?.click();
-      (document.querySelector('#buyKeypad [data-buy-key="5"]') as HTMLElement | null)?.click();
-      const keypadQty = (document.getElementById('buyQty') as HTMLInputElement).value;
+      const qtyInp = document.getElementById('buyQty') as HTMLInputElement;
+      const priceInp = document.getElementById('buyPrice') as HTMLInputElement;
+      qtyInp.value = '25';
+      qtyInp.dispatchEvent(new Event('input', { bubbles: true }));
+      const liveQty = qtyInp.value;
       const totalPaidLive = document.getElementById('buyTotalPaid')?.textContent?.trim() || '';
 
       // Set final test values qty=100, buyPrice=250000 and submit
-      const qtyInp = document.getElementById('buyQty') as HTMLInputElement;
-      const priceInp = document.getElementById('buyPrice') as HTMLInputElement;
       qtyInp.value = '100';
       qtyInp.dispatchEvent(new Event('input', { bubbles: true }));
       priceInp.value = '250000';
       priceInp.dispatchEvent(new Event('input', { bubbles: true }));
       (document.getElementById('buySubmit') as HTMLElement | null)?.click();
       return {
+        watchFilterExists,
+        keypadExists,
+        modalCompact: modalHeight > 0 && modalHeight < viewportH * 0.85,
         assetSheetOpened,
         assetSheetClosed,
         calOpened,
         calClosedAfterPick,
         pickedDisplay,
         currentPriceApplied,
-        keypadQty,
+        liveQty,
         totalPaidLive
       };
     });
+    assert.equal(buyV2Check.watchFilterExists, false, 'Market filters must not include watchlist tab');
+    assert.equal(buyV2Check.keypadExists, false, 'Buy modal must not include built-in keypad');
+    assert.equal(buyV2Check.modalCompact, true, 'Buy modal must stay compact rather than fullscreen');
     assert.equal(buyV2Check.assetSheetOpened, true, 'Clicking asset selector must open full asset list sheet');
     assert.equal(buyV2Check.assetSheetClosed, true, 'Selecting asset must close asset list sheet');
     assert.equal(buyV2Check.calOpened, true, 'Clicking date card must open interactive Jalali calendar');
     assert.equal(buyV2Check.calClosedAfterPick, true, 'Picking a Jalali calendar day must close calendar sheet');
     assert.ok(buyV2Check.pickedDisplay.includes('۱۰'), `Expected picked Jalali day ۱۰, got: ${buyV2Check.pickedDisplay}`);
     assert.equal(buyV2Check.currentPriceApplied, '293,210', 'Use Current Price button must fill USD live price');
-    assert.equal(buyV2Check.keypadQty, '25', 'Built-in numeric keypad must write into active amount field');
+    assert.equal(buyV2Check.liveQty, '25', 'Amount input must accept decimal value');
     assert.ok(buyV2Check.totalPaidLive.includes('7,330,250'), `Expected live Amount Paid for 25 * 293,210, got: ${buyV2Check.totalPaidLive}`);
 
     await cdp.waitFor(
@@ -649,16 +659,28 @@ test('ui-e2e: interactive Vanilla JS frontend journeys execute end-to-end in hea
       'Holding added to portfolio'
     );
 
-    const portfolioAfterAdd = await cdp.eval(() => ({
-      valueText: document.getElementById('portfolioValue')?.textContent || '',
-      plText: document.getElementById('portfolioPL')?.textContent || '',
-      countText: document.getElementById('holdingCount')?.textContent || '',
-      holdingsCount: document.querySelectorAll('#holdings .holding').length
-    }));
+    const portfolioAfterAdd = await cdp.eval(() => {
+      const diffEl = document.querySelector('#holdings .holding-price-diff');
+      const diffValEl = document.querySelector('#holdings .holding-diff-val');
+      const diffPctEl = document.querySelector('#holdings .holding-diff-pct');
+      const pctGapPx = diffValEl && diffPctEl
+        ? Math.round((diffPctEl.getBoundingClientRect().left - diffValEl.getBoundingClientRect().right) * 10) / 10
+        : 0;
+      return {
+        valueText: document.getElementById('portfolioValue')?.textContent || '',
+        plText: document.getElementById('portfolioPL')?.textContent || '',
+        countText: document.getElementById('holdingCount')?.textContent || '',
+        holdingsCount: document.querySelectorAll('#holdings .holding').length,
+        hasDiffElements: Boolean(diffEl && diffValEl && diffPctEl),
+        pctGapPx
+      };
+    });
     // 100 USD * 293,210 = 29,321,000; cost = 25,000,000 -> PL = +4,321,000
     assert.ok(portfolioAfterAdd.valueText.includes('29,321,000'), `Expected portfolio value 29,321,000, got: ${portfolioAfterAdd.valueText}`);
     assert.ok(portfolioAfterAdd.plText.includes('4,321,000'), `Expected portfolio P/L 4,321,000, got: ${portfolioAfterAdd.plText}`);
     assert.equal(portfolioAfterAdd.holdingsCount, 1);
+    assert.equal(portfolioAfterAdd.hasDiffElements, true, 'Holding row must separate diff value and diff pct spans');
+    assert.ok(portfolioAfterAdd.pctGapPx >= 4, `Expected visual gap >= 4px between P/L amount and pct, got: ${portfolioAfterAdd.pctGapPx}`);
 
     // 6. Theme toggle (Light -> Dark -> Persistence across reload -> Light)
     await cdp.eval(() => (document.querySelector('button[data-page="home"]') as HTMLElement | null)?.click());

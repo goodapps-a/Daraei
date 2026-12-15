@@ -5334,7 +5334,7 @@ test('worker-modules (Android Google OAuth): success, cancel, callback errors, e
     assert.equal(tokenCalls, 0, 'Prefetch must not call Google token endpoint');
     assert.equal(db.prepare('SELECT COUNT(*) AS c FROM oauth_states').get().c, 1, 'Prefetch must not consume oauth_states');
 
-    // 1c. Real callback succeeds and issues 60s code
+    // 1c. Real callback succeeds, issues 60s code, and returns direct 302 intent:// Location with S.browser_fallback_url
     const cb1 = await worker.fetch(
       new Request(`https://darayi.example/api/auth/google/callback?code=g_ok_1&state=${encodeURIComponent(state1)}`, {
         method: 'GET',
@@ -5344,16 +5344,24 @@ test('worker-modules (Android Google OAuth): success, cancel, callback errors, e
     );
     assert.equal(cb1.status, 302);
     assert.equal(lastTokenRedirectUri, 'https://darayi.example/api/auth/google/callback');
-    const cb1Loc = new URL(cb1.headers.get('location'));
+    const cb1RawLoc = cb1.headers.get('location') || '';
+    const cb1Loc = new URL(cb1RawLoc);
+    assert.equal(cb1Loc.protocol, 'intent:');
+    assert.equal(cb1Loc.host, 'darayi.example');
     assert.equal(cb1Loc.pathname, '/auth/app-callback');
     const code1 = cb1Loc.searchParams.get('code');
     assert.ok(code1 && code1.length >= 43);
+    const expectedFallbackUrl1 = `https://darayi.example/auth/app-callback?code=${encodeURIComponent(code1)}`;
+    assert.equal(
+      cb1RawLoc,
+      `intent://darayi.example/auth/app-callback?code=${encodeURIComponent(code1)}#Intent;scheme=https;package=${pkg};S.browser_fallback_url=${encodeURIComponent(expectedFallbackUrl1)};end`
+    );
     const row1 = db.prepare('SELECT created_at, expires_at, consumed_at FROM app_auth_codes WHERE code_hash=?').get(await sha256Hex(code1));
     assert.equal(row1.expires_at - row1.created_at, 60, 'One-time exchange code TTL must stay strictly 60 seconds');
 
-    // 1d. /auth/app-callback?code=... renders package-pinned HTTPS App Link intent button (no unverified custom scheme)
+    // 1d. Fallback URL /auth/app-callback?code=... renders package-pinned HTTPS App Link intent button (no unverified custom scheme)
     const appCbOk = await worker.fetch(
-      new Request(`https://darayi.example/auth/app-callback?code=${encodeURIComponent(code1)}`, {
+      new Request(expectedFallbackUrl1, {
         method: 'GET',
         headers: { 'cf-connecting-ip': '198.51.100.1' }
       }),

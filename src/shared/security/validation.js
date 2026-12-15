@@ -253,7 +253,7 @@ export function cleanData(b) {
     theme: s.theme === 'dark' ? 'dark' : 'light',
     unit: s.unit === 'rial' ? 'rial' : 'toman',
     privacy: !!s.privacy,
-    filter: ['all', 'currency', 'gold', 'crypto', 'global', 'watch'].includes(s.filter) ? s.filter : 'all'
+    filter: ['all', 'currency', 'gold', 'crypto', 'global'].includes(s.filter) ? s.filter : 'all'
   };
   if (s.homeView === 'grid' || s.homeView === 'list') {
     settings.homeView = s.homeView;

@@ -274,7 +274,6 @@ function buyForm(edit=null,presetId=null){
     return t.title;
   };
   const chevronSvg=`<svg class="buy-chevron" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>`;
-  const backspaceSvg=`<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 4H8l-7 8 7 8h13a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2z"/><line x1="18" y1="9" x2="12" y2="15"/><line x1="12" y1="9" x2="18" y2="15"/></svg>`;
 
   const yearMin=1390,yearMax=Math.max(1410,todayJy+2);
   const yearOptionsHtml=Array.from({length:yearMax-yearMin+1},(_,i)=>yearMax-i)
@@ -355,7 +354,7 @@ function buyForm(edit=null,presetId=null){
         <div class="buy-card buy-amount-card is-active" data-buy-card="qty">
           <div class="buy-amount-main">
             <label class="buy-card-label" for="buyQty">مقدار</label>
-            <input id="buyQty" class="buy-big-input" inputmode="none" autocomplete="off" placeholder="0" value="${escapeHtml(initialQtyVal)}" required>
+            <input id="buyQty" class="buy-big-input" inputmode="decimal" autocomplete="off" placeholder="0" value="${escapeHtml(initialQtyVal)}" required>
           </div>
           ${assetSelectorHtml}
         </div>
@@ -372,7 +371,7 @@ function buyForm(edit=null,presetId=null){
           <div class="buy-price-top">
             <div class="buy-price-main">
               <label class="buy-card-label" for="buyPrice">قیمت خرید</label>
-              <input id="buyPrice" class="buy-big-input" inputmode="none" autocomplete="off" placeholder="0" value="${escapeHtml(initialPriceVal)}" ${h?'data-touched="1"':''} required>
+              <input id="buyPrice" class="buy-big-input" inputmode="decimal" autocomplete="off" placeholder="0" value="${escapeHtml(initialPriceVal)}" ${h?'data-touched="1"':''} required>
             </div>
             <button type="button" class="buy-unit-btn" id="curToggleBtn" aria-label="تغییر واحد قیمت">تومان</button>
           </div>
@@ -400,22 +399,7 @@ function buyForm(edit=null,presetId=null){
 
       <div class="buy-fee-row" id="buyFeeRow" ${initialFeeVal?'':'hidden'}>
         <label for="buyFee">کارمزد (تومان)</label>
-        <input id="buyFee" class="buy-fee-input" inputmode="none" autocomplete="off" value="${escapeHtml(initialFeeVal||'0')}" placeholder="0">
-      </div>
-
-      <div class="buy-keypad" id="buyKeypad" dir="ltr" role="group" aria-label="صفحه‌کلید عددی">
-        <button type="button" class="buy-key" data-buy-key="1">1</button>
-        <button type="button" class="buy-key" data-buy-key="2">2</button>
-        <button type="button" class="buy-key" data-buy-key="3">3</button>
-        <button type="button" class="buy-key" data-buy-key="4">4</button>
-        <button type="button" class="buy-key" data-buy-key="5">5</button>
-        <button type="button" class="buy-key" data-buy-key="6">6</button>
-        <button type="button" class="buy-key" data-buy-key="7">7</button>
-        <button type="button" class="buy-key" data-buy-key="8">8</button>
-        <button type="button" class="buy-key" data-buy-key="9">9</button>
-        <button type="button" class="buy-key" data-buy-key=".">.</button>
-        <button type="button" class="buy-key" data-buy-key="0">0</button>
-        <button type="button" class="buy-key buy-key-back" data-buy-key="back" aria-label="حذف رقم آخر">${backspaceSvg}</button>
+        <input id="buyFee" class="buy-fee-input" inputmode="decimal" autocomplete="off" value="${escapeHtml(initialFeeVal||'0')}" placeholder="0">
       </div>
 
       <div class="buy-submit-wrap">
@@ -658,29 +642,6 @@ function buyForm(edit=null,presetId=null){
     }else{
       setActiveField('qty');
     }
-  });
-
-  // Built-in 3x4 Numeric Keypad
-  const getTargetInput=()=>activeField==='price'?priceInput:(activeField==='fee'?feeInput:qtyInput);
-  $('#buyKeypad')?.addEventListener('click',e=>{
-    const keyBtn=e.target.closest('[data-buy-key]');
-    if(!keyBtn)return;
-    const k=keyBtn.dataset.buyKey;
-    const inp=getTargetInput();
-    if(!inp)return;
-    const isGrouped=(inp===priceInput||inp===feeInput);
-    let raw=formatDecimalRaw(inp.value);
-    if(k==='back'){
-      raw=raw.slice(0,-1);
-    }else if(k==='.'){
-      if(!raw.includes('.'))raw=raw?raw+'.':'0.';
-    }else{
-      if(raw==='0')raw=k;
-      else if(raw.length<16)raw+=k;
-    }
-    if(inp===priceInput)priceFromCurrent=false;
-    inp.value=isGrouped?(raw.endsWith('.')?(groupedValue(raw.slice(0,-1))||'0')+'.':groupedValue(raw)):raw;
-    inp.dispatchEvent(new Event('input',{bubbles:true}));
   });
 
   $('#curToggleBtn').onclick=()=>{

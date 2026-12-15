@@ -4059,11 +4059,18 @@ test('Android OAuth flow issues 256-bit one-time code (SHA-256 only in D1, <=60s
     assert.equal(extractCookieValue(cbRes, 'sid'), null, 'Android callback must NOT set sid cookie in Custom Tab');
     assert.equal(extractCookieValue(cbRes, 'oauth_state'), '', 'Android callback must clear oauth_state cookie');
 
-    const appCbUrl = new URL(cbRes.headers.get('location'));
-    assert.equal(appCbUrl.origin, 'https://darayi.example');
+    const rawAppCbLoc = cbRes.headers.get('location') || '';
+    const appCbUrl = new URL(rawAppCbLoc);
+    assert.equal(appCbUrl.protocol, 'intent:');
+    assert.equal(appCbUrl.host, 'darayi.example');
     assert.equal(appCbUrl.pathname, '/auth/app-callback');
     const code = appCbUrl.searchParams.get('code');
     assert.ok(code && /^[A-Za-z0-9_-]{43}$/.test(code), `Expected 256-bit base64url code (43 chars), got ${code}`);
+    const expectedHttpsFallback = `https://darayi.example/auth/app-callback?code=${encodeURIComponent(code)}`;
+    assert.equal(
+      rawAppCbLoc,
+      `intent://darayi.example/auth/app-callback?code=${encodeURIComponent(code)}#Intent;scheme=https;package=${env.ANDROID_PACKAGE_NAME};S.browser_fallback_url=${encodeURIComponent(expectedHttpsFallback)};end`
+    );
     return { code, state };
   };
 

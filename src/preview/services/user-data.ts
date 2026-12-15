@@ -82,7 +82,7 @@ export function cleanUserData(raw: any, prevAlerts: any[] = []) {
     theme: s.theme === 'dark' ? 'dark' : 'light',
     unit: s.unit === 'rial' ? 'rial' : 'toman',
     privacy: Boolean(s.privacy),
-    filter: ['all', 'gold', 'currency', 'crypto', 'global', 'watch'].includes(s.filter) ? s.filter : 'all'
+    filter: ['all', 'gold', 'currency', 'crypto', 'global'].includes(s.filter) ? s.filter : 'all'
   };
   if (s.homeView === 'grid' || s.homeView === 'list') {
     settings.homeView = s.homeView;

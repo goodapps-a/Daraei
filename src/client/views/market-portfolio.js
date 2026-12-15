@@ -78,7 +78,6 @@ function renderMarket(){
   
   // Market Pulse Stats for active filter/category
   const targetCategoryAssets = assets.filter(a => {
-    if (state.filter === 'watch') return state.featured.includes(a.id);
     if (state.filter !== 'all') return a.cat === state.filter;
     return true;
   });
@@ -110,8 +109,7 @@ function renderMarket(){
 
   // Filter items
   let filtered = assets.filter(a => {
-    if (state.filter === 'watch' && !state.featured.includes(a.id)) return false;
-    if (state.filter !== 'all' && state.filter !== 'watch' && a.cat !== state.filter) return false;
+    if (state.filter !== 'all' && a.cat !== state.filter) return false;
     if (q && !normFa(a.name + ' ' + a.symbol + ' ' + (a.en || '')).includes(q)) return false;
     return true;
   });
@@ -309,7 +307,7 @@ function renderPortfolio(){
       <div class="holding-price-col">
         <div class="holding-price-main">${curVal > 0 ? formatPortfolioMoney(curVal, pUnit) : '—'}</div>
         <div class="holding-price-diff change ${isUp ? 'up' : 'down'}">
-          ${curVal > 0 ? (formatPortfolioMoney(Math.abs(diff), pUnit) + ' <span class="holding-diff-pct">(' + pct.format(Math.abs(diffPct)) + '%)</span>') : '—'}
+          ${curVal > 0 ? (`<span class="holding-diff-val">${formatPortfolioMoney(Math.abs(diff), pUnit)}</span><span class="holding-diff-pct">(${pct.format(Math.abs(diffPct))}%)</span>`) : '—'}
         </div>
       </div>
     </article>`;

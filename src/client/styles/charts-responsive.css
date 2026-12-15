@@ -463,6 +463,12 @@
   }
 }
 
+.holding-price-diff.change {
+  gap: 6px !important;
+}
+.holding-diff-pct {
+  margin-left: 2px !important;
+}
 /* Sign alignment: + and − on left */
 .change, .chg-pct, .hero-gain, #portfolioChartChange, #homeReturn, .holding-right .change {
   direction: ltr !important;

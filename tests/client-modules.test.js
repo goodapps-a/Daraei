@@ -863,6 +863,7 @@ test('client-modules: sparkline chartSVG applies identical gap segmentation and 
   assert.equal(countMoveCommands(sparkSvg), 2, 'Sparkline stroke path must break into 2 disconnected segments across gaps');
   assert.equal(countMoveCommands(detailSvg), 2, 'Detail 1D stroke path must break into 2 disconnected segments across gaps');
   assert.ok(sparkSvg.includes('r="1.8"'), 'Sparkline must render isolated single-point dot just like detail chart');
+  assert.ok(sparkSvg.includes('r="6.5"') && sparkSvg.includes('r="3.2"'), 'Sparkline pulsing end-dot halo and core radii must match enlarged sizes');
   assert.ok(detailSvg.includes('r="3"'), 'Detail chart must render isolated single-point dot');
 
   // Canonical spark meta normalizes entry.s into chartSource when entry.u is omitted
@@ -871,9 +872,10 @@ test('client-modules: sparkline chartSVG applies identical gap segmentation and 
   assert.equal(meta.isDomestic, false);
 });
 
-test('client-modules: redesigned buyForm contains stacked cards, full asset sheet, interactive Jalali calendar, current price box, and keypad', () => {
+test('client-modules: compact buyForm uses native decimal inputs, site palette, Jalali calendar, full asset sheet, and no watchlist market filter', () => {
   const modalSrc = fs.readFileSync(path.join(ROOT_DIR, 'src/client/ui/navigation-modals.js'), 'utf8');
   const cssSrc = fs.readFileSync(path.join(ROOT_DIR, 'src/client/styles/modals-forms.css'), 'utf8');
+  const htmlSrc = fs.readFileSync(path.join(ROOT_DIR, 'src/index.html'), 'utf8');
   for (const token of [
     'id="assetPickerBtn"',
     'id="buyAssetSheet"',
@@ -885,13 +887,15 @@ test('client-modules: redesigned buyForm contains stacked cards, full asset shee
     'id="priceNow"',
     'استفاده از قیمت فعلی',
     'id="buyTotalPaid"',
-    'id="buyKeypad"',
-    'data-buy-key="back"',
+    'inputmode="decimal"',
     'id="buySubmit"'
   ]) {
     assert.ok(modalSrc.includes(token), `navigation-modals.js buyForm must include ${token}`);
   }
-  for (const cls of ['.buy-v2', '.buy-current-box', '.buy-use-current-btn', '.buy-keypad', '.buy-sheet-overlay', '.jalali-cal-grid']) {
+  assert.ok(!modalSrc.includes('id="buyKeypad"'), 'navigation-modals.js buyForm must not render custom keypad');
+  assert.ok(!cssSrc.includes('.buy-keypad'), 'modals-forms.css must not include custom keypad styles');
+  assert.ok(!htmlSrc.includes('data-filter="watch"'), 'index.html market filters must not include watchlist tab');
+  for (const cls of ['.buy-v2', '.buy-current-box', '.buy-use-current-btn', '.buy-sheet-overlay', '.jalali-cal-grid']) {
     assert.ok(cssSrc.includes(cls), `modals-forms.css must define ${cls}`);
   }
 });
