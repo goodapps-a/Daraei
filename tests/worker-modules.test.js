@@ -42,7 +42,7 @@ import worker, {
 import { D1_HISTORY_ASSET_IDS } from '../src/shared/market/index.js';
 import { SPARK_WINDOW_SEC, SPARKS_SNAPSHOT_KEY } from '../src/shared/sparks/index.js';
 
-import { sha256, sha256Hex, b64u, createSignedOAuthState } from '../src/shared/security/index.js';
+import { sha256, sha256Hex, b64u, createSignedOAuthState, verifySignedOAuthState } from '../src/shared/security/index.js';
 import { HttpError, verifyCsrf, withIsolatedPrivateHeaders } from '../src/worker/http.js';
 import { getLastD1RecordedMap, getDirtySparksSinceMap } from '../src/worker/market/d1-history.js';
 import { createSignedToken, verifySignedToken, currentUser, requireAdmin, requirePrimaryAdmin } from '../src/worker/auth/session.js';
@@ -5569,6 +5569,204 @@ test('worker-modules (Android Google OAuth): success, cancel, callback errors, e
     );
     assert.equal(dupAfterConsume.status, 302);
     assert.equal(dupAfterConsume.headers.get('location'), 'https://darayi.example/auth/app-callback?error=state');
+
+    // 5. Security audit of verifySignedOAuthState(allowExpired): invalid signature / wrong secret / tampered flow MUST ALWAYS return null, and expired state without cookie MUST NOT delete DB state or mint tokens
+    const nowAud = Math.floor(Date.now() / 1000);
+    const expiredSigned = await createSignedOAuthState(env.AUTH_SECRET, 'android', 60, nowAud - 120);
+    assert.equal(await verifySignedOAuthState(env.AUTH_SECRET, expiredSigned, nowAud), null, 'Default verifySignedOAuthState must reject expired state');
+    const expiredParsed = await verifySignedOAuthState(env.AUTH_SECRET, expiredSigned, nowAud, { allowExpired: true });
+    assert.equal(expiredParsed?.flow, 'android');
+    assert.equal(expiredParsed?.expired, true);
+
+    const [expPayload, expSig] = expiredSigned.split('.');
+    const tamperedSig = `${expPayload}.${expSig.slice(0, -2)}AA`;
+    assert.equal(await verifySignedOAuthState(env.AUTH_SECRET, tamperedSig, nowAud, { allowExpired: true }), null, 'allowExpired must NEVER accept invalid HMAC signature');
+    assert.equal(await verifySignedOAuthState('wrong-secret-key-minimum-32-chars!!', expiredSigned, nowAud, { allowExpired: true }), null, 'allowExpired must NEVER accept wrong secret');
+    const forgedAndroidPayload = b64u(new TextEncoder().encode(JSON.stringify({ v: 1, n: 'forged-nonce-1234567890', f: 'android', iat: nowAud - 120, exp: nowAud - 60 })));
+    assert.equal(await verifySignedOAuthState(env.AUTH_SECRET, `${forgedAndroidPayload}.${expSig}`, nowAud, { allowExpired: true }), null, 'allowExpired must NEVER accept forged payload');
+
+    const expStateHash = await sha256(expiredSigned);
+    db.prepare('INSERT INTO oauth_states(state_hash,verifier,expires_at) VALUES(?,?,?)').run(expStateHash, 'v_exp_guard', nowAud - 10);
+    const tokenCallsBeforeExpNoCookie = tokenCalls;
+    const cbExpNoCookie = await worker.fetch(
+      new Request(`https://darayi.example/api/auth/google/callback?code=g_exp_nocookie&state=${encodeURIComponent(expiredSigned)}`, {
+        method: 'GET',
+        headers: { 'cf-connecting-ip': '198.51.100.5' }
+      }),
+      env
+    );
+    assert.equal(cbExpNoCookie.status, 302);
+    assert.equal(cbExpNoCookie.headers.get('location'), 'https://darayi.example/auth/app-callback?error=state');
+    assert.equal(tokenCalls, tokenCallsBeforeExpNoCookie, 'Expired state must never call Google /token');
+    assert.equal(db.prepare('SELECT COUNT(*) AS c FROM oauth_states WHERE state_hash=?').get(expStateHash).c, 1, 'Expired callback without matching cookie must not delete DB state');
+
+    // 6. Cross-isolate concurrent & sequential Android OAuth callbacks (simulating separate Worker isolates sharing only D1)
+    const startCross = await worker.fetch(
+      new Request('https://darayi.example/api/auth/google/start?app=android', {
+        method: 'GET',
+        headers: { 'cf-connecting-ip': '198.51.100.6' }
+      }),
+      env
+    );
+    const stateCross = new URL(startCross.headers.get('location')).searchParams.get('state');
+    const stateCrossHash = await sha256(stateCross);
+    const tokenCallsBeforeCross = tokenCalls;
+    const codesBeforeCross = db.prepare('SELECT COUNT(*) AS c FROM app_auth_codes').get().c;
+
+    // Leader (Isolate A) starts and pauses inside Google /token while Isolate B (fresh memory via __resetWorkerStateForTests) arrives concurrently
+    tokenDelayMs = 140;
+    const isolateAPromise = worker.fetch(
+      new Request(`https://darayi.example/api/auth/google/callback?code=g_cross_1&state=${encodeURIComponent(stateCross)}`, {
+        method: 'GET',
+        headers: { 'cf-connecting-ip': '198.51.100.6', cookie: `oauth_state=${stateCross}` }
+      }),
+      env
+    );
+    await new Promise((r) => setTimeout(r, 30));
+    __resetWorkerStateForTests(); // Wipe isolate-local Maps to simulate a completely separate Cloudflare Worker isolate (Isolate B)
+    const isolateBPromise = worker.fetch(
+      new Request(`https://darayi.example/api/auth/google/callback?code=g_cross_1&state=${encodeURIComponent(stateCross)}`, {
+        method: 'GET',
+        headers: { 'cf-connecting-ip': '198.51.100.6', cookie: `oauth_state=${stateCross}` }
+      }),
+      env
+    );
+    const [crossA, crossB] = await Promise.all([isolateAPromise, isolateBPromise]);
+    tokenDelayMs = 0;
+
+    assert.equal(tokenCalls - tokenCallsBeforeCross, 1, 'Cross-isolate concurrent callbacks must call Google /token strictly ONCE');
+    assert.equal(db.prepare('SELECT COUNT(*) AS c FROM app_auth_codes').get().c - codesBeforeCross, 1, 'Cross-isolate concurrent callbacks must mint strictly ONE exchange code');
+    assert.equal(crossA.status, 302);
+    assert.equal(crossB.status, 302);
+    assert.equal(crossA.headers.get('location'), crossB.headers.get('location'), 'Both isolates must return the exact same unconsumed code redirect');
+    const crossCode = new URL(crossA.headers.get('location')).searchParams.get('code');
+    assert.ok(crossCode && crossCode.length >= 43);
+
+    // Plaintext exchange code MUST NEVER appear in oauth_states or app_auth_codes in D1
+    const oauthStateRow = db.prepare('SELECT * FROM oauth_states WHERE state_hash=?').get(stateCrossHash);
+    assert.ok(oauthStateRow && String(oauthStateRow.verifier).startsWith('cb:android:'));
+    assert.equal(JSON.stringify(oauthStateRow).includes(crossCode), false, 'Plaintext exchange code must NEVER be stored in oauth_states');
+
+    // Cross-isolate request with a DIFFERENT Google code for the same state MUST be rejected with error=invalid
+    __resetWorkerStateForTests();
+    const crossWrongCode = await worker.fetch(
+      new Request(`https://darayi.example/api/auth/google/callback?code=g_cross_WRONG&state=${encodeURIComponent(stateCross)}`, {
+        method: 'GET',
+        headers: { 'cf-connecting-ip': '198.51.100.6', cookie: `oauth_state=${stateCross}` }
+      }),
+      env
+    );
+    assert.equal(crossWrongCode.status, 302);
+    assert.equal(crossWrongCode.headers.get('location'), 'https://darayi.example/auth/app-callback?error=invalid');
+
+    // Sequential cross-isolate duplicate (Isolate C) while unconsumed returns same code with 0 extra Google calls
+    __resetWorkerStateForTests();
+    const crossSeqC = await worker.fetch(
+      new Request(`https://darayi.example/api/auth/google/callback?code=g_cross_1&state=${encodeURIComponent(stateCross)}`, {
+        method: 'GET',
+        headers: { 'cf-connecting-ip': '198.51.100.6', cookie: `oauth_state=${stateCross}` }
+      }),
+      env
+    );
+    assert.equal(tokenCalls - tokenCallsBeforeCross, 1);
+    assert.equal(crossSeqC.headers.get('location'), crossA.headers.get('location'));
+
+    // Consume crossCode once -> replay on Isolate D MUST fail with error=state and delete oauth_states row
+    const exCross = await worker.fetch(
+      new Request('https://darayi.example/api/auth/app/exchange', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'cf-connecting-ip': '198.51.100.6' },
+        body: JSON.stringify({ code: crossCode })
+      }),
+      env
+    );
+    assert.equal(exCross.status, 200);
+    __resetWorkerStateForTests();
+    const crossAfterConsumeD = await worker.fetch(
+      new Request(`https://darayi.example/api/auth/google/callback?code=g_cross_1&state=${encodeURIComponent(stateCross)}`, {
+        method: 'GET',
+        headers: { 'cf-connecting-ip': '198.51.100.6', cookie: `oauth_state=${stateCross}` }
+      }),
+      env
+    );
+    assert.equal(crossAfterConsumeD.status, 302);
+    assert.equal(crossAfterConsumeD.headers.get('location'), 'https://darayi.example/auth/app-callback?error=state');
+    assert.equal(db.prepare('SELECT COUNT(*) AS c FROM oauth_states WHERE state_hash=?').get(stateCrossHash).c, 0);
+
+    // 7. Cross-isolate concurrent error propagation (Google /token failure returns error=token on BOTH isolates, never misleading error=state)
+    const startCrossErr = await worker.fetch(
+      new Request('https://darayi.example/api/auth/google/start?app=android', {
+        method: 'GET',
+        headers: { 'cf-connecting-ip': '198.51.100.7' }
+      }),
+      env
+    );
+    const stateCrossErr = new URL(startCrossErr.headers.get('location')).searchParams.get('state');
+    const tokenCallsBeforeCrossErr = tokenCalls;
+    tokenDelayMs = 120;
+    tokenShouldFail = true;
+    const errIsoAPromise = worker.fetch(
+      new Request(`https://darayi.example/api/auth/google/callback?code=g_cross_err&state=${encodeURIComponent(stateCrossErr)}`, {
+        method: 'GET',
+        headers: { 'cf-connecting-ip': '198.51.100.7', cookie: `oauth_state=${stateCrossErr}` }
+      }),
+      env
+    );
+    await new Promise((r) => setTimeout(r, 25));
+    __resetWorkerStateForTests();
+    const errIsoBPromise = worker.fetch(
+      new Request(`https://darayi.example/api/auth/google/callback?code=g_cross_err&state=${encodeURIComponent(stateCrossErr)}`, {
+        method: 'GET',
+        headers: { 'cf-connecting-ip': '198.51.100.7', cookie: `oauth_state=${stateCrossErr}` }
+      }),
+      env
+    );
+    const [errIsoA, errIsoB] = await Promise.all([errIsoAPromise, errIsoBPromise]);
+    tokenDelayMs = 0;
+    tokenShouldFail = false;
+    assert.equal(tokenCalls - tokenCallsBeforeCrossErr, 1);
+    assert.equal(errIsoA.headers.get('location'), 'https://darayi.example/auth/app-callback?error=token');
+    assert.equal(errIsoB.headers.get('location'), 'https://darayi.example/auth/app-callback?error=token');
+
+    // 8. Cross-isolate concurrent Web OAuth callback coalesces cleanly without plaintext token in D1
+    const startWebCross = await worker.fetch(
+      new Request('https://darayi.example/api/auth/google/start', {
+        method: 'GET',
+        headers: { 'cf-connecting-ip': '198.51.100.8' }
+      }),
+      env
+    );
+    const stateWebCross = new URL(startWebCross.headers.get('location')).searchParams.get('state');
+    const stateWebCrossHash = await sha256(stateWebCross);
+    const tokenCallsBeforeWebCross = tokenCalls;
+    tokenDelayMs = 120;
+    const webIsoAPromise = worker.fetch(
+      new Request(`https://darayi.example/api/auth/google/callback?code=g_web_cross&state=${encodeURIComponent(stateWebCross)}`, {
+        method: 'GET',
+        headers: { 'cf-connecting-ip': '198.51.100.8', cookie: `oauth_state=${stateWebCross}` }
+      }),
+      env
+    );
+    await new Promise((r) => setTimeout(r, 25));
+    __resetWorkerStateForTests();
+    const webIsoBPromise = worker.fetch(
+      new Request(`https://darayi.example/api/auth/google/callback?code=g_web_cross&state=${encodeURIComponent(stateWebCross)}`, {
+        method: 'GET',
+        headers: { 'cf-connecting-ip': '198.51.100.8', cookie: `oauth_state=${stateWebCross}` }
+      }),
+      env
+    );
+    const [webIsoA, webIsoB] = await Promise.all([webIsoAPromise, webIsoBPromise]);
+    tokenDelayMs = 0;
+    assert.equal(tokenCalls - tokenCallsBeforeWebCross, 1);
+    assert.equal(webIsoA.status, 302);
+    assert.equal(webIsoB.status, 302);
+    assert.equal(webIsoA.headers.get('location'), webIsoB.headers.get('location'));
+    const webTok = decodeURIComponent((webIsoA.headers.get('location') || '').slice('/#login_token='.length));
+    assert.ok(webTok && webTok.split('.').length === 3);
+    assert.equal(readCookieVal(webIsoB, 'sid'), webTok, 'Follower isolate must set matching sid session cookie');
+    const webStateRow = db.prepare('SELECT * FROM oauth_states WHERE state_hash=?').get(stateWebCrossHash);
+    assert.equal(JSON.stringify(webStateRow).includes(webTok), false, 'Plaintext web session token must NEVER be stored in oauth_states');
   } finally {
     globalThis.fetch = origFetch;
   }

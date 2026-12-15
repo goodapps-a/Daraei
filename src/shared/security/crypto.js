@@ -121,6 +121,45 @@ export async function decryptAppExchangeToken(secret, rawCode, codeHash, ciphert
   }
 }
 
+async function deriveOAuthCallbackAesKey(secret, rawState, rawCode, usages) {
+  const keyMaterial = await crypto.subtle.digest(
+    'SHA-256',
+    enc.encode(JSON.stringify([String(secret), 'oauth_cb_v1', String(rawState), String(rawCode)]))
+  );
+  return crypto.subtle.importKey('raw', keyMaterial, { name: 'AES-GCM' }, false, usages);
+}
+
+export async function encryptOAuthCallbackPayload(secret, rawState, rawCode, stateHash, plaintext) {
+  const key = await deriveOAuthCallbackAesKey(secret, rawState, rawCode, ['encrypt']);
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const cipherBuf = await crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv, additionalData: enc.encode(String(stateHash)) },
+    key,
+    enc.encode(String(plaintext))
+  );
+  return `${b64u(iv)}.${b64u(cipherBuf)}`;
+}
+
+export async function decryptOAuthCallbackPayload(secret, rawState, rawCode, stateHash, ciphertext) {
+  if (typeof ciphertext !== 'string' || !ciphertext.includes('.')) return null;
+  const parts = ciphertext.split('.');
+  if (parts.length !== 2 || !parts[0] || !parts[1]) return null;
+  try {
+    const iv = b64uDec(parts[0]);
+    const cipherBytes = b64uDec(parts[1]);
+    if (iv.byteLength !== 12 || cipherBytes.byteLength < 16) return null;
+    const key = await deriveOAuthCallbackAesKey(secret, rawState, rawCode, ['decrypt']);
+    const plainBuf = await crypto.subtle.decrypt(
+      { name: 'AES-GCM', iv, additionalData: enc.encode(String(stateHash)) },
+      key,
+      cipherBytes
+    );
+    return new TextDecoder().decode(plainBuf);
+  } catch {
+    return null;
+  }
+}
+
 // افزایش پله‌پلهٔ iteration پس از بنچمارک واقعی (~2.6ms در 10k و ~5.3ms در 25k؛ مجموع تأیید+ارتقا در ورود ~8ms و ایمن زیر سقف ۱۰ms)
 // گام بعدی پس از پایش متریک پروداکشن قابل افزایش با env.PBKDF2_ITER به 50000 و سپس 100000 است
 export const PBKDF2_DEFAULT = 25000;

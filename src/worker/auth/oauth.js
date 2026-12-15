@@ -13,6 +13,8 @@ import {
   verifySignedOAuthState,
   encryptAppExchangeToken,
   decryptAppExchangeToken,
+  encryptOAuthCallbackPayload,
+  decryptOAuthCallbackPayload,
   cleanEmail,
   isEmail
 } from '../../shared/security/index.js';
@@ -32,15 +34,16 @@ import {
 
 export const APP_AUTH_CODE_TTL_S = 60;
 const OAUTH_CALLBACK_INFLIGHT_STALE_MS = 15000;
+const OAUTH_CALLBACK_LEASE_S = 15;
 const OAUTH_ANDROID_DUPLICATE_WINDOW_S = 15;
+const OAUTH_WEB_DUPLICATE_WINDOW_S = 10;
+const OAUTH_CALLBACK_FOLLOWER_MAX_WAIT_MS = 8500;
 const OAUTH_CALLBACK_CACHE_MAX = 200;
 
 const inFlightOAuthCallbacks = new Map();
-const recentAndroidCallbacks = new Map();
 
 export function resetOAuthState() {
   inFlightOAuthCallbacks.clear();
-  recentAndroidCallbacks.clear();
 }
 
 export const APP_AUTH_ERROR_MESSAGES = {
@@ -69,15 +72,32 @@ function isPrefetchRequest(req) {
   return secPurpose.includes('prefetch') || secPurpose.includes('prerender') || purpose.includes('prefetch');
 }
 
-function pruneRecentAndroidCallbacks(nowSec) {
-  for (const [k, v] of recentAndroidCallbacks) {
-    if (!v || nowSec >= v.expiresAt) recentAndroidCallbacks.delete(k);
+function sleepMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function parseSharedOAuthCallbackState(raw) {
+  if (typeof raw !== 'string' || !raw.startsWith('cb:')) return null;
+  const parts = raw.split(':');
+  const kind = parts[1];
+  if (kind === 'pending' && parts.length === 4) {
+    const leaseUntil = Number(parts[3]);
+    if (!parts[2] || !Number.isFinite(leaseUntil)) return null;
+    return { kind: 'pending', codeHash: parts[2], leaseUntil };
   }
-  while (recentAndroidCallbacks.size > OAUTH_CALLBACK_CACHE_MAX) {
-    const oldestKey = recentAndroidCallbacks.keys().next().value;
-    if (oldestKey === undefined) break;
-    recentAndroidCallbacks.delete(oldestKey);
+  if (kind === 'android' && parts.length === 5) {
+    if (!parts[2] || !parts[3] || !parts[4]) return null;
+    return { kind: 'android', codeHash: parts[2], appCodeHash: parts[3], encPayload: parts[4] };
   }
+  if (kind === 'web' && parts.length === 5) {
+    if (!parts[2] || !parts[3] || !parts[4]) return null;
+    return { kind: 'web', codeHash: parts[2], sidHash: parts[3], encPayload: parts[4] };
+  }
+  if (kind === 'err' && parts.length === 4) {
+    if (!parts[2] || !parts[3]) return null;
+    return { kind: 'err', codeHash: parts[2], errCode: parts[3] };
+  }
+  return null;
 }
 
 function resolveAndroidCallbackTarget(env, url) {
@@ -227,12 +247,12 @@ export async function googleCallback(env, url, req) {
     }
     return fail('state');
   }
-  if (!code || !state || !parsedState || !cookieMatchesState) return fail('invalid');
+  if (!code || !state || !parsedState || parsedState.expired || !cookieMatchesState) return fail('invalid');
 
   const stateHash = await sha256(state);
   const codeHashForDedup = await sha256(code);
 
-  // ادغام درخواست‌های هم‌زمان تکراری روی همان state/code تا oauth_state دوبار مصرف نشود
+  // مسیر سریع درون همان isolate برای ادغام درخواست‌های هم‌زمان بدون polling اضافی روی D1
   const existingInFlight = inFlightOAuthCallbacks.get(stateHash);
   if (existingInFlight && Date.now() - existingInFlight.startedAt < OAUTH_CALLBACK_INFLIGHT_STALE_MS) {
     if (!teq(existingInFlight.codeHash, codeHashForDedup)) {
@@ -242,130 +262,278 @@ export async function googleCallback(env, url, req) {
     return buildRedirectResponse(outcome);
   }
 
-  // در صورت تکرار بلافاصله callback اندروید با همان کوکی و code (مثلاً رفرش/تلاش مجدد Custom Tab) تا قبل از مصرف کد یک‌بارمصرف
-  if (isAndroid) {
-    pruneRecentAndroidCallbacks(now);
-    const recent = recentAndroidCallbacks.get(stateHash);
-    if (recent && now < recent.expiresAt && teq(recent.codeHash, codeHashForDedup)) {
+  const resolveCompletedSharedRow = async (row) => {
+    const curNow = nowS();
+    if (!row || Number(row.expires_at) <= curNow) {
+      if (row) {
+        try {
+          await env.DB.prepare('DELETE FROM oauth_states WHERE state_hash=?').bind(stateHash).run();
+        } catch {}
+      }
+      return buildErrorOutcome('state');
+    }
+    const parsed = parseSharedOAuthCallbackState(row.verifier);
+    if (!parsed) return buildErrorOutcome('state');
+    if (!teq(parsed.codeHash, codeHashForDedup)) return buildErrorOutcome('invalid');
+
+    if (parsed.kind === 'err') {
+      return buildErrorOutcome(parsed.errCode);
+    }
+
+    if (parsed.kind === 'android') {
+      if (!isAndroid) return buildErrorOutcome('invalid');
       let stillValid = null;
       try {
         stillValid = await env.DB
           .prepare('SELECT 1 AS ok FROM app_auth_codes WHERE code_hash=? AND consumed_at IS NULL AND expires_at>? LIMIT 1')
-          .bind(recent.appCodeHash, now)
+          .bind(parsed.appCodeHash, curNow)
           .first();
       } catch {}
-      if (stillValid) {
-        return buildRedirectResponse({ location: recent.location });
+      if (!stillValid) {
+        try {
+          await env.DB.prepare('DELETE FROM oauth_states WHERE state_hash=?').bind(stateHash).run();
+        } catch {}
+        return buildErrorOutcome('state');
       }
-      recentAndroidCallbacks.delete(stateHash);
+      const rawExchangeCode = await decryptOAuthCallbackPayload(secret, state, code, stateHash, parsed.encPayload);
+      if (!rawExchangeCode || !isValidAppExchangeCode(rawExchangeCode)) {
+        return buildErrorOutcome('state');
+      }
+      if (!teq(await sha256Hex(rawExchangeCode), parsed.appCodeHash)) {
+        return buildErrorOutcome('state');
+      }
+      return {
+        ok: true,
+        location: `${getAppCallbackBaseUrl(env, url)}?code=${encodeURIComponent(rawExchangeCode)}`
+      };
     }
-  }
+
+    if (parsed.kind === 'web') {
+      if (isAndroid) return buildErrorOutcome('invalid');
+      if (isSessionRevoked(parsed.sidHash)) {
+        try {
+          await env.DB.prepare('DELETE FROM oauth_states WHERE state_hash=?').bind(stateHash).run();
+        } catch {}
+        return buildErrorOutcome('state');
+      }
+      let sRow = null;
+      try {
+        sRow = await env.DB
+          .prepare('SELECT expires_at FROM sessions WHERE id_hash=? AND expires_at>? LIMIT 1')
+          .bind(parsed.sidHash, curNow)
+          .first();
+      } catch {}
+      if (!sRow) {
+        try {
+          await env.DB.prepare('DELETE FROM oauth_states WHERE state_hash=?').bind(stateHash).run();
+        } catch {}
+        return buildErrorOutcome('state');
+      }
+      const webToken = await decryptOAuthCallbackPayload(secret, state, code, stateHash, parsed.encPayload);
+      if (!webToken) return buildErrorOutcome('state');
+      const remainingTtl = Math.max(60, Number(sRow.expires_at) - curNow);
+      return {
+        ok: true,
+        location: `/#login_token=${encodeURIComponent(webToken)}`,
+        sidCookie: `sid=${webToken}; ${cookieOpts(url, remainingTtl)}`
+      };
+    }
+
+    return buildErrorOutcome('state');
+  };
+
+  const waitForSharedOutcome = async (initialRow) => {
+    const backoffMs = [60, 100, 140, 200, 250];
+    const startedMs = Date.now();
+    let attempt = 0;
+    let row = initialRow;
+    while (true) {
+      if (!row) return buildErrorOutcome('state');
+      const parsed = parseSharedOAuthCallbackState(row.verifier);
+      if (!parsed) return buildErrorOutcome('state');
+      if (!teq(parsed.codeHash, codeHashForDedup)) return buildErrorOutcome('invalid');
+      if (parsed.kind !== 'pending') {
+        return resolveCompletedSharedRow(row);
+      }
+      const curNow = nowS();
+      if (curNow >= parsed.leaseUntil || curNow >= Number(row.expires_at) || Date.now() - startedMs >= OAUTH_CALLBACK_FOLLOWER_MAX_WAIT_MS) {
+        return buildErrorOutcome('state');
+      }
+      const delay = backoffMs[Math.min(attempt, backoffMs.length - 1)];
+      attempt++;
+      await sleepMs(delay);
+      row = await env.DB
+        .prepare('SELECT verifier, expires_at FROM oauth_states WHERE state_hash=?')
+        .bind(stateHash)
+        .first();
+    }
+  };
+
+  const persistErrorState = async (errCode) => {
+    const safeCode = Object.prototype.hasOwnProperty.call(APP_AUTH_ERROR_MESSAGES, errCode) ? errCode : 'invalid';
+    try {
+      await env.DB
+        .prepare('UPDATE oauth_states SET verifier=?, expires_at=? WHERE state_hash=?')
+        .bind(`cb:err:${codeHashForDedup}:${safeCode}`, nowS() + OAUTH_ANDROID_DUPLICATE_WINDOW_S, stateHash)
+        .run();
+    } catch {}
+    return buildErrorOutcome(safeCode);
+  };
 
   const runCallback = async () => {
-    const st = await env.DB
-      .prepare('DELETE FROM oauth_states WHERE state_hash=? AND expires_at>? RETURNING verifier')
-      .bind(stateHash, now)
+    const existingRow = await env.DB
+      .prepare('SELECT verifier, expires_at FROM oauth_states WHERE state_hash=?')
+      .bind(stateHash)
       .first();
-    if (!st) return buildErrorOutcome('state');
-    const redirect = `${getAppOriginBaseUrl(env, url)}/api/auth/google/callback`;
-    let tr;
-    try {
-      tr = await fetch('https://oauth2.googleapis.com/token', {
-        method: 'POST',
-        headers: { 'content-type': 'application/x-www-form-urlencoded' },
-        body: new URLSearchParams({
-          code,
-          client_id: env.GOOGLE_CLIENT_ID,
-          client_secret: env.GOOGLE_CLIENT_SECRET,
-          redirect_uri: redirect,
-          grant_type: 'authorization_code',
-          code_verifier: st.verifier
-        }),
-        signal: AbortSignal.timeout(8000)
-      });
-    } catch {
-      return buildErrorOutcome('token');
-    }
-    if (!tr.ok) return buildErrorOutcome('token');
-    let claims;
-    try {
-      claims = decodeJwt((await tr.json()).id_token || '..');
-    } catch {
-      return buildErrorOutcome('token');
-    }
-    const okIss = ['https://accounts.google.com', 'accounts.google.com'].includes(claims.iss);
-    if (
-      !okIss ||
-      claims.aud !== env.GOOGLE_CLIENT_ID ||
-      !Number.isFinite(claims.exp) ||
-      claims.exp < nowS() ||
-      claims.email_verified !== true ||
-      typeof claims.sub !== 'string' ||
-      !isEmail(claims.email)
-    ) {
-      return buildErrorOutcome('claims');
-    }
-    const uid = await upsertUser(env, { email: claims.email, name: claims.name, sub: claims.sub });
-    let suspended = false;
-    let admStatus = { isAdmin: false, isPrimaryAdmin: false, adminTier: null, role: 'user' };
-    try {
-      suspended = await isUserSuspended(env, uid, claims.email, true);
-      if (!suspended) admStatus = await resolveAdminStatus(env, uid, claims.email, true);
-    } catch {
-      return buildErrorOutcome('invalid');
-    }
-    if (suspended) return buildErrorOutcome('denied');
-    const sess = await sessionCookie(env, url, uid, {
-      email: claims.email,
-      name: claims.name,
-      isAdmin: admStatus.isAdmin,
-      isPrimaryAdmin: admStatus.isPrimaryAdmin,
-      adminTier: admStatus.adminTier,
-      role: admStatus.role
-    });
+    if (!existingRow) return buildErrorOutcome('state');
 
-    if (isAndroid) {
-      const rawExchangeCode = rand(32); // 256-bit cryptographic one-time code
-      const codeHash = await sha256Hex(rawExchangeCode);
-      const tokenEnc = await encryptAppExchangeToken(secret, rawExchangeCode, codeHash, sess.token);
-      const createdAt = nowS();
-      const expiresAt = createdAt + APP_AUTH_CODE_TTL_S;
-      const insertCode = () =>
-        env.DB
-          .prepare(
-            'INSERT INTO app_auth_codes(code_hash,user_id,session_id_hash,token_enc,expires_at,created_at,consumed_at) VALUES(?,?,?,?,?,?,NULL)'
-          )
-          .bind(codeHash, uid, sess.sidHash, tokenEnc, expiresAt, createdAt)
-          .run();
+    if (typeof existingRow.verifier === 'string' && existingRow.verifier.startsWith('cb:')) {
+      return waitForSharedOutcome(existingRow);
+    }
+
+    if (Number(existingRow.expires_at) <= now) {
       try {
-        await insertCode();
-      } catch (err) {
-        if (!/no such table:\s*app_auth_codes/i.test(String(err?.message || ''))) {
-          return buildErrorOutcome('invalid');
-        }
-        try {
-          await ensureAppAuthCodesTable(env);
-          await insertCode();
-        } catch {
-          return buildErrorOutcome('invalid');
-        }
-      }
-      const location = `${getAppCallbackBaseUrl(env, url)}?code=${encodeURIComponent(rawExchangeCode)}`;
-      pruneRecentAndroidCallbacks(createdAt);
-      recentAndroidCallbacks.set(stateHash, {
-        codeHash: codeHashForDedup,
-        appCodeHash: codeHash,
-        location,
-        expiresAt: Math.min(createdAt + OAUTH_ANDROID_DUPLICATE_WINDOW_S, expiresAt)
-      });
-      return { ok: true, location };
+        await env.DB.prepare('DELETE FROM oauth_states WHERE state_hash=? AND expires_at<=?').bind(stateHash, now).run();
+      } catch {}
+      return buildErrorOutcome('state');
     }
 
-    return {
-      ok: true,
-      location: `/#login_token=${encodeURIComponent(sess.token)}`,
-      sidCookie: sess.cookie
-    };
+    const rawVerifier = existingRow.verifier;
+    const leaseUntil = now + OAUTH_CALLBACK_LEASE_S;
+    // تصاحب اتمیک state در D1 میان تمام isolateها (Compare-And-Swap)؛ فقط یک isolate برنده می‌شود و PKCE verifier را مصرف می‌کند
+    const claimed = await env.DB
+      .prepare('UPDATE oauth_states SET verifier=?, expires_at=? WHERE state_hash=? AND verifier=? AND expires_at>? RETURNING state_hash')
+      .bind(`cb:pending:${codeHashForDedup}:${leaseUntil}`, leaseUntil, stateHash, rawVerifier, now)
+      .first();
+
+    if (!claimed) {
+      const updatedRow = await env.DB
+        .prepare('SELECT verifier, expires_at FROM oauth_states WHERE state_hash=?')
+        .bind(stateHash)
+        .first();
+      return waitForSharedOutcome(updatedRow);
+    }
+
+    try {
+      const redirect = `${getAppOriginBaseUrl(env, url)}/api/auth/google/callback`;
+      let tr;
+      try {
+        tr = await fetch('https://oauth2.googleapis.com/token', {
+          method: 'POST',
+          headers: { 'content-type': 'application/x-www-form-urlencoded' },
+          body: new URLSearchParams({
+            code,
+            client_id: env.GOOGLE_CLIENT_ID,
+            client_secret: env.GOOGLE_CLIENT_SECRET,
+            redirect_uri: redirect,
+            grant_type: 'authorization_code',
+            code_verifier: rawVerifier
+          }),
+          signal: AbortSignal.timeout(8000)
+        });
+      } catch {
+        return persistErrorState('token');
+      }
+      if (!tr.ok) return persistErrorState('token');
+      let claims;
+      try {
+        claims = decodeJwt((await tr.json()).id_token || '..');
+      } catch {
+        return persistErrorState('token');
+      }
+      const okIss = ['https://accounts.google.com', 'accounts.google.com'].includes(claims.iss);
+      if (
+        !okIss ||
+        claims.aud !== env.GOOGLE_CLIENT_ID ||
+        !Number.isFinite(claims.exp) ||
+        claims.exp < nowS() ||
+        claims.email_verified !== true ||
+        typeof claims.sub !== 'string' ||
+        !isEmail(claims.email)
+      ) {
+        return persistErrorState('claims');
+      }
+      const uid = await upsertUser(env, { email: claims.email, name: claims.name, sub: claims.sub });
+      let suspended = false;
+      let admStatus = { isAdmin: false, isPrimaryAdmin: false, adminTier: null, role: 'user' };
+      try {
+        suspended = await isUserSuspended(env, uid, claims.email, true);
+        if (!suspended) admStatus = await resolveAdminStatus(env, uid, claims.email, true);
+      } catch {
+        return persistErrorState('invalid');
+      }
+      if (suspended) return persistErrorState('denied');
+      const sess = await sessionCookie(env, url, uid, {
+        email: claims.email,
+        name: claims.name,
+        isAdmin: admStatus.isAdmin,
+        isPrimaryAdmin: admStatus.isPrimaryAdmin,
+        adminTier: admStatus.adminTier,
+        role: admStatus.role
+      });
+
+      if (isAndroid) {
+        const rawExchangeCode = rand(32); // 256-bit cryptographic one-time code
+        const codeHash = await sha256Hex(rawExchangeCode);
+        const tokenEnc = await encryptAppExchangeToken(secret, rawExchangeCode, codeHash, sess.token);
+        const createdAt = nowS();
+        const expiresAt = createdAt + APP_AUTH_CODE_TTL_S;
+        const insertCode = () =>
+          env.DB
+            .prepare(
+              'INSERT INTO app_auth_codes(code_hash,user_id,session_id_hash,token_enc,expires_at,created_at,consumed_at) VALUES(?,?,?,?,?,?,NULL)'
+            )
+            .bind(codeHash, uid, sess.sidHash, tokenEnc, expiresAt, createdAt)
+            .run();
+        try {
+          await insertCode();
+        } catch (err) {
+          if (!/no such table:\s*app_auth_codes/i.test(String(err?.message || ''))) {
+            return persistErrorState('invalid');
+          }
+          try {
+            await ensureAppAuthCodesTable(env);
+            await insertCode();
+          } catch {
+            return persistErrorState('invalid');
+          }
+        }
+        const location = `${getAppCallbackBaseUrl(env, url)}?code=${encodeURIComponent(rawExchangeCode)}`;
+        try {
+          const encCode = await encryptOAuthCallbackPayload(secret, state, code, stateHash, rawExchangeCode);
+          const dupExpiresAt = Math.min(createdAt + OAUTH_ANDROID_DUPLICATE_WINDOW_S, expiresAt);
+          await env.DB
+            .prepare('UPDATE oauth_states SET verifier=?, expires_at=? WHERE state_hash=?')
+            .bind(`cb:android:${codeHashForDedup}:${codeHash}:${encCode}`, dupExpiresAt, stateHash)
+            .run();
+        } catch {
+          try {
+            await env.DB.prepare('DELETE FROM oauth_states WHERE state_hash=?').bind(stateHash).run();
+          } catch {}
+        }
+        return { ok: true, location };
+      }
+
+      try {
+        const encWebToken = await encryptOAuthCallbackPayload(secret, state, code, stateHash, sess.token);
+        await env.DB
+          .prepare('UPDATE oauth_states SET verifier=?, expires_at=? WHERE state_hash=?')
+          .bind(`cb:web:${codeHashForDedup}:${sess.sidHash}:${encWebToken}`, nowS() + OAUTH_WEB_DUPLICATE_WINDOW_S, stateHash)
+          .run();
+      } catch {
+        try {
+          await env.DB.prepare('DELETE FROM oauth_states WHERE state_hash=?').bind(stateHash).run();
+        } catch {}
+      }
+
+      return {
+        ok: true,
+        location: `/#login_token=${encodeURIComponent(sess.token)}`,
+        sidCookie: sess.cookie
+      };
+    } catch {
+      return persistErrorState('invalid');
+    }
   };
 
   if (inFlightOAuthCallbacks.size >= OAUTH_CALLBACK_CACHE_MAX) {
