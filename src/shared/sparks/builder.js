@@ -238,7 +238,7 @@ export async function buildSparksSnapshot({
         if (Array.isArray(wPts) && wPts.length >= 2) {
           const liveWallexPrice = (!usdtLiveSrc || usdtLiveSrc === 'wallex' || usdtLiveSrc === 'wallex_depth_mid') ? usdtPrice : 0;
           const mergedWallex = liveWallexPrice > 0
-            ? mergeRollingSparkPoints(wPts, usdtTs, liveWallexPrice, { windowSec: SPARK_WINDOW_SEC, maxPoints: SPARK_MAX_POINTS, minStepSec: 900 })
+            ? mergeRollingSparkPoints(wPts, usdtTs, liveWallexPrice, { windowSec: SPARK_WINDOW_SEC, maxPoints: SPARK_MAX_POINTS, minStepSec: 3600 })
             : downsampleSparkPoints(wPts, SPARK_MAX_POINTS);
           usdtPts = mergedWallex;
           usdtSrc = 'wallex';

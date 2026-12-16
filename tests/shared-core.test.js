@@ -1080,4 +1080,99 @@ test('shared-core: unified sampling intervals (1D=5m/1h, 3D=1h, 1W=4h, 1M=8h, 1Y
   assert.ok(seenUrls.some((u) => u.includes('binance') && u.includes('interval=3d')), 'Binance 3d must fetch 3d');
 });
 
+test('shared-core: domestic chart resolution validation, pre-noon UTC archive clamping, partial D1+archive merge, and 1D spark resampling', async () => {
+  // 1. isPayloadResolutionCurrent validates exact resolution for domestic, usdt, and crypto
+  assert.equal(history.isPayloadResolutionCurrent('usd', '1D', { resolution: '1h' }), true);
+  assert.equal(history.isPayloadResolutionCurrent('usd', '1D', { resolution: '5m' }), false);
+  assert.equal(history.isPayloadResolutionCurrent('usd', '3D', { resolution: '1h' }), true);
+  assert.equal(history.isPayloadResolutionCurrent('usd', '3D', { resolution: '1d' }), false);
+  assert.equal(history.isPayloadResolutionCurrent('usd', '1W', { resolution: '4h' }), true);
+  assert.equal(history.isPayloadResolutionCurrent('usd', '1M', { resolution: '8h' }), true);
+  assert.equal(history.isPayloadResolutionCurrent('usd', '1Y', { resolution: '1d' }), true);
+  assert.equal(history.isPayloadResolutionCurrent('usd', '3Y', { resolution: '3d' }), true);
+  assert.equal(history.isPayloadResolutionCurrent('usd', '3D', { points: [[1, 90000], [2, 90100]] }), false);
+  assert.equal(history.isPayloadResolutionCurrent('usdt', '1D', { resolution: '1h' }), true);
+  assert.equal(history.isPayloadResolutionCurrent('usdt', '1D', { resolution: '5m' }), false);
+  assert.equal(history.isPayloadResolutionCurrent('btc', '1D', { resolution: '5m' }), true);
+  assert.equal(history.isPayloadResolutionCurrent('btc', '3D', { resolution: '1h' }), true);
+
+  // 2. Archive dates at T12:00:00Z must NOT appear at future timestamps when nowSec is before 12:00 UTC
+  const morningNow = Math.floor(Date.UTC(2026, 11, 16, 6, 30, 0) / 1000);
+  const todayStr = '2026-12-16';
+  const yestStr = '2026-12-15';
+  const twoDaysStr = '2026-12-14';
+  const threeDaysStr = '2026-12-13';
+
+  const intradayTicks = [];
+  for (let h = 36; h >= 1; h--) {
+    intradayTicks.push([morningNow - h * 3600, 91000 + (36 - h) * 15, 'nerkhara']);
+  }
+  const liveItem = { price: 92200, src: 'nerkhara', t: morningNow - 60, sourceTimestamp: morningNow - 60 };
+
+  const res3D = await history.resolveArchiveHistory({
+    id: 'usd',
+    range: '3D',
+    liveItem,
+    nowSec: morningNow,
+    adapters: {
+      getRecentIntradayForMultiTail: async () => intradayTicks,
+      fetchNerkharaDaily: async () => ({
+        points: [[threeDaysStr, 90200], [twoDaysStr, 90500], [yestStr, 91100], [todayStr, 91800]]
+      })
+    }
+  });
+  assert.equal(history.resolveHistoryResolution('3D', res3D.source, true, 'usd'), '1h');
+  assert.ok(res3D.points.every((p) => p[0] <= morningNow), 'No archive point may exceed nowSec before 12:00 UTC');
+  assert.ok(res3D.points.length >= 25, `Partial D1 + archive merge must retain hourly ticks, got ${res3D.points.length}`);
+  assert.equal(res3D.points.at(-1)[1], 92200, 'Live point must remain intact when today T12:00Z archive is in future');
+
+  const res1W = await history.resolveArchiveHistory({
+    id: 'usd',
+    range: '1W',
+    liveItem,
+    nowSec: morningNow,
+    adapters: {
+      getRecentIntradayForMultiTail: async () => intradayTicks,
+      fetchNerkharaDaily: async () => ({
+        points: [
+          ['2026-12-10', 89500], ['2026-12-11', 89800], ['2026-12-12', 90000],
+          [threeDaysStr, 90200], [twoDaysStr, 90500], [yestStr, 91100], [todayStr, 91800]
+        ]
+      })
+    }
+  });
+  assert.equal(history.resolveHistoryResolution('1W', res1W.source, true, 'usd'), '4h');
+  assert.ok(res1W.points.every((p) => p[0] <= morningNow));
+
+  // 3. Domestic 1D detail chart resamples to hourly (1h) while sparks preserve <= 48 points
+  const denseDom = [];
+  for (let i = 0; i < 288; i++) {
+    denseDom.push([morningNow - (288 - i) * 300, 91000 + i]);
+  }
+  const res1D = await history.resolveArchiveHistory({
+    id: 'usd',
+    range: '1D',
+    liveItem,
+    nowSec: morningNow,
+    adapters: {
+      getIntradayPoints: async () => denseDom.map(([ts, val]) => [ts, val, 'nerkhara'])
+    }
+  });
+  assert.equal(history.resolveHistoryResolution('1D', res1D.source, true, 'usd'), '1h');
+  assert.ok(res1D.points.length <= 26, `Domestic 1D chart resampled to 1h should have <= 26 hourly pts, got ${res1D.points.length}`);
+
+  const builtDomSpark = await sparks.buildSparksSnapshot({
+    prevSnap: sparks.emptySparksSnapshot(),
+    items: {
+      usd: { price: 91300, src: 'nerkhara', unit: 'IRT', t: morningNow, sourceTimestamp: morningNow }
+    },
+    nowSec: morningNow,
+    domesticSeriesMap: new Map([['usd', denseDom]]),
+    options: { sparseDomArchiveBackfill: false },
+    adapters: {}
+  });
+  assert.ok(builtDomSpark.snapshot.sparks.usd.p.length <= sparks.SPARK_MAX_POINTS);
+});
+
+
 

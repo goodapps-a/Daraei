@@ -239,14 +239,14 @@ export function hydrateLastHistoryFromSnapshot(snap) {
   }
 }
 
-export async function queryD1DomesticHistoryRaw(env, id, sinceTs, limit = 600) {
+export async function queryD1DomesticHistoryRaw(env, id, sinceTs, limit = 2000) {
   if (!env || !env.DB || !id) return [];
-  const cap = Math.max(10, Math.min(2000, Math.floor(Number(limit) || 600)));
+  const cap = Math.max(10, Math.min(5000, Math.floor(Number(limit) || 2000)));
   try {
     const useSrcCol = await hasPriceHistorySrcColumn(env);
     const sql = useSrcCol
-      ? 'SELECT t, price, src FROM price_history_v2 WHERE asset_id = ? AND t >= ? ORDER BY t ASC LIMIT ?'
-      : 'SELECT t, price FROM price_history_v2 WHERE asset_id = ? AND t >= ? ORDER BY t ASC LIMIT ?';
+      ? 'SELECT t, price, src FROM price_history_v2 WHERE asset_id = ? AND t >= ? ORDER BY t DESC LIMIT ?'
+      : 'SELECT t, price FROM price_history_v2 WHERE asset_id = ? AND t >= ? ORDER BY t DESC LIMIT ?';
     const res = await env.DB.prepare(sql).bind(id, Math.floor(sinceTs), cap).all();
     return (res?.results || [])
       .filter((r) => Number(r.t) > 1500000000 && Number(r.price) > 0)
@@ -255,19 +255,20 @@ export async function queryD1DomesticHistoryRaw(env, id, sinceTs, limit = 600) {
         return s
           ? [Math.floor(Number(r.t)), preservePricePrecision(r.price), s]
           : [Math.floor(Number(r.t)), preservePricePrecision(r.price)];
-      });
+      })
+      .reverse();
   } catch (e) {
     console.error('queryD1DomesticHistory error:', e?.message);
     return [];
   }
 }
 
-export async function queryD1HourlyHistoryRaw(env, id, sinceTs, limit = 1500) {
+export async function queryD1HourlyHistoryRaw(env, id, sinceTs, limit = 2000) {
   if (!env || !env.DB || !id) return [];
-  const cap = Math.max(10, Math.min(2500, Math.floor(Number(limit) || 1500)));
+  const cap = Math.max(10, Math.min(5000, Math.floor(Number(limit) || 2000)));
   try {
     const res = await env.DB
-      .prepare('SELECT bucket_ts, price, src FROM price_history_hourly WHERE asset_id = ? AND bucket_ts >= ? ORDER BY bucket_ts ASC LIMIT ?')
+      .prepare('SELECT bucket_ts, price, src FROM price_history_hourly WHERE asset_id = ? AND bucket_ts >= ? ORDER BY bucket_ts DESC LIMIT ?')
       .bind(id, Math.floor(sinceTs), cap)
       .all();
     return (res?.results || [])
@@ -277,18 +278,19 @@ export async function queryD1HourlyHistoryRaw(env, id, sinceTs, limit = 1500) {
         return s
           ? [Math.floor(Number(r.bucket_ts)), preservePricePrecision(r.price), s]
           : [Math.floor(Number(r.bucket_ts)), preservePricePrecision(r.price)];
-      });
+      })
+      .reverse();
   } catch {
     return [];
   }
 }
 
-export async function queryD1DailyHistoryRaw(env, id, sinceTs, limit = 1000) {
+export async function queryD1DailyHistoryRaw(env, id, sinceTs, limit = 1500) {
   if (!env || !env.DB || !id) return [];
-  const cap = Math.max(10, Math.min(2500, Math.floor(Number(limit) || 1000)));
+  const cap = Math.max(10, Math.min(5000, Math.floor(Number(limit) || 1500)));
   try {
     const res = await env.DB
-      .prepare('SELECT day_ts, price, src FROM price_history_daily WHERE asset_id = ? AND day_ts >= ? ORDER BY day_ts ASC LIMIT ?')
+      .prepare('SELECT day_ts, price, src FROM price_history_daily WHERE asset_id = ? AND day_ts >= ? ORDER BY day_ts DESC LIMIT ?')
       .bind(id, Math.floor(sinceTs), cap)
       .all();
     return (res?.results || [])
@@ -298,7 +300,8 @@ export async function queryD1DailyHistoryRaw(env, id, sinceTs, limit = 1000) {
         return s
           ? [Math.floor(Number(r.day_ts)), preservePricePrecision(r.price), s]
           : [Math.floor(Number(r.day_ts)), preservePricePrecision(r.price)];
-      });
+      })
+      .reverse();
   } catch {
     return [];
   }

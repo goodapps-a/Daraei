@@ -25,7 +25,8 @@ import {
   appendCompatibleUsdtLiveTail,
   resolveArchiveHistory,
   resolveExchangeCryptoHistory,
-  getStorefrontHistoryTtlSec
+  getStorefrontHistoryTtlSec,
+  isPayloadResolutionCurrent
 } from '../../shared/history/index.js';
 import { nowS, json, HttpError, IN_FLIGHT_WAIT_MS, isInFlightStateActive, waitForCoordinationState } from '../http.js';
 import { kvGet, kvPut, hasPricesKv, recordKvPut, recordKvSkip } from '../services/settings.js';
@@ -406,11 +407,20 @@ function buildMultiTierD1ResultFromArrays({ daily = [], hourly = [], raw = [], m
     const tailHourly = lastDailyEnd <= nowSec
       ? hourly.filter((p) => p[0] >= Math.max(minTs, lastDailyEnd) && p[0] <= nowSec + 3600)
       : [];
+    const lastCoveredEnd = tailHourly.length
+      ? tailHourly[tailHourly.length - 1][0] + 3600
+      : lastDailyEnd;
+    const rawTail = lastCoveredEnd <= nowSec + 60
+      ? raw.filter((p) => p[0] >= Math.max(minTs, lastCoveredEnd) && p[0] <= nowSec + 60)
+      : [];
     if (filteredDaily.length >= 2) {
-      return { points: [...filteredDaily, ...tailHourly], source: 'd1_daily' };
+      return { points: [...filteredDaily, ...tailHourly, ...rawTail], source: 'd1_daily' };
     }
-    if (filteredDaily.length + tailHourly.length >= 2) {
-      return { points: [...filteredDaily, ...tailHourly], source: filteredDaily.length ? 'd1_daily' : 'd1_hourly' };
+    if (filteredDaily.length + tailHourly.length + rawTail.length >= 2) {
+      return {
+        points: [...filteredDaily, ...tailHourly, ...rawTail],
+        source: filteredDaily.length ? 'd1_daily' : (tailHourly.length ? 'd1_hourly' : 'd1_intraday')
+      };
     }
     const allHourly = hourly.filter((p) => p[0] >= minTs && p[0] <= nowSec + 3600);
     if (allHourly.length >= 2) {
@@ -424,17 +434,29 @@ function buildMultiTierD1ResultFromArrays({ daily = [], hourly = [], raw = [], m
     const minD = Math.floor(minTs / 86400) * 86400;
     const filteredHourly = hourly.filter((p) => p[0] >= minH && p[0] <= nowSec + 3600);
     const filteredDaily = daily.filter((p) => p[0] >= minD && p[0] <= nowSec + 3600);
+    const filteredRaw = raw.filter((p) => p[0] >= minTs && p[0] <= nowSec + 60);
     if (filteredHourly.length >= 2) {
       const firstHourlyDay = Math.floor(filteredHourly[0][0] / 86400) * 86400;
       const earlierDaily = filteredDaily.filter((p) => p[0] < firstHourlyDay);
-      return { points: [...earlierDaily, ...filteredHourly], source: 'd1_hourly' };
+      const lastHourEnd = filteredHourly[filteredHourly.length - 1][0] + 3600;
+      const rawTail = lastHourEnd <= nowSec + 60
+        ? filteredRaw.filter((p) => p[0] >= Math.max(minTs, lastHourEnd))
+        : [];
+      return { points: [...earlierDaily, ...filteredHourly, ...rawTail], source: 'd1_hourly' };
     }
     if (filteredDaily.length >= 2) {
-      return { points: filteredDaily, source: 'd1_daily' };
+      const lastDailyEnd = filteredDaily[filteredDaily.length - 1][0] + 86400;
+      const rawTail = lastDailyEnd <= nowSec + 60
+        ? filteredRaw.filter((p) => p[0] >= Math.max(minTs, lastDailyEnd))
+        : [];
+      return { points: [...filteredDaily, ...rawTail], source: 'd1_daily' };
+    }
+    if (filteredRaw.length >= 2) {
+      return { points: filteredRaw, source: 'd1_intraday' };
     }
     return {
-      points: [...filteredDaily, ...filteredHourly],
-      source: filteredHourly.length ? 'd1_hourly' : 'd1_daily'
+      points: [...filteredDaily, ...filteredHourly, ...filteredRaw],
+      source: filteredHourly.length ? 'd1_hourly' : (filteredDaily.length ? 'd1_daily' : 'd1_intraday')
     };
   }
 
@@ -460,11 +482,20 @@ async function resolveMultiTierD1Fallback(env, assetId, minTs, nowSec, range) {
     const tailHourly = lastDailyEnd <= nowSec
       ? await queryD1HourlyHistoryRaw(env, assetId, Math.max(minTs, lastDailyEnd), 1200)
       : [];
+    const lastCoveredEnd = tailHourly.length
+      ? tailHourly[tailHourly.length - 1][0] + 3600
+      : lastDailyEnd;
+    const rawTail = lastCoveredEnd <= nowSec - 300
+      ? await queryD1DomesticHistoryRaw(env, assetId, Math.max(minTs, lastCoveredEnd), 1200)
+      : [];
     if (daily.length >= 2) {
-      return { points: [...daily, ...tailHourly], source: 'd1_daily' };
+      return { points: [...daily, ...tailHourly, ...rawTail], source: 'd1_daily' };
     }
-    if (daily.length + tailHourly.length >= 2) {
-      return { points: [...daily, ...tailHourly], source: daily.length ? 'd1_daily' : 'd1_hourly' };
+    if (daily.length + tailHourly.length + rawTail.length >= 2) {
+      return {
+        points: [...daily, ...tailHourly, ...rawTail],
+        source: daily.length ? 'd1_daily' : (tailHourly.length ? 'd1_hourly' : 'd1_intraday')
+      };
     }
     const hourly = await queryD1HourlyHistoryRaw(env, assetId, minTs, 1500);
     if (hourly.length >= 2) {
@@ -474,17 +505,31 @@ async function resolveMultiTierD1Fallback(env, assetId, minTs, nowSec, range) {
   }
 
   if (range === '1M') {
-    const hourly = await queryD1HourlyHistoryRaw(env, assetId, Math.floor(minTs / 3600) * 3600, 1500);
-    const daily = await queryD1DailyHistoryRaw(env, assetId, Math.floor(minTs / 86400) * 86400, 100);
+    const [hourly, daily] = await Promise.all([
+      queryD1HourlyHistoryRaw(env, assetId, Math.floor(minTs / 3600) * 3600, 1500),
+      queryD1DailyHistoryRaw(env, assetId, Math.floor(minTs / 86400) * 86400, 100)
+    ]);
     if (hourly.length >= 2) {
       const firstHourlyDay = Math.floor(hourly[0][0] / 86400) * 86400;
       const earlierDaily = daily.filter((p) => p[0] < firstHourlyDay);
-      return { points: [...earlierDaily, ...hourly], source: 'd1_hourly' };
+      const lastHourEnd = hourly[hourly.length - 1][0] + 3600;
+      const rawTail = lastHourEnd <= nowSec + 60
+        ? await queryD1DomesticHistoryRaw(env, assetId, Math.max(minTs, lastHourEnd), 1500)
+        : [];
+      return { points: [...earlierDaily, ...hourly, ...rawTail], source: 'd1_hourly' };
     }
     if (daily.length >= 2) {
-      return { points: daily, source: 'd1_daily' };
+      const lastDailyEnd = daily[daily.length - 1][0] + 86400;
+      const rawTail = lastDailyEnd <= nowSec + 60
+        ? await queryD1DomesticHistoryRaw(env, assetId, Math.max(minTs, lastDailyEnd), 1500)
+        : [];
+      return { points: [...daily, ...rawTail], source: 'd1_daily' };
     }
-    return { points: [...daily, ...hourly], source: hourly.length ? 'd1_hourly' : 'd1_daily' };
+    const raw = await queryD1DomesticHistoryRaw(env, assetId, minTs, 2500);
+    if (raw.length >= 2) {
+      return { points: raw, source: 'd1_intraday' };
+    }
+    return { points: [...daily, ...hourly, ...raw], source: hourly.length ? 'd1_hourly' : 'd1_daily' };
   }
 
   // بازه‌های 3D و 1W: ترکیب هوشمند خلاصه ساعتی + دنباله خام روزهای اخیر بدون هم‌پوشانی
@@ -492,11 +537,11 @@ async function resolveMultiTierD1Fallback(env, assetId, minTs, nowSec, range) {
   if (hourly.length >= 2) {
     const lastHourEnd = hourly[hourly.length - 1][0] + 3600;
     const rawTail = lastHourEnd <= nowSec + 60
-      ? await queryD1DomesticHistoryRaw(env, assetId, Math.max(minTs, lastHourEnd), 800)
+      ? await queryD1DomesticHistoryRaw(env, assetId, Math.max(minTs, lastHourEnd), 2500)
       : [];
     return { points: [...hourly, ...rawTail], source: 'd1_hourly' };
   }
-  const raw = await queryD1DomesticHistoryRaw(env, assetId, minTs, 1500);
+  const raw = await queryD1DomesticHistoryRaw(env, assetId, minTs, 2500);
   return { points: raw.length >= 2 ? raw : [...hourly, ...raw], source: 'd1_intraday' };
 }
 
@@ -520,8 +565,8 @@ export async function archiveHistory(id, range, liveItem = null, env = null, opt
       },
       getRecentIntradayForMultiTail: async (assetId, minTs, nowSec) => {
         const [hourlyPts, rawPts] = await Promise.all([
-          queryD1HourlyHistoryRaw(env, assetId, Math.floor(minTs / 3600) * 3600, 800),
-          queryD1DomesticHistoryRaw(env, assetId, minTs, 1500)
+          queryD1HourlyHistoryRaw(env, assetId, Math.floor(minTs / 3600) * 3600, 2000),
+          queryD1DomesticHistoryRaw(env, assetId, minTs, 2500)
         ]);
         const memPts =
           assetId === 'usdt' && rawPts.length >= 4
@@ -892,6 +937,7 @@ export async function buildAndPersistServerHistoryBundle(env, pricesSnap, nowSec
   const shouldRebuildRange = (assetId, range) => {
     const prevEntry = prevAssets[assetId]?.[range];
     if (!prevEntry?.data?.points || prevEntry.data.points.length < 2) return true;
+    if (!isPayloadResolutionCurrent(assetId, range, prevEntry.data)) return true;
     if (prevEntry.data.stale) return true;
     if (forceAll) return true;
     const isCore = CORE_PRECOMPUTED_IDS.has(assetId);
@@ -925,12 +971,12 @@ export async function buildAndPersistServerHistoryBundle(env, pricesSnap, nowSec
     if (!env || !env.DB) return null;
     try {
       const [rawPts, hourlyPts, dailyPts] = await Promise.all([
-        queryD1DomesticHistoryRaw(env, assetId, t - (needMulti ? RANGES['1W'] : RANGES['1D']), needMulti ? 2000 : 800),
+        queryD1DomesticHistoryRaw(env, assetId, t - (needMulti ? RANGES['1W'] : RANGES['1D']), needMulti ? 2500 : 1200),
         needMulti
-          ? queryD1HourlyHistoryRaw(env, assetId, Math.floor((t - RANGES['1M']) / 3600) * 3600, 1500)
+          ? queryD1HourlyHistoryRaw(env, assetId, Math.floor((t - RANGES['1M']) / 3600) * 3600, 2000)
           : Promise.resolve([]),
         needMulti
-          ? queryD1DailyHistoryRaw(env, assetId, Math.floor((t - RANGES['3Y']) / 86400) * 86400, 1200)
+          ? queryD1DailyHistoryRaw(env, assetId, Math.floor((t - RANGES['3Y']) / 86400) * 86400, 1500)
           : Promise.resolve([])
       ]);
       const baseAdapters = {
@@ -1397,13 +1443,14 @@ export async function history(env, url, ctx = null) {
         ? 'public, max-age=15'
         : `public, max-age=${ttlSec}, s-maxage=${ttlSec}, stale-while-revalidate=${swrSec}`,
       'x-darayi-cached-at': String(ageBaseTs),
-      'x-darayi-cache-ver': String(cacheVer)
+      'x-darayi-cache-ver': String(cacheVer),
+      ...(payload?.resolution ? { 'x-darayi-res': String(payload.resolution) } : {})
     };
   };
 
   let staleFallbackCandidate = null;
   const recordStaleCandidate = (payload) => {
-    if (payload && Array.isArray(payload.points) && payload.points.length >= 2) {
+    if (payload && Array.isArray(payload.points) && payload.points.length >= 2 && isPayloadResolutionCurrent(id, range, payload)) {
       staleFallbackCandidate = payload;
     }
   };
@@ -1443,7 +1490,7 @@ export async function history(env, url, ctx = null) {
 
   // ۱. بررسی کش حافظه Isolate (شامل باندل آماده سرور و کش هر نمودار)
   const mem = historyMemCache.get(cacheKey);
-  if (mem && mem.data?.points?.length >= 2 && Number(mem.cacheVersion || 0) === cacheVer) {
+  if (mem && mem.data?.points?.length >= 2 && Number(mem.cacheVersion || 0) === cacheVer && isPayloadResolutionCurrent(id, range, mem.data)) {
     recordStaleCandidate(mem.data);
     if (!mem.data.stale && t - mem.at < readFreshLimitSec) {
       return json(mem.data, 200, makeCacheHeaders(mem.data, mem.at));
@@ -1453,7 +1500,8 @@ export async function history(env, url, ctx = null) {
   if (
     isPrecomputed &&
     inMemoryHistoryBundle?.assets?.[id]?.[range]?.data?.points?.length >= 2 &&
-    Number(inMemoryHistoryBundle.cacheVersion || 0) >= cacheVer
+    Number(inMemoryHistoryBundle.cacheVersion || 0) >= cacheVer &&
+    isPayloadResolutionCurrent(id, range, inMemoryHistoryBundle.assets[id][range].data)
   ) {
     const bundleEntry = inMemoryHistoryBundle.assets[id][range];
     const entryAt = Number(bundleEntry.cachedAt || inMemoryHistoryBundle.checkedAt || 0);
@@ -1474,7 +1522,11 @@ export async function history(env, url, ctx = null) {
       if (cachedRes) {
         const cachedAt = Number(cachedRes.headers.get('x-darayi-cached-at') || 0);
         const cachedVer = Math.floor(Number(cachedRes.headers.get('x-darayi-cache-ver') || 0));
-        if (cachedVer === cacheVer && cachedAt > 0 && t - cachedAt <= readFreshLimitSec) {
+        const cachedResHeader = String(cachedRes.headers.get('x-darayi-res') || '').toLowerCase();
+        const edgeResOk = cachedResHeader
+          ? isPayloadResolutionCurrent(id, range, { id, resolution: cachedResHeader })
+          : false;
+        if (edgeResOk && cachedVer === cacheVer && cachedAt > 0 && t - cachedAt <= readFreshLimitSec) {
           return cachedRes;
         }
       }
@@ -1498,7 +1550,7 @@ export async function history(env, url, ctx = null) {
     try {
       const kvBundle = await readHistoryBundleKv(env, cacheVer);
       const kvEntry = kvBundle?.assets?.[id]?.[range];
-      if (kvEntry?.data?.points?.length >= 2) {
+      if (kvEntry?.data?.points?.length >= 2 && isPayloadResolutionCurrent(id, range, kvEntry.data)) {
         inMemoryHistoryBundle = { ...kvBundle, cacheVersion: cacheVer };
         inMemoryBundleLoadedAt = t;
         recordStaleCandidate(kvEntry.data);
@@ -1513,7 +1565,7 @@ export async function history(env, url, ctx = null) {
 
   try {
     const sharedKvHit = await getSharedHistoryCacheKv(env, id, range, cacheVer);
-    if (sharedKvHit?.payload?.points?.length >= 2) {
+    if (sharedKvHit?.payload?.points?.length >= 2 && isPayloadResolutionCurrent(id, range, sharedKvHit.payload)) {
       recordStaleCandidate(sharedKvHit.payload);
       if (!sharedKvHit.payload.stale && sharedKvHit.at > 0 && t - sharedKvHit.at < ttlSec) {
         warmIsolateAndEdge(sharedKvHit.payload, sharedKvHit.at);
@@ -1538,7 +1590,7 @@ export async function history(env, url, ctx = null) {
         }
         const doBundle = normalizeHistoryBundleMeta(doBody?.bundle);
         const doEntry = doBundle.assets?.[id]?.[range];
-        if (doEntry?.data?.points?.length >= 2) {
+        if (doEntry?.data?.points?.length >= 2 && isPayloadResolutionCurrent(id, range, doEntry.data)) {
           inMemoryHistoryBundle = { ...doBundle, cacheVersion: getIsolateCacheVersion() };
           inMemoryBundleLoadedAt = t;
           recordStaleCandidate(doEntry.data);
@@ -1560,7 +1612,7 @@ export async function history(env, url, ctx = null) {
       return json(settled.result.body, 200, settled.result.headers);
     }
     const memAfterWait = historyMemCache.get(cacheKey);
-    if (memAfterWait && memAfterWait.data?.points?.length >= 2) {
+    if (memAfterWait && memAfterWait.data?.points?.length >= 2 && isPayloadResolutionCurrent(id, range, memAfterWait.data)) {
       return json(memAfterWait.data, 200, makeCacheHeaders(memAfterWait.data, memAfterWait.at));
     }
   } else if (existingHistState && !isInFlightStateActive(existingHistState)) {

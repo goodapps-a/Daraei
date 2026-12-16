@@ -3551,9 +3551,11 @@ test('worker-modules (Fix C): dirtySince stays coordinated across sparks and pre
       'Prepared 1D chart bundle must ALSO contain corrected historical USD point'
     );
     assert.ok(
-      doBundle1?.assets?.usd?.['1W']?.data?.points?.some((pt) => pt[0] === corrected1dTs && pt[1] === 93456),
-      'Prepared 1W multi-day chart bundle must ALSO rebuild and contain corrected USD point'
+      doBundle1?.assets?.usd?.['3D']?.data?.points?.some((pt) => pt[0] === corrected1dTs && pt[1] === 93456),
+      'Prepared 3D (1h) multi-day chart bundle must ALSO rebuild and contain corrected USD point'
     );
+    assert.equal(doBundle1?.assets?.usd?.['1W']?.data?.resolution, '4h');
+    assert.equal(doBundle1?.assets?.usd?.['1W']?.cachedAt, Math.floor(fakeNowMs / 1000));
     assert.equal(doStore.get('sparks:dirty:v1')?.usd, undefined, 'USD dirtySince must clear after BOTH sparks and bundle succeed');
     assert.equal(getDirtySparksSinceMap().has('usd'), false);
 
@@ -5782,4 +5784,68 @@ test('worker-modules (Android Google OAuth): success, cancel, callback errors, e
     globalThis.fetch = origFetch;
   }
 });
+
+test('worker-modules: domestic D1 DESC-LIMIT tail retention and stale resolution cache bypass', async () => {
+  __resetWorkerStateForTests();
+  const schemaSql = fs.readFileSync(path.join(rootDir, 'schema.sql'), 'utf8');
+  const dbRaw = new DatabaseSync(':memory:');
+  dbRaw.exec(schemaSql);
+
+  const now = Math.floor(Date.now() / 1000);
+  // Seed 2600 intraday ticks (> old 1500 ASC cap) so oldest ticks would have starved newest ticks without DESC LIMIT
+  const insRaw = dbRaw.prepare('INSERT INTO price_history_v2 (asset_id, t, price, src) VALUES (?, ?, ?, ?)');
+  for (let i = 2600; i >= 1; i--) {
+    const t = now - i * 90;
+    insRaw.run('usd', t, 90000 + (2600 - i), 'nerkhara');
+  }
+  const insHourly = dbRaw.prepare('INSERT INTO price_history_hourly (asset_id, bucket_ts, price, open_price, high_price, low_price, samples, src, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)');
+  for (let h = 720; h >= 4; h -= 2) {
+    insHourly.run('usd', now - h * 3600, 88000 + (720 - h) * 5, 88000, 88100, 87900, 4, 'nerkhara', now);
+  }
+  const insDaily = dbRaw.prepare('INSERT INTO price_history_daily (asset_id, day_ts, price, open_price, high_price, low_price, samples, src, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)');
+  const baseDay = now - (now % 86400);
+  for (let d = 400; d >= 2; d--) {
+    insDaily.run('usd', baseDay - d * 86400, 75000 + (400 - d) * 40, 74900, 75100, 74800, 6, 'nerkhara', now);
+  }
+
+  const { env, kvMap } = createStage4InstrumentedEnv(dbRaw);
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (input) => {
+    const u = typeof input === 'string' ? input : input?.url || '';
+    if (u === 'https://nerkhara.com/api/v1/latest.json') {
+      const iso = new Date().toISOString();
+      return new Response(JSON.stringify({
+        stale: false,
+        generated_utc: iso,
+        items: [{ id: 'usd', price: 93000, unit: 'IRT', updated_utc: iso }]
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    return new Response('{}', { status: 404 });
+  };
+
+  try {
+    await runCron(env);
+
+    // Inject a stale KV bundle entry with wrong 3D resolution ('1d' instead of '1h')
+    const bundle = JSON.parse(kvMap.get('charts:bundle:v1'));
+    bundle.assets.usd['3D'].data.resolution = '1d';
+    kvMap.set('charts:bundle:v1', JSON.stringify(bundle));
+    __resetWorkerStateForTests();
+
+    const res3D = await history(env, new URL('https://darayi.example/api/history?id=usd&range=3D'), { waitUntil() {} });
+    assert.equal(res3D.status, 200);
+    const body3D = await res3D.json();
+    assert.equal(body3D.resolution, '1h', 'Stale 3D payload with resolution 1d must be bypassed and rebuilt at 1h');
+    assert.ok(body3D.points.at(-1)[1] >= 92500, 'Newest D1/live points must not be truncated');
+
+    // Verify 1Y preserves latest D1 raw/live tail
+    const res1Y = await history(env, new URL('https://darayi.example/api/history?id=usd&range=1Y'), { waitUntil() {} });
+    const body1Y = await res1Y.json();
+    assert.equal(body1Y.resolution, '1d');
+    assert.ok(body1Y.points.at(-1)[1] >= 92500, '1Y must retain newest tail alongside daily bars');
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
 

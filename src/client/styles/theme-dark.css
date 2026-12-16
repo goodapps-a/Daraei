@@ -214,6 +214,20 @@
   background: rgba(16, 185, 129, 0.12) !important;
   border-color: rgba(52, 211, 153, 0.4) !important;
 }
+:root[data-theme=dark] #buyAssetSheet .asset-option[aria-checked=true] {
+  background: rgba(255, 255, 255, 0.1) !important;
+  border-color: rgba(255, 255, 255, 0.48) !important;
+}
+:root[data-theme=dark] #buyAssetSheet .asset-option[aria-checked=true] .radio-dot {
+  border-color: #ffffff !important;
+}
+:root[data-theme=dark] #buyAssetSheet .asset-option[aria-checked=true] .radio-dot:after {
+  background: #ffffff !important;
+}
+:root[data-theme=dark] #buyAssetSheet .asset-option[aria-checked=true] .check-box {
+  background: #ffffff !important;
+  border-color: #ffffff !important;
+}
 :root[data-theme=dark] .modal {
   background: #141820 !important;
   border: 1px solid rgba(255, 255, 255, 0.1) !important;
@@ -255,7 +269,6 @@
 :root[data-theme=dark] #featSave,
 :root[data-theme=dark] #saveBuy,
 :root[data-theme=dark] #saveAlert,
-:root[data-theme=dark] #buySubmit,
 :root[data-theme=dark] #alertSubmit,
 :root[data-theme=dark] #adminAddUserBtn,
 :root[data-theme=dark] #submitNewUser,

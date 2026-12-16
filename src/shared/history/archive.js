@@ -35,7 +35,7 @@ export function extractIranMarket1DAnchors(jIm, { windowStart, upperBoundTs, now
       if (startTs >= windowStart - 2 * 86400 && startTs <= windowStart && (closeVal > 0 || openVal > 0)) {
         prevCloseForWindow = closeVal || openVal;
       }
-      if (openVal > 0 && startTs >= windowStart && startTs < upperBoundTs) {
+      if (openVal > 0 && startTs >= windowStart && startTs <= nowSec && startTs < upperBoundTs) {
         ptsOut.push([startTs, openVal]);
       }
       if (closeVal > 0) {
@@ -96,7 +96,7 @@ export function extractIranMarketMultiDay(jIm, { minTs, nowSec, maxSlice }) {
     if (!(closeRaw > 0)) continue;
     const closeToman = preservePricePrecision(closeRaw / div);
     const baseTs = parseArchiveRecTs(rec);
-    if (baseTs >= minTs && baseTs <= nowSec + 3600) {
+    if (baseTs >= minTs && baseTs <= nowSec) {
       parsedOut.push([baseTs, closeToman]);
     }
   }
@@ -115,7 +115,7 @@ export function extractNerkharaMultiDay(nj, { minTs, nowSec, maxSlice }) {
     const val = preservePricePrecision(row[1]);
     if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr) || !(val > 0)) continue;
     const ts = Math.floor(Date.parse(`${dateStr}T12:00:00Z`) / 1000);
-    if (Number.isFinite(ts) && ts >= minTs && ts <= nowSec + 3600) {
+    if (Number.isFinite(ts) && ts >= minTs && ts <= nowSec) {
       parsedOut.push([ts, val]);
     }
   }
@@ -139,7 +139,7 @@ export function extractNerkhsanjMultiDay(ratesText, key, { minTs, nowSec, maxSli
       if (!m || !(v > 0)) continue;
       const [gy, gm, gd] = jalaliToGregorian(+m[1], +m[2], +m[3]);
       const ts = Math.floor(Date.UTC(gy, gm - 1, gd, 12) / 1000) - 12600;
-      if (ts >= minTs && ts <= nowSec + 3600) {
+      if (ts >= minTs && ts <= nowSec) {
         parsedOut.push([ts, Number(v)]);
       }
     }
@@ -291,21 +291,57 @@ export async function resolveArchiveHistory({
     : [];
   const recentIntradayForTail = Array.isArray(rawTail) ? rawTail : [];
 
-  const appendCompatibleMultiLiveTail = (out, archSource) => {
-    for (const pt of recentIntradayForTail) {
+  const mergeMultiArchiveWithRecentTail = (out, archSource) => {
+    const sortedTail = recentIntradayForTail
+      .filter((pt) => Array.isArray(pt) && pt.length >= 2 && Number(pt[0]) >= minTs && Number(pt[0]) <= nowSec + 60 && Number(pt[1]) > 0)
+      .slice()
+      .sort((a, b) => Number(a[0]) - Number(b[0]));
+
+    const compatibleTail = [];
+    for (const pt of sortedTail) {
+      const ptTs = Math.floor(Number(pt[0]));
+      const ptVal = preservePricePrecision(pt[1]);
+      if (!(ptVal > 0)) continue;
       const ptSrc = normalizeHistorySourceTag(pt[2]);
-      const lastTs = out.at(-1)?.[0] || 0;
-      const lastP = out.at(-1)?.[1] || 0;
-      if (pt[0] <= lastTs) continue;
-      if (ptSrc === archSource || (!ptSrc && lastP > 0 && Math.abs(pt[1] - lastP) / lastP <= 0.015)) {
-        out.push([pt[0], pt[1]]);
+      if (ptSrc === archSource) {
+        if (compatibleTail.length && compatibleTail[compatibleTail.length - 1][0] === ptTs) {
+          compatibleTail[compatibleTail.length - 1][1] = ptVal;
+        } else {
+          compatibleTail.push([ptTs, ptVal]);
+        }
+      } else if (!ptSrc) {
+        const refVal = compatibleTail.length
+          ? compatibleTail[compatibleTail.length - 1][1]
+          : (out.at(-1)?.[1] || 0);
+        if (refVal > 0 && Math.abs(ptVal - refVal) / refVal <= 0.015) {
+          if (compatibleTail.length && compatibleTail[compatibleTail.length - 1][0] === ptTs) {
+            compatibleTail[compatibleTail.length - 1][1] = ptVal;
+          } else {
+            compatibleTail.push([ptTs, ptVal]);
+          }
+        }
       }
     }
-    if (!(curPrice > 0) || curTs < minTs || curTs > nowSec + 3600 || curTs <= (out.at(-1)?.[0] || 0)) return;
-    const lastP = out.at(-1)?.[1] || 0;
-    if (checkLive(archSource, liveSrc, lastP, curPrice, 0.015)) {
-      out.push([curTs, curPrice]);
+
+    const earlierDaily = compatibleTail.length >= 2
+      ? out.filter((d) => d[0] < compatibleTail[0][0] - 1800)
+      : out;
+    const minTailAfter = compatibleTail.length >= 2 ? 0 : (out.at(-1)?.[0] || 0);
+    const tailToAppend = compatibleTail.length >= 2
+      ? compatibleTail
+      : compatibleTail.filter((p) => p[0] > minTailAfter);
+    const merged = dedupeSortedPairs([...earlierDaily, ...tailToAppend]);
+
+    if (curPrice > 0 && curTs >= minTs && curTs <= nowSec + 60) {
+      const lastTs = merged.at(-1)?.[0] || 0;
+      const lastP = merged.at(-1)?.[1] || 0;
+      if (curTs > lastTs && checkLive(archSource, liveSrc, lastP, curPrice, 0.015)) {
+        merged.push([curTs, curPrice]);
+      } else if (curTs === lastTs && merged.length && checkLive(archSource, liveSrc, lastP, curPrice, 0.015)) {
+        merged[merged.length - 1] = [curTs, curPrice];
+      }
     }
+    return merged;
   };
 
   const finalizeMultiDaySeries = (pts) => {
@@ -353,10 +389,10 @@ export async function resolveArchiveHistory({
   const tryImMulti = () => {
     if (!sym || imMultiSettled.status !== 'fulfilled' || !imMultiSettled.value) return null;
     try {
-      const out = extractIranMarketMultiDay(imMultiSettled.value, { minTs, nowSec, maxSlice });
-      if (out.length >= 2 || (out.length >= 1 && (recentIntradayForTail.length || curPrice > 0))) {
-        appendCompatibleMultiLiveTail(out, 'iran_market');
-        if (out.length >= 2) return { points: finalizeMultiDaySeries(out, 'iran_market'), source: 'iran_market', chartSource: 'iran_market' };
+      const rawOut = extractIranMarketMultiDay(imMultiSettled.value, { minTs, nowSec, maxSlice });
+      if (rawOut.length >= 2 || (rawOut.length >= 1 && (recentIntradayForTail.length || curPrice > 0))) {
+        const merged = mergeMultiArchiveWithRecentTail(rawOut, 'iran_market');
+        if (merged.length >= 2) return { points: finalizeMultiDaySeries(merged), source: 'iran_market', chartSource: 'iran_market' };
       }
     } catch {}
     return null;
@@ -365,10 +401,10 @@ export async function resolveArchiveHistory({
   const tryNaMulti = () => {
     if (!naId || naMultiSettled.status !== 'fulfilled' || !naMultiSettled.value) return null;
     try {
-      const out = extractNerkharaMultiDay(naMultiSettled.value, { minTs, nowSec, maxSlice });
-      if (out.length >= 2 || (out.length >= 1 && (recentIntradayForTail.length || curPrice > 0))) {
-        appendCompatibleMultiLiveTail(out, 'nerkhara');
-        if (out.length >= 2) return { points: finalizeMultiDaySeries(out, 'nerkhara'), source: 'nerkhara', chartSource: 'nerkhara' };
+      const rawOut = extractNerkharaMultiDay(naMultiSettled.value, { minTs, nowSec, maxSlice });
+      if (rawOut.length >= 2 || (rawOut.length >= 1 && (recentIntradayForTail.length || curPrice > 0))) {
+        const merged = mergeMultiArchiveWithRecentTail(rawOut, 'nerkhara');
+        if (merged.length >= 2) return { points: finalizeMultiDaySeries(merged), source: 'nerkhara', chartSource: 'nerkhara' };
       }
     } catch {}
     return null;
@@ -386,10 +422,10 @@ export async function resolveArchiveHistory({
     try {
       const text = await fetchRatesText();
       if (text) {
-        const out = extractNerkhsanjMultiDay(text, key, { minTs, nowSec, maxSlice });
-        if (out.length >= 2 || (out.length >= 1 && (recentIntradayForTail.length || curPrice > 0))) {
-          appendCompatibleMultiLiveTail(out, 'nerkhsanj');
-          if (out.length >= 2) return { points: finalizeMultiDaySeries(out, 'nerkhsanj'), source: 'nerkhsanj', chartSource: 'nerkhsanj' };
+        const rawOut = extractNerkhsanjMultiDay(text, key, { minTs, nowSec, maxSlice });
+        if (rawOut.length >= 2 || (rawOut.length >= 1 && (recentIntradayForTail.length || curPrice > 0))) {
+          const merged = mergeMultiArchiveWithRecentTail(rawOut, 'nerkhsanj');
+          if (merged.length >= 2) return { points: finalizeMultiDaySeries(merged), source: 'nerkhsanj', chartSource: 'nerkhsanj' };
         }
       }
     } catch {}

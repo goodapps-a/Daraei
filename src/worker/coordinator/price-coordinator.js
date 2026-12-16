@@ -9,7 +9,8 @@ import {
   HISTORY_BUNDLE_KEY,
   emptyHistoryBundle,
   normalizeHistoryBundleMeta,
-  getStorefrontHistoryTtlSec
+  getStorefrontHistoryTtlSec,
+  isPayloadResolutionCurrent
 } from '../../shared/history/index.js';
 import { nowS, json, IN_FLIGHT_WAIT_MS, isInFlightStateActive, waitForCoordinationState } from '../http.js';
 import { kvGet, hasPricesKv } from '../services/settings.js';
@@ -629,7 +630,12 @@ export class PriceCoordinator {
 
     // ۱. بررسی کش تازه‌سازی‌شدهٔ موجود در DO (جلوگیری از کار تکراری حتی بعد از خطا/انقضای کش دیگر Isolateها)
     const cachedEntry = await this._getHistoryCacheEntry(id, range);
-    if (cachedEntry?.payload?.points?.length >= 2 && Number(cachedEntry.at) > 0 && t - Number(cachedEntry.at) < ttlSec) {
+    if (
+      cachedEntry?.payload?.points?.length >= 2 &&
+      isPayloadResolutionCurrent(id, range, cachedEntry.payload) &&
+      Number(cachedEntry.at) > 0 &&
+      t - Number(cachedEntry.at) < ttlSec
+    ) {
       return { ok: true, cached: true, payload: cachedEntry.payload };
     }
 
@@ -641,7 +647,7 @@ export class PriceCoordinator {
         return { ...settled.result, coalesced: true };
       }
       const afterWait = await this._getHistoryCacheEntry(id, range);
-      if (afterWait?.payload?.points?.length >= 2) {
+      if (afterWait?.payload?.points?.length >= 2 && isPayloadResolutionCurrent(id, range, afterWait.payload)) {
         return { ok: true, cached: true, coalesced: true, payload: afterWait.payload };
       }
     } else if (existing && !isInFlightStateActive(existing)) {
@@ -652,16 +658,21 @@ export class PriceCoordinator {
     this.historyInFlight.set(cacheKey, jobState);
     try {
       const latestEntry = await this._getHistoryCacheEntry(id, range);
-      if (latestEntry?.payload?.points?.length >= 2 && Number(latestEntry.at) > 0 && t - Number(latestEntry.at) < ttlSec) {
+      if (
+        latestEntry?.payload?.points?.length >= 2 &&
+        isPayloadResolutionCurrent(id, range, latestEntry.payload) &&
+        Number(latestEntry.at) > 0 &&
+        t - Number(latestEntry.at) < ttlSec
+      ) {
         const hitOut = { ok: true, cached: true, payload: latestEntry.payload };
         jobState.result = hitOut;
         jobState.done = true;
         return hitOut;
       }
 
-      let prevValid = latestEntry?.payload?.points?.length >= 2
+      let prevValid = (latestEntry?.payload?.points?.length >= 2 && isPayloadResolutionCurrent(id, range, latestEntry.payload))
         ? latestEntry.payload
-        : (fallbackPayload?.points?.length >= 2 ? fallbackPayload : null);
+        : ((fallbackPayload?.points?.length >= 2 && isPayloadResolutionCurrent(id, range, fallbackPayload)) ? fallbackPayload : null);
 
       const failState = this.historyFailState.get(cacheKey);
       if (failState && t - failState.lastFailureAt < 30) {
@@ -731,7 +742,7 @@ export class PriceCoordinator {
       if (!prevValid) {
         try {
           const kvCached = await getSharedHistoryCacheKv(this.env, id, range);
-          if (kvCached?.payload?.points?.length >= 2) {
+          if (kvCached?.payload?.points?.length >= 2 && isPayloadResolutionCurrent(id, range, kvCached.payload)) {
             prevValid = kvCached.payload;
           }
         } catch {}

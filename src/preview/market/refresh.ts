@@ -26,8 +26,8 @@ export function recordDomesticTick(
   upsertDomesticIntradayTick(ctx.domesticIntradayTicks, id, ts, price, src, {
     minTs: 1500000000,
     retentionSec: 7 * 86400,
-    maxLen: 600,
-    trimTo: 600,
+    maxLen: 2500,
+    trimTo: 2400,
     pruneBeforeInsert: true
   });
 }

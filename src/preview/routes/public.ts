@@ -22,7 +22,8 @@ import {
   hasSufficientRangeCoverage,
   appendCompatibleUsdtLiveTail,
   resolveExchangeCryptoHistory,
-  getStorefrontHistoryTtlSec
+  getStorefrontHistoryTtlSec,
+  isPayloadResolutionCurrent
 } from '../../shared/history/index.js';
 import { SPARKS_SNAPSHOT_VERSION, normalizeSparksSnapshotMeta } from '../../shared/sparks/index.js';
 import { getClientIp, checkRateLimit } from '../middleware/security.ts';
@@ -279,7 +280,7 @@ export function registerPublicRoutes(app: express.Express, ctx: PreviewContext) 
     }
 
     const mem = ctx.historyMemCache.get(cacheKey);
-    if (mem && now - mem.at < ttlSec && mem.data?.points?.length >= 2) {
+    if (mem && now - mem.at < ttlSec && mem.data?.points?.length >= 2 && isPayloadResolutionCurrent(id, range, mem.data)) {
       return res.json(mem.data);
     }
 

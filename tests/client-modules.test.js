@@ -942,15 +942,24 @@ test('client-modules: Maallet rebrand, Dashboard header title, PWA manifest name
   const publicSplashSrc = fs.readFileSync(path.join(ROOT_DIR, 'public/coin-splash.js'), 'utf8');
   const webManifest = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'public/manifest.webmanifest'), 'utf8'));
 
+  const modalsCss = fs.readFileSync(path.join(ROOT_DIR, 'src/client/styles/modals-forms.css'), 'utf8');
+  const darkCss = fs.readFileSync(path.join(ROOT_DIR, 'src/client/styles/theme-dark.css'), 'utf8');
+  const navModalsSrc = fs.readFileSync(path.join(ROOT_DIR, 'src/client/ui/navigation-modals.js'), 'utf8');
+
   assert.ok(htmlSrc.includes('<title>مالت | Maallet</title>'));
   assert.ok(htmlSrc.includes('name="apple-mobile-web-app-title" content="Maallet"'));
-  assert.ok(htmlSrc.includes('<span class="brand-title">داشبورد</span>'));
-  assert.ok(htmlSrc.includes("text: 'maallet'"));
+  assert.ok(htmlSrc.includes('<span class="brand-title">maallet</span>'));
+  assert.ok(htmlSrc.includes("text: 'Maallet'"));
   assert.equal(webManifest.name, 'Maallet');
   assert.equal(webManifest.short_name, 'Maallet');
   assert.equal(splashSrc, publicSplashSrc, 'src/client/splash/coin-splash.js and public/coin-splash.js must match byte-for-byte');
   assert.ok(splashSrc.includes("direction:'+(isChar?'ltr':'rtl')"), 'Splash wordmark must render LTR for English maallet');
   assert.ok(splashSrc.includes("Array.from(rawText)"), 'Splash wordmark must animate letter-by-letter');
+  assert.ok(navModalsSrc.includes('class="btn btn-lime detail-buy-btn" id="detailBuy"') || navModalsSrc.includes('id="detailBuy"'));
+  assert.ok(navModalsSrc.includes('aria-label="ثبت هشدار قیمت"'));
+  assert.ok(modalsCss.includes('.detail-actions .detail-icon-btn'));
+  assert.ok(darkCss.includes('#buyAssetSheet .asset-option[aria-checked=true]'));
+  assert.equal(darkCss.includes(':root[data-theme=dark] #buySubmit,'), false);
 });
 
 

@@ -2,6 +2,10 @@
 import {
   CHART_RANGES,
   CHART_KLINE_CONFIG,
+  DOMESTIC_META,
+  NERKH,
+  DOMESTIC_EXTRA,
+  IRAN_MARKET_MAP,
   preservePricePrecision,
   isTehranMarketOpen,
   isPriceItemStale
@@ -127,6 +131,23 @@ export function resolveHistoryResolution(range, source, isDomestic, id = '') {
   if (range === '1Y') return '1d';
   if (range === '3Y') return '3d';
   return (CHART_KLINE_CONFIG[range] && CHART_KLINE_CONFIG[range][0]) || '5m';
+}
+
+export function isPayloadResolutionCurrent(id, range, payload) {
+  if (!payload || typeof payload !== 'object') return false;
+  const actual = String(payload.resolution || '').toLowerCase();
+  if (!actual) return false;
+  const assetId = String(id || payload.id || '').toLowerCase();
+  const isDom = Boolean(
+    payload.isDomestic ||
+    assetId === 'usdt' ||
+    DOMESTIC_META[assetId] ||
+    NERKH[assetId] ||
+    DOMESTIC_EXTRA[assetId] ||
+    IRAN_MARKET_MAP[assetId]
+  );
+  const expected = resolveHistoryResolution(range, payload.source || '', isDom, assetId);
+  return actual === expected;
 }
 
 export function resolveHistoryDataStatus({ range, source, isDomestic, liveItem, nowSec = Math.floor(Date.now() / 1000) }) {

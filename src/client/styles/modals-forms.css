@@ -275,6 +275,12 @@
     border-radius: 10px !important;
     padding: 0 8px !important;
   }
+  .modal:has(.detail-hero) .detail-actions .detail-icon-btn,
+  .modal:has(#detailChart) .detail-actions .detail-icon-btn {
+    width: 36px !important;
+    min-width: 36px !important;
+    padding: 0 !important;
+  }
 
   /* Mobile Modal: Buy V2 & Alert */
   .modal:has(#buyForm) {
@@ -396,11 +402,26 @@
 }
 .detail-actions {
   display: flex !important;
-  flex-wrap: wrap !important;
+  flex-wrap: nowrap !important;
+  align-items: center !important;
   gap: 8px !important;
 }
 .detail-actions .btn {
   min-height: 40px;
+}
+.detail-actions .detail-buy-btn {
+  flex: 1 1 auto !important;
+  min-width: 0 !important;
+}
+.detail-actions .detail-icon-btn {
+  flex: none !important;
+  width: 42px !important;
+  min-width: 42px !important;
+  height: 40px;
+  padding: 0 !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
 }
 #detailWatch.detail-watch-active {
   background: rgba(245, 158, 11, 0.14) !important;
@@ -520,7 +541,7 @@
   background: var(--paper);
 }
 :root[data-theme=dark] .buy-card.is-active {
-  border-color: rgba(16, 185, 129, 0.48);
+  border-color: rgba(255, 255, 255, 0.48);
   background: #10151e;
 }
 .buy-card-label {
@@ -562,6 +583,9 @@
   text-align: right !important;
   caret-color: var(--primary);
 }
+:root[data-theme=dark] .buy-big-input {
+  caret-color: #ffffff;
+}
 .buy-big-input::placeholder {
   color: var(--muted);
   opacity: 0.72;
@@ -588,6 +612,10 @@
 .buy-asset-btn:hover:not(.is-locked) {
   border-color: var(--primary);
   background: var(--greenbg);
+}
+:root[data-theme=dark] .buy-asset-btn:hover:not(.is-locked) {
+  border-color: rgba(255, 255, 255, 0.42);
+  background: rgba(255, 255, 255, 0.08);
 }
 .buy-asset-btn:active:not(.is-locked) {
   transform: scale(0.97);
@@ -643,6 +671,9 @@
 .buy-date-card:hover {
   border-color: var(--primary);
 }
+:root[data-theme=dark] .buy-date-card:hover {
+  border-color: rgba(255, 255, 255, 0.42);
+}
 .buy-date-main {
   display: flex;
   flex-direction: column;
@@ -693,6 +724,10 @@
 .buy-unit-btn:hover {
   border-color: var(--primary);
   background: var(--greenbg);
+}
+:root[data-theme=dark] .buy-unit-btn:hover {
+  border-color: rgba(255, 255, 255, 0.42);
+  background: rgba(255, 255, 255, 0.1);
 }
 .buy-price-hint {
   font-size: 11px;
@@ -761,9 +796,9 @@
   transition: opacity 0.14s ease, transform 0.12s ease, background-color 0.14s ease;
 }
 :root[data-theme=dark] .buy-use-current-btn {
-  background: rgba(16, 185, 129, 0.16);
-  color: #34d399;
-  border-color: rgba(52, 211, 153, 0.36);
+  background: #ffffff;
+  color: #0b0d11;
+  border-color: #ffffff;
 }
 .buy-use-current-btn:hover:not(:disabled) {
   opacity: 0.92;
@@ -821,6 +856,10 @@
   color: var(--ink);
   border-color: var(--primary);
 }
+:root[data-theme=dark] .buy-fee-toggle:hover {
+  color: #ffffff;
+  border-color: rgba(255, 255, 255, 0.45);
+}
 .buy-fee-row {
   display: flex;
   align-items: center;
@@ -837,6 +876,9 @@
 }
 .buy-fee-row.is-active {
   border-color: var(--primary);
+}
+:root[data-theme=dark] .buy-fee-row.is-active {
+  border-color: rgba(255, 255, 255, 0.45);
 }
 .buy-fee-row[hidden] {
   display: none !important;
@@ -860,6 +902,9 @@
   font-variant-numeric: tabular-nums;
   padding: 0 !important;
   height: 26px !important;
+}
+:root[data-theme=dark] .buy-fee-input {
+  caret-color: #ffffff;
 }
 
 .buy-submit-wrap {
@@ -888,12 +933,15 @@
   border-color: #0f2744;
 }
 :root[data-theme=dark] .buy-save-btn {
-  background: #10b981;
-  color: #ffffff;
-  border-color: rgba(52, 211, 153, 0.4);
-  opacity: 0.48;
+  background: #ffffff;
+  color: #0b0d11;
+  border-color: #ffffff;
+  opacity: 0.45;
 }
 :root[data-theme=dark] .buy-save-btn.is-ready {
+  background: #ffffff;
+  color: #0b0d11;
+  border-color: #ffffff;
   opacity: 1;
 }
 .buy-save-btn:active {
@@ -1036,6 +1084,10 @@
   background: var(--greenbg);
   color: var(--primary);
 }
+:root[data-theme=dark] .jalali-cal-arrow:hover {
+  background: rgba(255, 255, 255, 0.1);
+  color: #ffffff;
+}
 .jalali-cal-ym {
   display: flex;
   align-items: center;
@@ -1101,6 +1153,10 @@
   background: var(--greenbg);
   color: var(--primary);
 }
+:root[data-theme=dark] .jalali-cal-day:hover {
+  background: rgba(255, 255, 255, 0.1);
+  color: #ffffff;
+}
 .jalali-cal-day:active {
   transform: scale(0.93);
 }
@@ -1112,6 +1168,10 @@
   color: var(--primary);
   font-weight: 900;
 }
+:root[data-theme=dark] .jalali-cal-day.is-today {
+  border-color: rgba(255, 255, 255, 0.68);
+  color: #ffffff;
+}
 .jalali-cal-day.is-selected {
   background: #0f2744;
   color: #ffffff;
@@ -1119,9 +1179,9 @@
   font-weight: 900;
 }
 :root[data-theme=dark] .jalali-cal-day.is-selected {
-  background: #10b981;
-  color: #ffffff;
-  border-color: #10b981;
+  background: #ffffff;
+  color: #0b0d11;
+  border-color: #ffffff;
 }
 .jalali-cal-foot {
   margin-top: auto;
@@ -1144,6 +1204,15 @@
 .buy-sheet-pill:hover {
   border-color: var(--primary);
   color: var(--primary);
+}
+:root[data-theme=dark] .buy-sheet-pill:hover {
+  border-color: rgba(255, 255, 255, 0.45);
+  color: #ffffff;
+}
+:root[data-theme=dark] .modal:has(#buyForm) input:focus,
+:root[data-theme=dark] .modal:has(#buyForm) select:focus {
+  outline-color: rgba(255, 255, 255, 0.45);
+  border-color: rgba(255, 255, 255, 0.45) !important;
 }
 
 @media (max-width: 520px) {

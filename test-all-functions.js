@@ -5052,7 +5052,7 @@ test('Scenario 3: Watchlist is unified with dashboard featured list — adding/r
   const watchBtn = client1.root.querySelector('#detailWatch');
   assert.ok(watchBtn, 'Asset detail modal must contain #detailWatch button');
   assert.equal(watchBtn.getAttribute('aria-pressed'), 'false');
-  assert.ok(watchBtn.innerHTML.includes('افزودن به واچ‌لیست'));
+  assert.ok(watchBtn.innerHTML.includes('<svg') && watchBtn.getAttribute('aria-label') === 'افزودن به واچ‌لیست');
 
   // Click Add to Watchlist -> must add directly into state.featured + state.watch + #featuredGrid on dashboard!
   watchBtn.click();
@@ -5060,7 +5060,7 @@ test('Scenario 3: Watchlist is unified with dashboard featured list — adding/r
   assert.deepEqual(client1.get().state.watch, client1.get().state.featured, 'state.watch must stay unified with state.featured');
   assert.equal(watchBtn.getAttribute('aria-pressed'), 'true', 'Button state must update live without reload');
   assert.equal(watchBtn.classList.contains('detail-watch-active'), true);
-  assert.ok(watchBtn.innerHTML.includes('حذف از واچ‌لیست'));
+  assert.ok(watchBtn.innerHTML.includes('<svg') && watchBtn.getAttribute('aria-label') === 'حذف از واچ‌لیست');
   assert.ok(client1.featuredGrid.innerHTML.includes('data-detail="sol"'), 'Dashboard #featuredGrid must render SOL immediately');
 
   // Open management modal ("مدیریت واچ‌لیست") and verify SOL is checked there too
@@ -5080,12 +5080,12 @@ test('Scenario 3: Watchlist is unified with dashboard featured list — adding/r
   client2.ctx.detail('sol');
   const watchBtn2 = client2.root.querySelector('#detailWatch');
   assert.equal(watchBtn2.getAttribute('aria-pressed'), 'true');
-  assert.ok(watchBtn2.innerHTML.includes('حذف از واچ‌لیست'));
+  assert.ok(watchBtn2.innerHTML.includes('<svg') && watchBtn2.getAttribute('aria-label') === 'حذف از واچ‌لیست');
   watchBtn2.click();
   assert.equal(client2.get().state.featured.includes('sol'), false);
   assert.equal(client2.get().state.watch.includes('sol'), false);
   assert.equal(watchBtn2.getAttribute('aria-pressed'), 'false');
-  assert.ok(watchBtn2.innerHTML.includes('افزودن به واچ‌لیست'));
+  assert.ok(watchBtn2.innerHTML.includes('<svg') && watchBtn2.getAttribute('aria-label') === 'افزودن به واچ‌لیست');
   assert.equal(client2.featuredGrid.innerHTML.includes('data-detail="sol"'), false);
 });
 
