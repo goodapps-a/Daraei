@@ -2019,23 +2019,23 @@ test('worker-modules: Stage 3 preserves legacy WITHOUT ROWID / pre-src raw data,
 
     const res1M = await history(histEnv, new URL('https://darayi.example/api/history?id=usd&range=1M'));
     const body1M = await res1M.json();
-    assert.ok(body1M.points.length >= 6, `1M fallback must recover daily-resampled hourly D1 summaries after raw >7d cleanup, got ${body1M.points.length}`);
+    assert.ok(body1M.points.length >= 6, `1M fallback must recover 8h-resampled hourly D1 summaries after raw >7d cleanup, got ${body1M.points.length}`);
     assert.equal(body1M.source, 'd1_hourly');
-    assert.equal(body1M.resolution, '1d');
+    assert.equal(body1M.resolution, '8h');
     assert.equal(body1M.dataStatus, 'archived');
 
     const res1Y = await history(histEnv, new URL('https://darayi.example/api/history?id=usd&range=1Y'));
     const body1Y = await res1Y.json();
-    assert.ok(body1Y.points.length >= 4, `1Y fallback must recover weekly-resampled permanent daily D1 summaries, got ${body1Y.points.length}`);
+    assert.ok(body1Y.points.length >= 4, `1Y fallback must recover daily permanent D1 summaries, got ${body1Y.points.length}`);
     assert.equal(body1Y.source, 'd1_daily');
-    assert.equal(body1Y.resolution, '1w');
+    assert.equal(body1Y.resolution, '1d');
     assert.equal(body1Y.points[0][1], 79500, '250-day-old permanent daily point must appear in 1Y fallback');
 
     const res3Y = await history(histEnv, new URL('https://darayi.example/api/history?id=usd&range=3Y'));
     const body3Y = await res3Y.json();
-    assert.ok(body3Y.points.length >= 2, `3Y fallback must recover monthly-resampled permanent daily D1 summaries, got ${body3Y.points.length}`);
+    assert.ok(body3Y.points.length >= 2, `3Y fallback must recover 3d-resampled permanent daily D1 summaries, got ${body3Y.points.length}`);
     assert.equal(body3Y.source, 'd1_daily');
-    assert.equal(body3Y.resolution, '1mo');
+    assert.equal(body3Y.resolution, '3d');
 
     // Stage 2 sparklines compatibility: build once then verify steady-state keeps 0 D1 SELECTs / 0 Rows Read
     const itemsLive = { usd: { price: 92000, src: 'nerkhara', t: now, sourceTimestamp: now } };
@@ -2465,12 +2465,13 @@ test('worker-modules (Stage 4 Part A): Cron precomputes USD (3-tier D1) & USDT b
         assert.ok(storedBundle.assets[aid]?.[r]?.data?.points?.length >= 2, `Missing precomputed ${aid}:${r}`);
       }
     }
-    assert.equal(storedBundle.assets.usd['3Y'].data.resolution, '1mo');
-    assert.equal(storedBundle.assets.usdt['3D'].data.resolution, '4h');
-    assert.equal(storedBundle.assets.usdt['1W'].data.resolution, '6h');
-    assert.equal(storedBundle.assets.usdt['1M'].data.resolution, '1d');
-    assert.equal(storedBundle.assets.usdt['1Y'].data.resolution, '1w');
-    assert.equal(storedBundle.assets.usdt['3Y'].data.resolution, '1mo');
+    assert.equal(storedBundle.assets.usd['3D'].data.resolution, '1h');
+    assert.equal(storedBundle.assets.usd['3Y'].data.resolution, '3d');
+    assert.equal(storedBundle.assets.usdt['3D'].data.resolution, '1h');
+    assert.equal(storedBundle.assets.usdt['1W'].data.resolution, '4h');
+    assert.equal(storedBundle.assets.usdt['1M'].data.resolution, '8h');
+    assert.equal(storedBundle.assets.usdt['1Y'].data.resolution, '1d');
+    assert.equal(storedBundle.assets.usdt['3Y'].data.resolution, '3d');
     assert.equal(storedBundle.assets.usd['1Y'].data.source, 'd1_daily');
     assert.equal(storedBundle.assets.usd['1M'].data.source, 'd1_hourly');
     assert.equal(storedBundle.assets.usd['1D'].data.points.some((p) => p[1] === 99999), false);
@@ -3334,9 +3335,11 @@ test('worker-modules (Fix B follow-up): static unchanged data does not rewrite K
       }), { status: 200, headers: { 'content-type': 'application/json' } });
     }
     if (u.startsWith('https://api.wallex.ir/v1/udf/history?')) {
+      const res = new URL(u).searchParams.get('resolution') || '1';
+      const step = res === '60' ? 3600 : res === '1D' ? 86400 : 300;
       return new Response(JSON.stringify({
         s: 'ok',
-        t: [srcSec - 1200, srcSec - 900, srcSec - 300],
+        t: [srcSec - 3 * step, srcSec - 2 * step, srcSec - step],
         c: [liveUsdt - 40, liveUsdt - 20, liveUsdt]
       }), { status: 200, headers: { 'content-type': 'application/json' } });
     }
@@ -5430,7 +5433,7 @@ test('worker-modules (Android Google OAuth): success, cancel, callback errors, e
       appCbDeniedHtml.includes(`intent://darayi.example/auth/app-callback?error=denied#Intent;scheme=https;package=${pkg};end`),
       'Error callback page must render older-Android-compatible Return to App intent button'
     );
-    assert.ok(appCbDeniedHtml.includes('بازگشت به اپلیکیشن دارایی من'));
+    assert.ok(appCbDeniedHtml.includes('بازگشت به اپلیکیشن مالت'));
 
     // 3. Callback errors: expired Android state routes to /auth/app-callback?error=state (NOT Web /?auth_error=invalid), token failure, invalid 400 & XSS all render safe Return to App button
     const expiredAndroidState = await createSignedOAuthState(env.AUTH_SECRET, 'android', 60, Math.floor(Date.now() / 1000) - 120);

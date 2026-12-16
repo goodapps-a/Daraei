@@ -144,7 +144,7 @@ export async function registerStart(req, env) {
         env,
         email,
         'کد تأیید ثبت‌نام',
-        'برای تکمیل ثبت‌نام در دارایی من این کد را وارد کن.',
+        'برای تکمیل ثبت‌نام در مالت این کد را وارد کن.',
         await issueCode(env, email, 'register', { name, hash: await hashPassword(b.password, env) })
       );
     } catch (e) {
@@ -229,7 +229,7 @@ export async function login(req, env, url) {
         adminId = rand(12);
       }
     }
-    let adminName = u?.name || (email === primaryAdm ? 'مدیر کل دارایی' : email.split('@')[0]);
+    let adminName = u?.name || (email === primaryAdm ? 'مدیر کل مالت' : email.split('@')[0]);
     try {
       const passHash = await hashPassword(configuredAdminPass, env);
       await env.DB
@@ -275,7 +275,7 @@ export async function login(req, env, url) {
   const userObj = {
     id: uid,
     email: u.email || email,
-    name: u.name || (admStatus.isPrimaryAdmin ? 'مدیر کل دارایی' : email.split('@')[0]),
+    name: u.name || (admStatus.isPrimaryAdmin ? 'مدیر کل مالت' : email.split('@')[0]),
     isAdmin: admStatus.isAdmin,
     isPrimaryAdmin: admStatus.isPrimaryAdmin,
     adminTier: admStatus.adminTier,
@@ -325,7 +325,7 @@ export async function claimPrimaryAdmin(req, env, url) {
     const rootOwner = await env.DB.prepare("SELECT email FROM users WHERE id='admin_root' LIMIT 1").first();
     adminId = !rootOwner || cleanEmail(rootOwner.email) === email ? 'admin_root' : rand(12);
   }
-  const adminName = rawName || existingUser?.name || 'مدیر کل دارایی';
+  const adminName = rawName || existingUser?.name || 'مدیر کل مالت';
   const passHash = await hashPassword(password, env);
   const tNow = nowS();
 

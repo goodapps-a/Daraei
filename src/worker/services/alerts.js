@@ -95,7 +95,7 @@ export async function checkAlerts(env, items) {
         text: `${name} به ${dir} ${fa(a.price)} ${unit} رسید. قیمت فعلی: ${fa(cur.price)} ${unit}.`,
         html: mailShell(
           `هشدار قیمت ${name}`,
-          `<p style="color:#444;line-height:1.9">${esc(name)} <b>${dir} ${fa(a.price)} ${unit}</b> رسید.</p><p style="font-size:22px;font-weight:800;color:#17231e;margin:6px 0">${fa(cur.price)} <span style="font-size:13px">${unit}</span></p><p style="font-size:12px;color:#8a8f88">این هشدار فقط یک بار ارسال می‌شود. برای فعال‌سازی دوباره، آن را در برنامه ویرایش کن.</p>${mailBtn(env.APP_URL || '#', 'باز کردن دارایی من')}`
+          `<p style="color:#444;line-height:1.9">${esc(name)} <b>${dir} ${fa(a.price)} ${unit}</b> رسید.</p><p style="font-size:22px;font-weight:800;color:#17231e;margin:6px 0">${fa(cur.price)} <span style="font-size:13px">${unit}</span></p><p style="font-size:12px;color:#8a8f88">این هشدار فقط یک بار ارسال می‌شود. برای فعال‌سازی دوباره، آن را در برنامه ویرایش کن.</p>${mailBtn(env.APP_URL || '#', 'باز کردن مالت')}`
         ),
         isAlert: true
       });

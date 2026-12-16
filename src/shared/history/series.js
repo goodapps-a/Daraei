@@ -41,26 +41,38 @@ export function computeRangeChangePct(points) {
 }
 
 export const HISTORY_RESAMPLE_BUCKET_SEC = {
-  '3D': 14400,
-  '1W': 21600,
-  '1M': 86400,
-  '1Y': 604800,
-  '3Y': 2592000
+  '1D': 3600,
+  '3D': 3600,
+  '1W': 14400,
+  '1M': 28800,
+  '1Y': 86400,
+  '3Y': 259200
 };
 
 export const HISTORY_RESAMPLE_TARGET_POINTS = {
-  '3D': 18,
-  '1W': 28,
-  '1M': 30,
-  '1Y': 52,
-  '3Y': 36
+  '1D': 24,
+  '3D': 72,
+  '1W': 42,
+  '1M': 90,
+  '1Y': 365,
+  '3Y': 365
 };
 
-export function resampleHistoryPointsForRange(points, range) {
+export function resampleHistoryPointsForRange(points, range, opts = {}) {
   if (!Array.isArray(points) || points.length < 3) return Array.isArray(points) ? points : [];
-  if (range !== '3D' && range !== '1W' && range !== '1M' && range !== '1Y' && range !== '3Y') {
+  const allow1D = Boolean(opts && opts.include1D);
+  if (
+    !(allow1D && range === '1D') &&
+    range !== '3D' &&
+    range !== '1W' &&
+    range !== '1M' &&
+    range !== '1Y' &&
+    range !== '3Y'
+  ) {
     return points;
   }
+  const step = HISTORY_RESAMPLE_BUCKET_SEC[range];
+  if (!step) return points;
   const buckets = new Map();
   for (let i = 0; i < points.length; i++) {
     const pt = points[i];
@@ -68,14 +80,7 @@ export function resampleHistoryPointsForRange(points, range) {
     const ts = Number(pt[0]);
     const val = Number(pt[1]);
     if (!Number.isFinite(ts) || !(val > 0)) continue;
-    let key;
-    if (range === '3Y') {
-      const d = new Date(ts * 1000);
-      key = d.getUTCFullYear() * 12 + d.getUTCMonth();
-    } else {
-      const step = HISTORY_RESAMPLE_BUCKET_SEC[range];
-      key = Math.floor(ts / step);
-    }
+    const key = Math.floor(ts / step);
     const prev = buckets.get(key);
     if (!prev || ts >= prev[0]) {
       buckets.set(key, [ts, val]);
@@ -88,11 +93,11 @@ export function resampleHistoryPointsForRange(points, range) {
 export const MIN_HISTORY_RANGE_SPAN_SEC = {
   '1H': 0,
   '1D': 0,
-  '3D': 129600,    // >= 1.5 روز
-  '1W': 302400,    // >= 3.5 روز
-  '1M': 864000,    // >= 10 روز
-  '1Y': 5184000,   // >= 60 روز (حدود ۲ ماه)
-  '3Y': 34560000   // >= 400 روز (بیش از ۱ سال واقعی)
+  '3D': 21600,    // >= ۶ ساعت واقعی (پوشش تاریخچه جزئی با برچسب نبود تاریخچه)
+  '1W': 86400,    // >= ۱ روز واقعی
+  '1M': 172800,   // >= ۲ روز واقعی
+  '1Y': 604800,   // >= ۷ روز واقعی
+  '3Y': 604800    // >= ۷ روز واقعی
 };
 
 export function hasSufficientRangeCoverage(points, range) {
@@ -105,25 +110,22 @@ export function hasSufficientRangeCoverage(points, range) {
   return (lastTs - firstTs) >= minSpan;
 }
 
-export function resolveHistoryResolution(range, source, isDomestic) {
+export function resolveHistoryResolution(range, source, isDomestic, id = '') {
   const src = String(source || '').toLowerCase();
-  if (src === 'wallex' || src === 'wallex_cache') {
-    return { '1H': '1m', '1D': '15m', '3D': '4h', '1W': '6h', '1M': '1d', '1Y': '1w', '3Y': '1mo' }[range] || '15m';
+  const assetId = String(id || '').toLowerCase();
+  if (range === '1H') {
+    const nonCrypto = Boolean(isDomestic || assetId === 'usdt' || src === 'wallex' || src === 'wallex_cache' || src === 'd1_intraday');
+    return nonCrypto ? '5m' : '1m';
   }
-  if (src === 'd1_intraday') return '5m';
-  if (src === 'd1_hourly') {
-    return { '3D': '4h', '1W': '6h', '1M': '1d', '1Y': '1w', '3Y': '1mo' }[range] || '1h';
+  if (range === '1D') {
+    const nonCrypto = Boolean(isDomestic || assetId === 'usdt' || src === 'wallex' || src === 'wallex_cache' || src === 'd1_intraday');
+    return nonCrypto ? '1h' : '5m';
   }
-  if (src === 'd1_daily' || src === 'archive' || src === 'iran_market' || src === 'nerkhara' || src === 'nerkhsanj') {
-    if (range === '1Y') return '1w';
-    if (range === '3Y') return '1mo';
-    return '1d';
-  }
-  if (src === 'server-sparks-snapshot' || src === 'rolling') return isDomestic ? '5m' : '30m';
-  if (isDomestic) {
-    return { '1H': '5m', '1D': '5m', '3D': '4h', '1W': '6h', '1M': '1d', '1Y': '1w', '3Y': '1mo' }[range] || '1d';
-  }
-  if (range === '1D') return '30m';
+  if (range === '3D') return '1h';
+  if (range === '1W') return '4h';
+  if (range === '1M') return '8h';
+  if (range === '1Y') return '1d';
+  if (range === '3Y') return '3d';
   return (CHART_KLINE_CONFIG[range] && CHART_KLINE_CONFIG[range][0]) || '5m';
 }
 
@@ -167,7 +169,7 @@ export function buildHistoryMetadata({ id, range, source, chartSource = /** @typ
   const lastDataAt = candidates.length ? Math.max(...candidates) : null;
   const resolvedChartSource = normalizeHistorySourceTag(chartSource) || normalizeHistorySourceTag(source) || null;
   const priceSource = resolvedChartSource || ((liveItem && (liveItem.src || liveItem.source)) ? (liveItem.src || liveItem.source) : (source || null));
-  const resolution = resolveHistoryResolution(range, source, isDomestic);
+  const resolution = resolveHistoryResolution(range, source, isDomestic, id);
   const dataStatus = resolveHistoryDataStatus({ range, source, isDomestic, liveItem, nowSec });
   return {
     source: source || null,
@@ -457,9 +459,9 @@ export function validateHistoryPoints(rawPoints, range, now, isDomestic, refPric
   const cryptoBucketLead = isIntraday
     ? 300
     : range === '1Y'
-      ? 7 * 86400
+      ? 2 * 86400
       : range === '3Y'
-        ? 32 * 86400
+        ? 4 * 86400
         : 86400;
   const minTs = isDomestic ? (now - span) : (now - span - cryptoBucketLead);
   const maxTs = now + (isIntraday ? 60 : 3600);

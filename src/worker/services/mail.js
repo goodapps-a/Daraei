@@ -16,7 +16,7 @@ export async function consumeDailyEmailQuota(env, isAlert = false) {
 
 export async function sendMail(env, { to, subject, html, text, deliveryId, isAlert = false }) {
   await consumeDailyEmailQuota(env, isAlert);
-  const fromAddress = env.MAIL_FROM || 'دارایی من <onboarding@resend.dev>';
+  const fromAddress = env.MAIL_FROM || 'مالت <onboarding@resend.dev>';
   if (env.MAIL_WEBHOOK_URL && env.MAIL_WEBHOOK_SECRET) {
     if (!isSafePublicUrl(env.MAIL_WEBHOOK_URL)) throw new Error('unsafe_webhook_url');
     const r = await fetch(env.MAIL_WEBHOOK_URL, {
@@ -56,7 +56,7 @@ export async function sendMail(env, { to, subject, html, text, deliveryId, isAle
 }
 
 export const mailShell = (title, body) =>
-  `<!doctype html><html lang="fa" dir="rtl"><body style="margin:0;background:#f5f5f0;font-family:Tahoma,Arial,sans-serif"><div style="max-width:480px;margin:0 auto;padding:24px"><div style="background:#fff;border-radius:18px;padding:24px;border:1px solid #e4e4dc"><div style="font-size:13px;color:#7357ff;font-weight:700">دارایی من</div><h1 style="font-size:19px;margin:8px 0 14px;color:#17231e">${esc(title)}</h1>${body}</div><p style="font-size:11px;color:#8a8f88;text-align:center">اگر این ایمیل را تو درخواست نکرده‌ای، نادیده‌اش بگیر.</p></div></body></html>`;
+  `<!doctype html><html lang="fa" dir="rtl"><body style="margin:0;background:#f5f5f0;font-family:Tahoma,Arial,sans-serif"><div style="max-width:480px;margin:0 auto;padding:24px"><div style="background:#fff;border-radius:18px;padding:24px;border:1px solid #e4e4dc"><div style="font-size:13px;color:#7357ff;font-weight:700">مالت</div><h1 style="font-size:19px;margin:8px 0 14px;color:#17231e">${esc(title)}</h1>${body}</div><p style="font-size:11px;color:#8a8f88;text-align:center">اگر این ایمیل را تو درخواست نکرده‌ای، نادیده‌اش بگیر.</p></div></body></html>`;
 
 export const mailBtn = (href, label) =>
   `<p style="margin:20px 0"><a href="${esc(href)}" style="background:#d7ff61;color:#17231e;text-decoration:none;font-weight:700;padding:12px 20px;border-radius:12px;display:inline-block">${esc(label)}</a></p>`;

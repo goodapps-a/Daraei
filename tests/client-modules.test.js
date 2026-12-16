@@ -801,7 +801,7 @@ test('client-modules (Storefront Parity): loadChart opens 1D and holiday 1W char
   assert.deepEqual(lastPaintedPts, lastSparkPts, 'Opened holiday fallback chart points MUST match mini sparkline 100%');
 });
 
-test('client-modules: shorter chart loading label, 3Y range button, and updated resolution labels (4h/6h/1d/1w/1mo)', async () => {
+test('client-modules: shorter chart loading label, 3Y range button, and unified resolution labels (1D=5m/1h, 3D=1h, 1W=4h, 1M=8h, 1Y=1d, 3Y=3d)', async () => {
   const vm = await import('node:vm');
   const historySrc = fs.readFileSync(path.join(ROOT_DIR, 'src/client/charts/history.js'), 'utf8');
   const modalSrc = fs.readFileSync(path.join(ROOT_DIR, 'src/client/ui/navigation-modals.js'), 'utf8');
@@ -820,12 +820,15 @@ test('client-modules: shorter chart loading label, 3Y range button, and updated 
   vm.createContext(ctx);
   vm.runInContext(historySrc, ctx);
 
-  assert.equal(ctx.formatChartResolutionLabel('4h', '3D', false), '۴ ساعته');
-  assert.equal(ctx.formatChartResolutionLabel('6h', '1W', false), '۶ ساعته');
-  assert.equal(ctx.formatChartResolutionLabel('1d', '1M', false), 'روزانه');
-  assert.equal(ctx.formatChartResolutionLabel('1w', '1Y', false), 'هفتگی');
-  assert.equal(ctx.formatChartResolutionLabel('1mo', '3Y', false), 'ماهانه');
-  assert.equal(ctx.formatChartResolutionLabel('', '3Y', true), 'ماهانه');
+  assert.equal(ctx.formatChartResolutionLabel('5m', '1D', false, 'btc'), '۵ دقیقه‌ای');
+  assert.equal(ctx.formatChartResolutionLabel('1h', '1D', true, 'usd'), '۱ ساعته');
+  assert.equal(ctx.formatChartResolutionLabel('', '1D', false, 'usdt'), '۱ ساعته');
+  assert.equal(ctx.formatChartResolutionLabel('1h', '3D', false, 'btc'), '۱ ساعته');
+  assert.equal(ctx.formatChartResolutionLabel('4h', '1W', false, 'btc'), '۴ ساعته');
+  assert.equal(ctx.formatChartResolutionLabel('8h', '1M', false, 'btc'), '۸ ساعته');
+  assert.equal(ctx.formatChartResolutionLabel('1d', '1Y', false, 'btc'), 'روزانه');
+  assert.equal(ctx.formatChartResolutionLabel('3d', '3Y', false, 'btc'), '۳ روزه');
+  assert.equal(ctx.formatChartResolutionLabel('', '3Y', true, 'usd'), '۳ روزه');
   assert.equal(ctx.getClientHistoryTtlMs('3Y'), 43200000);
 });
 
@@ -899,5 +902,56 @@ test('client-modules: compact buyForm uses native decimal inputs, site palette, 
     assert.ok(cssSrc.includes(cls), `modals-forms.css must define ${cls}`);
   }
 });
+
+test('client-modules: missing left history draws flat dashed line, Arabic/Persian unavailable label, and keeps left gap non-scrubbable', async () => {
+  const vm = await import('node:vm');
+  const engineSrc = fs.readFileSync(path.join(ROOT_DIR, 'src/client/charts/engine.js'), 'utf8');
+  let seq = 0;
+  const ctx = {
+    uid: () => `m${++seq}`,
+    asset: (id) => ({ id, cat: 'currency', currency: 'IRT', source: 'nerkhara' }),
+    isClientTehranMarketOpen: () => true,
+    isStale: () => false,
+    Map, Set, Math, Date, Number, String, Boolean, Object, Array
+  };
+  vm.createContext(ctx);
+  vm.runInContext(engineSrc, ctx);
+
+  const endTs = 1790000000;
+  const startTs = endTs - 259200; // 3D window
+  // Real points only exist for the most recent 24h (left 2 days missing)
+  const partialPts = [
+    [endTs - 86400, 91000],
+    [endTs - 43200, 91500],
+    [endTs, 92000]
+  ];
+  const info = ctx.getMissingLeftHistoryInfo(partialPts, { range: '3D', isDomestic: true, rangeStartTs: startTs, rangeEndTs: endTs });
+  assert.equal(info.hasMissingLeft, true, '3D series starting 2 days late must detect missing left history');
+  const geom = ctx.chartGeometry(partialPts, { t0Override: info.rangeStartTs, t1Override: info.rangeEndTs });
+  assert.ok(geom[0][0] > 400, `Earliest real point X (${geom[0][0]}) must sit on right third of canvas when left 2/3 is missing`);
+  const svg = ctx.chartSVG(partialPts, '#16865b', true, false, '3D', true, null, { rangeStartTs: startTs, rangeEndTs: endTs });
+  assert.ok(svg.includes('class="chart-missing-history-line"'), 'SVG must render flat dashed missing-history line');
+  assert.ok(svg.includes(`x1="8" y1="${geom[0][1]}" x2="${geom[0][0]}" y2="${geom[0][1]}"`), 'Missing line must connect left edge horizontally at earliest real price Y');
+  assert.ok(engineSrc.includes('تاریخچه موجود نیست'), 'engine.js must render تاریخچه موجود نیست indicator');
+  assert.ok(engineSrc.includes('if (missingInfo.hasMissingLeft && rawX < minX - 4)'), 'Scrubbing into missing left zone must hide tooltip and crosshair');
+});
+
+test('client-modules: Maallet rebrand, Dashboard header title, PWA manifest name, and LTR letter-by-letter splash', () => {
+  const htmlSrc = fs.readFileSync(path.join(ROOT_DIR, 'src/index.html'), 'utf8');
+  const splashSrc = fs.readFileSync(path.join(ROOT_DIR, 'src/client/splash/coin-splash.js'), 'utf8');
+  const publicSplashSrc = fs.readFileSync(path.join(ROOT_DIR, 'public/coin-splash.js'), 'utf8');
+  const webManifest = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'public/manifest.webmanifest'), 'utf8'));
+
+  assert.ok(htmlSrc.includes('<title>مالت | Maallet</title>'));
+  assert.ok(htmlSrc.includes('name="apple-mobile-web-app-title" content="Maallet"'));
+  assert.ok(htmlSrc.includes('<span class="brand-title">داشبورد</span>'));
+  assert.ok(htmlSrc.includes("text: 'maallet'"));
+  assert.equal(webManifest.name, 'Maallet');
+  assert.equal(webManifest.short_name, 'Maallet');
+  assert.equal(splashSrc, publicSplashSrc, 'src/client/splash/coin-splash.js and public/coin-splash.js must match byte-for-byte');
+  assert.ok(splashSrc.includes("direction:'+(isChar?'ltr':'rtl')"), 'Splash wordmark must render LTR for English maallet');
+  assert.ok(splashSrc.includes("Array.from(rawText)"), 'Splash wordmark must animate letter-by-letter');
+});
+
 
 

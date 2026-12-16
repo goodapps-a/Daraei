@@ -59,10 +59,12 @@ export function createExchangeSources({
         });
       },
       async klines(pair, iv, lim) {
-        const effIv = iv === '1mo' ? '1w' : iv;
-        const effLim = iv === '1mo' ? Math.min(Math.max(lim * 5, 160), 200) : lim;
-        const sec = { '1m': 60, '5m': 300, '15m': 900, '30m': 1800, '1h': 3600, '4h': 14400, '6h': 21600, '1d': 86400, '1w': 604800 }[effIv] || 300;
-        const type = { '1m': '1min', '5m': '5min', '15m': '15min', '30m': '30min', '1h': '1hour', '4h': '4hour', '6h': '6hour', '1d': '1day', '1w': '1week' }[effIv] || '5min';
+        const effIv = iv === '1mo' ? '1w' : (iv === '3d' ? '1d' : iv);
+        const effLim = iv === '1mo'
+          ? Math.min(Math.max(lim * 5, 160), 200)
+          : (iv === '3d' ? Math.min(lim * 3, 1500) : lim);
+        const sec = { '1m': 60, '5m': 300, '15m': 900, '30m': 1800, '1h': 3600, '4h': 14400, '6h': 21600, '8h': 28800, '1d': 86400, '1w': 604800 }[effIv] || 300;
+        const type = { '1m': '1min', '5m': '5min', '15m': '15min', '30m': '30min', '1h': '1hour', '4h': '4hour', '6h': '6hour', '8h': '8hour', '1d': '1day', '1w': '1week' }[effIv] || '5min';
         const end = nowSec();
         const j = await fetcher(`https://api.kucoin.com/api/v1/market/candles?type=${type}&symbol=${encodeURIComponent(pair)}&startAt=${end - sec * effLim}&endAt=${end}`, kucoinKlineT);
         return (j.data || []).map((c) => [normalizeCandleOpenTimeSec(c[0]), +c[2]]);
@@ -82,22 +84,27 @@ export function createExchangeSources({
         }));
       },
       async klines(pair, iv, lim) {
-        const bar = { '1m': '1m', '5m': '5m', '15m': '15m', '30m': '30m', '1h': '1H', '4h': '4H', '6h': '6H', '1d': '1D', '1w': '1W', '1mo': '1M' }[iv] || '5m';
-        const firstLimit = Math.min(lim, 300);
+        const effIv = iv === '8h' ? '4h' : (iv === '3d' ? '1d' : iv);
+        const effLim = iv === '8h' ? lim * 2 : (iv === '3d' ? lim * 3 : lim);
+        const bar = { '1m': '1m', '5m': '5m', '15m': '15m', '30m': '30m', '1h': '1H', '4h': '4H', '6h': '6H', '1d': '1D', '1w': '1W', '1mo': '1M' }[effIv] || '5m';
+        const firstLimit = Math.min(effLim, 300);
         const j1 = await fetcher(`https://www.okx.com/api/v5/market/candles?instId=${encodeURIComponent(pair)}&bar=${bar}&limit=${firstLimit}`, okxKlineT);
         const rows1 = Array.isArray(j1?.data) ? j1.data : [];
         let all = rows1.map((c) => [normalizeCandleOpenTimeSec(c[0]), +c[4]]);
-        // صفحه‌بندی برای بازه‌های بلندمدت (مانند 1Y = 365 روز که از سقف 300 کندل OKX بیشتر است)
-        if (lim > 300 && rows1.length >= 200) {
-          const oldestMs = rows1[rows1.length - 1]?.[0];
-          if (oldestMs) {
-            try {
-              const remLimit = Math.min(300, lim - rows1.length + 10);
-              const j2 = await fetcher(`https://www.okx.com/api/v5/market/candles?instId=${encodeURIComponent(pair)}&bar=${bar}&after=${encodeURIComponent(oldestMs)}&limit=${remLimit}`, okxKlineT);
-              if (Array.isArray(j2?.data) && j2.data.length) {
-                all = all.concat(j2.data.map((c) => [normalizeCandleOpenTimeSec(c[0]), +c[4]]));
-              }
-            } catch {}
+        // صفحه‌بندی برای بازه‌های بلندمدت یا بازه‌های تجمیع‌شده (مانند 1Y/3Y که از سقف 300 کندل OKX بیشتر است)
+        let lastRows = rows1;
+        for (let page = 0; page < 3 && all.length < effLim && lastRows.length >= 200; page++) {
+          const oldestMs = lastRows[lastRows.length - 1]?.[0];
+          if (!oldestMs) break;
+          try {
+            const remLimit = Math.min(300, effLim - all.length + 10);
+            const jNext = await fetcher(`https://www.okx.com/api/v5/market/candles?instId=${encodeURIComponent(pair)}&bar=${bar}&after=${encodeURIComponent(oldestMs)}&limit=${remLimit}`, okxKlineT);
+            const nextRows = Array.isArray(jNext?.data) ? jNext.data : [];
+            if (!nextRows.length) break;
+            all = all.concat(nextRows.map((c) => [normalizeCandleOpenTimeSec(c[0]), +c[4]]));
+            lastRows = nextRows;
+          } catch {
+            break;
           }
         }
         return all;
@@ -121,8 +128,8 @@ export function createExchangeSources({
         });
       },
       async klines(pair, iv, lim) {
-        const gateIv = iv === '6h' ? '1h' : (iv === '1w' ? '7d' : (iv === '1mo' ? '30d' : iv));
-        const gateLim = iv === '6h' ? Math.min(lim * 6, 999) : Math.min(lim, 999);
+        const gateIv = iv === '6h' ? '1h' : (iv === '3d' ? '1d' : (iv === '1w' ? '7d' : (iv === '1mo' ? '30d' : iv)));
+        const gateLim = iv === '6h' ? Math.min(lim * 6, 999) : (iv === '3d' ? Math.min(lim * 3, 999) : Math.min(lim, 999));
         const j = await fetcher(`https://api.gateio.ws/api/v4/spot/candlesticks?currency_pair=${encodeURIComponent(pair)}&interval=${gateIv}&limit=${gateLim}`, gateKlineT);
         return Array.isArray(j) ? j.map((c) => [normalizeCandleOpenTimeSec(c[0]), +c[2]]) : [];
       }

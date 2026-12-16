@@ -715,7 +715,7 @@ export async function appAuthCallbackPage(req, env, url) {
   const buildErrorReturnAction = (safeErrCode) => {
     const intentUri = buildAndroidAppLinkIntentUri(targetHost, pkg, 'error', safeErrCode);
     return intentUri
-      ? `<a class="btn" href="${esc(intentUri)}" rel="noreferrer noopener">بازگشت به اپلیکیشن دارایی من</a>`
+      ? `<a class="btn" href="${esc(intentUri)}" rel="noreferrer noopener">بازگشت به اپلیکیشن مالت</a>`
       : '';
   };
 
@@ -742,7 +742,7 @@ export async function appAuthCallbackPage(req, env, url) {
   const hasError = !hasCode && Boolean(rawError);
 
   let status = 200;
-  let title = 'بازگشت به اپلیکیشن دارایی من';
+  let title = 'بازگشت به اپلیکیشن مالت';
   let message = 'ورود با موفقیت انجام شد. اگر اپلیکیشن به‌صورت خودکار باز نشد، روی دکمه زیر بزنید یا به برنامه بازگردید.';
   let actionHtml = '';
   let hint = '';
@@ -750,7 +750,7 @@ export async function appAuthCallbackPage(req, env, url) {
   if (validCode) {
     const intentUri = buildAndroidAppLinkIntentUri(targetHost, pkg, 'code', rawCode);
     if (intentUri) {
-      actionHtml = `<a class="btn" href="${esc(intentUri)}" rel="noreferrer noopener">باز کردن اپلیکیشن دارایی من</a>`;
+      actionHtml = `<a class="btn" href="${esc(intentUri)}" rel="noreferrer noopener">باز کردن اپلیکیشن مالت</a>`;
     }
   } else if (hasError) {
     const safeErr = Object.prototype.hasOwnProperty.call(APP_AUTH_ERROR_MESSAGES, rawError) ? rawError : 'invalid';

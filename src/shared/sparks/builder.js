@@ -148,10 +148,11 @@ export async function buildSparksSnapshot({
         maxTs: nowSec + 60,
         livePoint: livePt
       });
+      const prevRangeUsed = nextSparks[id]?.r || '1D';
       const merged = downsampleSparkPoints(consistent.points, SPARK_MAX_POINTS);
       if (merged.length >= 2) {
         nextSparks[id] = {
-          r: nextSparks[id]?.r || '1D',
+          r: prevRangeUsed,
           p: merged,
           s: nextSparks[id]?.s || 'rolling',
           ...(consistent.canonicalSource ? { u: consistent.canonicalSource } : {})
@@ -236,9 +237,10 @@ export async function buildSparksSnapshot({
         const wPts = await adapters.fetchUsdt1DWallex(usdtPrice);
         if (Array.isArray(wPts) && wPts.length >= 2) {
           const liveWallexPrice = (!usdtLiveSrc || usdtLiveSrc === 'wallex' || usdtLiveSrc === 'wallex_depth_mid') ? usdtPrice : 0;
-          usdtPts = liveWallexPrice > 0
+          const mergedWallex = liveWallexPrice > 0
             ? mergeRollingSparkPoints(wPts, usdtTs, liveWallexPrice, { windowSec: SPARK_WINDOW_SEC, maxPoints: SPARK_MAX_POINTS, minStepSec: 900 })
             : downsampleSparkPoints(wPts, SPARK_MAX_POINTS);
+          usdtPts = mergedWallex;
           usdtSrc = 'wallex';
           usdtUpSrc = 'wallex';
           usdtFilled = true;

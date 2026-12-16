@@ -530,15 +530,23 @@ test('5. Bonbast 2-step handshake, cookie forwarding, scaling, reset/stale rejec
   });
   assert.deepEqual(failedBonbast, { dict: {}, ts: null });
 
-  // Wallex UDF parsing: deduplication + isolated single-tick spike removal
+  // Wallex UDF parsing: deduplication + isolated single-tick spike removal (1H uses 1m step, 1D uses 1h step)
   const wNow = 1790000000;
   const wPts = providers.parseWallexUdfHistory({
     s: 'ok',
-    t: [wNow - 3600, wNow - 2700, wNow - 1800, wNow - 1795, wNow - 900, wNow - 300],
+    t: [wNow - 3000, wNow - 2400, wNow - 1800, wNow - 1500, wNow - 900, wNow - 300],
     c: [91000, 91100, 91200, 140000, 91300, 91400]
-  }, { range: '1D', nowSec: wNow });
+  }, { range: '1H', nowSec: wNow });
   assert.equal(wPts.some((p) => p[1] === 140000), false, 'Isolated Wallex spike must be filtered out');
   assert.ok(wPts.length >= 4);
+
+  const wPts1D = providers.parseWallexUdfHistory({
+    s: 'ok',
+    t: [wNow - 5 * 3600, wNow - 4 * 3600, wNow - 3 * 3600, wNow - 2 * 3600, wNow - 3600, wNow - 300],
+    c: [91000, 91100, 91200, 140000, 91300, 91400]
+  }, { range: '1D', nowSec: wNow });
+  assert.equal(wPts1D.some((p) => p[1] === 140000), false, 'Isolated 1D Wallex spike must be filtered out');
+  assert.ok(wPts1D.length >= 4);
 
   // Wallex error fallback returns []
   const wErr = await providers.fetchWallexHistory({
@@ -616,29 +624,35 @@ test('7. Exchange crypto history (Binance primary, 1Y avoids OKX first + fallbac
   assert.equal(order1Y[0], 'binance');
   assert.ok(order1Y.indexOf('gate') < order1Y.indexOf('okx'));
 
-  // Minimum range coverage validation: short-listed coins must NOT impersonate 1M/1Y/3Y charts
-  const sevenDayPts = [
-    [now - 7 * 86400, 1.0],
-    [now - 3 * 86400, 1.1],
+  // Minimum range coverage validation: allow partial multi-day history (>= threshold) while rejecting tiny scraps
+  const twoHourPts = [
+    [now - 7200, 1.0],
+    [now - 3600, 1.1],
+    [now - 600, 1.2]
+  ];
+  assert.equal(history.hasSufficientRangeCoverage(twoHourPts, '1D'), true);
+  assert.equal(history.hasSufficientRangeCoverage(twoHourPts, '3D'), false);
+  assert.equal(history.hasSufficientRangeCoverage(twoHourPts, '1W'), false);
+
+  const oneDayPts = [
+    [now - 86400, 1.0],
+    [now - 43200, 1.1],
     [now - 3600, 1.2]
   ];
+  assert.equal(history.hasSufficientRangeCoverage(oneDayPts, '3D'), true);
+  assert.equal(history.hasSufficientRangeCoverage(oneDayPts, '1M'), false);
+  assert.equal(history.hasSufficientRangeCoverage(oneDayPts, '1Y'), false);
+  assert.equal(history.hasSufficientRangeCoverage(oneDayPts, '3Y'), false);
+
+  const sevenDayPts = [
+    [now - 8 * 86400, 1.0],
+    [now - 3 * 86400, 1.4],
+    [now - 3600, 1.8]
+  ];
   assert.equal(history.hasSufficientRangeCoverage(sevenDayPts, '1W'), true);
-  assert.equal(history.hasSufficientRangeCoverage(sevenDayPts, '1M'), false);
-  assert.equal(history.hasSufficientRangeCoverage(sevenDayPts, '1Y'), false);
-  assert.equal(history.hasSufficientRangeCoverage(sevenDayPts, '3Y'), false);
-  const elevenMonthPts = [
-    [now - 315 * 86400, 1.0],
-    [now - 150 * 86400, 1.4],
-    [now - 86400, 1.8]
-  ];
-  assert.equal(history.hasSufficientRangeCoverage(elevenMonthPts, '1Y'), true);
-  assert.equal(history.hasSufficientRangeCoverage(elevenMonthPts, '3Y'), false);
-  const fifteenMonthPts = [
-    [now - 450 * 86400, 1.0],
-    [now - 200 * 86400, 1.5],
-    [now - 86400, 2.0]
-  ];
-  assert.equal(history.hasSufficientRangeCoverage(fifteenMonthPts, '3Y'), true);
+  assert.equal(history.hasSufficientRangeCoverage(sevenDayPts, '1M'), true);
+  assert.equal(history.hasSufficientRangeCoverage(sevenDayPts, '1Y'), true);
+  assert.equal(history.hasSufficientRangeCoverage(sevenDayPts, '3Y'), true);
 
   // Sparkline gap detector & bucketed rolling merge (prevents 10-hour holes + 1m tail crowding)
   const gappedSpark = [];
@@ -949,9 +963,9 @@ test('shared-core (Stage 5): WebSocket feed entries (f_nobitex_ws and wss://) ar
   assert.equal(market.isWebSocketFeed(formattedNobitex), true);
 });
 
-test('shared-core (Storefront Parity): extrema-preserving 48-pt sparklines, 30m 1D config, and storefront TTLs', () => {
+test('shared-core (Storefront Parity): extrema-preserving 48-pt sparklines, 5m crypto / 1h domestic 1D config, and storefront TTLs', () => {
   assert.equal(sparks.SPARK_MAX_POINTS, 48);
-  assert.deepEqual(market.CHART_KLINE_CONFIG['1D'], ['30m', 48]);
+  assert.deepEqual(market.CHART_KLINE_CONFIG['1D'], ['5m', 288]);
   assert.equal(history.getStorefrontHistoryTtlSec('1H'), 300);
   assert.equal(history.getStorefrontHistoryTtlSec('1D'), 300);
   assert.equal(history.getStorefrontHistoryTtlSec('3D'), 1800);
@@ -982,50 +996,63 @@ test('shared-core (Storefront Parity): extrema-preserving 48-pt sparklines, 30m 
   }
 });
 
-test('shared-core: sampling intervals (3D=4h, 1W=6h, 1M=1d, 1Y=1w, 3Y=1mo), resampling, and exchange adapters', async () => {
+test('shared-core: unified sampling intervals (1D=5m/1h, 3D=1h, 1W=4h, 1M=8h, 1Y=1d, 3Y=3d), resampling, and exchange adapters', async () => {
   assert.equal(market.CHART_RANGES['3Y'], 94608000);
-  assert.deepEqual(market.CHART_KLINE_CONFIG['3D'], ['4h', 18]);
-  assert.deepEqual(market.CHART_KLINE_CONFIG['1W'], ['6h', 28]);
-  assert.deepEqual(market.CHART_KLINE_CONFIG['1M'], ['1d', 30]);
-  assert.deepEqual(market.CHART_KLINE_CONFIG['1Y'], ['1w', 52]);
-  assert.deepEqual(market.CHART_KLINE_CONFIG['3Y'], ['1mo', 36]);
+  assert.deepEqual(market.CHART_KLINE_CONFIG['1H'], ['1m', 60]);
+  assert.deepEqual(market.CHART_KLINE_CONFIG['1D'], ['5m', 288]);
+  assert.deepEqual(market.CHART_KLINE_CONFIG['3D'], ['1h', 72]);
+  assert.deepEqual(market.CHART_KLINE_CONFIG['1W'], ['4h', 42]);
+  assert.deepEqual(market.CHART_KLINE_CONFIG['1M'], ['8h', 90]);
+  assert.deepEqual(market.CHART_KLINE_CONFIG['1Y'], ['1d', 365]);
+  assert.deepEqual(market.CHART_KLINE_CONFIG['3Y'], ['3d', 365]);
   assert.equal(history.getStorefrontHistoryTtlSec('3Y'), 43200);
   assert.ok(history.PRECOMPUTED_HISTORY_RANGES.includes('3Y'));
 
-  assert.equal(history.resolveHistoryResolution('3D', 'kucoin', false), '4h');
-  assert.equal(history.resolveHistoryResolution('1W', 'kucoin', false), '6h');
-  assert.equal(history.resolveHistoryResolution('1M', 'kucoin', false), '1d');
-  assert.equal(history.resolveHistoryResolution('1Y', 'kucoin', false), '1w');
-  assert.equal(history.resolveHistoryResolution('3Y', 'kucoin', false), '1mo');
-  assert.equal(history.resolveHistoryResolution('3D', 'wallex', true), '4h');
-  assert.equal(history.resolveHistoryResolution('1W', 'wallex', true), '6h');
-  assert.equal(history.resolveHistoryResolution('1Y', 'wallex', true), '1w');
-  assert.equal(history.resolveHistoryResolution('3Y', 'wallex', true), '1mo');
-  assert.equal(history.resolveHistoryResolution('1Y', 'd1_daily', true), '1w');
-  assert.equal(history.resolveHistoryResolution('3Y', 'd1_daily', true), '1mo');
+  // Unified resolutions across crypto (btc), domestic (usd), and usdt
+  assert.equal(history.resolveHistoryResolution('1H', 'kucoin', false, 'btc'), '1m');
+  assert.equal(history.resolveHistoryResolution('1H', 'd1_intraday', true, 'usd'), '5m');
+  assert.equal(history.resolveHistoryResolution('1H', 'wallex', false, 'usdt'), '5m');
+  assert.equal(history.resolveHistoryResolution('1D', 'kucoin', false, 'btc'), '5m');
+  assert.equal(history.resolveHistoryResolution('1D', 'd1_intraday', true, 'usd'), '1h');
+  assert.equal(history.resolveHistoryResolution('1D', 'wallex', false, 'usdt'), '1h');
 
-  // Resampling hourly 7-day data (168 pts) -> 4h (3D) and 6h (1W)
-  const baseTs = 1770000000 - (1770000000 % 86400);
-  const hourly7d = [];
-  for (let h = 0; h < 168; h++) {
-    hourly7d.push([baseTs + h * 3600, 100 + h]);
+  for (const [src, isDom, aid] of [
+    ['kucoin', false, 'btc'],
+    ['d1_hourly', true, 'usd'],
+    ['d1_daily', true, 'usd'],
+    ['wallex', true, 'usdt']
+  ]) {
+    assert.equal(history.resolveHistoryResolution('3D', src, isDom, aid), '1h');
+    assert.equal(history.resolveHistoryResolution('1W', src, isDom, aid), '4h');
+    assert.equal(history.resolveHistoryResolution('1M', src, isDom, aid), '8h');
+    assert.equal(history.resolveHistoryResolution('1Y', src, isDom, aid), '1d');
+    assert.equal(history.resolveHistoryResolution('3Y', src, isDom, aid), '3d');
   }
-  const rs3d = history.resampleHistoryPointsForRange(hourly7d.slice(-72), '3D');
-  const rs1w = history.resampleHistoryPointsForRange(hourly7d, '1W');
-  assert.equal(rs3d.length, 18, '72 hourly points resampled to 4h must yield 18 points');
-  assert.equal(rs1w.length, 28, '168 hourly points resampled to 6h must yield 28 points');
 
-  // Resampling 3 years of daily data -> weekly (1Y) and monthly (3Y)
+  // Resampling hourly 30-day data (720 pts) -> 1h (3D), 4h (1W), 8h (1M)
+  const baseTs = 1770000000 - (1770000000 % (3 * 86400));
+  const hourly30d = [];
+  for (let h = 0; h < 720; h++) {
+    hourly30d.push([baseTs + h * 3600, 100 + h]);
+  }
+  const rs3d = history.resampleHistoryPointsForRange(hourly30d.slice(-72), '3D');
+  const rs1w = history.resampleHistoryPointsForRange(hourly30d.slice(-168), '1W');
+  const rs1m = history.resampleHistoryPointsForRange(hourly30d, '1M');
+  assert.equal(rs3d.length, 72, '72 hourly points resampled to 1h must yield 72 points');
+  assert.equal(rs1w.length, 42, '168 hourly points resampled to 4h must yield 42 points');
+  assert.equal(rs1m.length, 90, '720 hourly points resampled to 8h must yield 90 points');
+
+  // Resampling 3 years of daily data -> daily (1Y) and 3-day (3Y)
   const daily3y = [];
   for (let d = 0; d < 1095; d++) {
     daily3y.push([baseTs + d * 86400, 50000 + d * 10]);
   }
   const rs1y = history.resampleHistoryPointsForRange(daily3y.slice(-365), '1Y');
   const rs3y = history.resampleHistoryPointsForRange(daily3y, '3Y');
-  assert.ok(rs1y.length >= 51 && rs1y.length <= 54, `1Y weekly resample expected ~52 pts, got ${rs1y.length}`);
-  assert.ok(rs3y.length >= 35 && rs3y.length <= 38, `3Y monthly resample expected ~36 pts, got ${rs3y.length}`);
+  assert.equal(rs1y.length, 365, '365 daily points at 1d resolution must preserve 365 points');
+  assert.equal(rs3y.length, 365, `1095 daily points resampled to 3d must yield 365 points, got ${rs3y.length}`);
 
-  // Exchange adapter interval translations (KuCoin 1mo->1week, OKX 6H/1W/1M, Gate 6h->1h & 1w->7d & 1mo->30d, Binance 1mo->1M)
+  // Exchange adapter interval translations (8h, 3d, 4h, 1d across KuCoin/OKX/Gate/Binance)
   const seenUrls = [];
   const sources = providers.createExchangeSources({
     nowSec: () => 1790000000,
@@ -1036,25 +1063,21 @@ test('shared-core: sampling intervals (3D=4h, 1W=6h, 1M=1d, 1Y=1w, 3Y=1mo), resa
       return [];
     }
   });
-  await sources.kucoin.klines('BTC-USDT', '1mo', 36);
-  await sources.kucoin.klines('BTC-USDT', '6h', 28);
-  await sources.okx.klines('BTC-USDT', '6h', 28);
-  await sources.okx.klines('BTC-USDT', '1w', 52);
-  await sources.okx.klines('BTC-USDT', '1mo', 36);
-  await sources.gate.klines('BTC_USDT', '6h', 28);
-  await sources.gate.klines('BTC_USDT', '1w', 52);
-  await sources.gate.klines('BTC_USDT', '1mo', 36);
-  await sources.binance.klines('BTCUSDT', '1mo', 36);
+  await sources.kucoin.klines('BTC-USDT', '8h', 90);
+  await sources.kucoin.klines('BTC-USDT', '3d', 365);
+  await sources.okx.klines('BTC-USDT', '8h', 90);
+  await sources.okx.klines('BTC-USDT', '3d', 365);
+  await sources.gate.klines('BTC_USDT', '8h', 90);
+  await sources.gate.klines('BTC_USDT', '3d', 365);
+  await sources.binance.klines('BTCUSDT', '3d', 365);
 
-  assert.ok(seenUrls.some((u) => u.includes('kucoin.com') && u.includes('type=1week')), 'KuCoin 1mo must fetch 1week');
-  assert.ok(seenUrls.some((u) => u.includes('kucoin.com') && u.includes('type=6hour')), 'KuCoin 6h must fetch 6hour');
-  assert.ok(seenUrls.some((u) => u.includes('okx.com') && u.includes('bar=6H')), 'OKX 6h must fetch bar=6H');
-  assert.ok(seenUrls.some((u) => u.includes('okx.com') && u.includes('bar=1W')), 'OKX 1w must fetch bar=1W');
-  assert.ok(seenUrls.some((u) => u.includes('okx.com') && u.includes('bar=1M')), 'OKX 1mo must fetch bar=1M');
-  assert.ok(seenUrls.some((u) => u.includes('gateio.ws') && u.includes('interval=1h&limit=168')), 'Gate 6h must fetch 1h×168');
-  assert.ok(seenUrls.some((u) => u.includes('gateio.ws') && u.includes('interval=7d')), 'Gate 1w must map to 7d');
-  assert.ok(seenUrls.some((u) => u.includes('gateio.ws') && u.includes('interval=30d')), 'Gate 1mo must map to 30d');
-  assert.ok(seenUrls.some((u) => u.includes('binance') && u.includes('interval=1M')), 'Binance 1mo must map to 1M');
+  assert.ok(seenUrls.some((u) => u.includes('kucoin.com') && u.includes('type=8hour')), 'KuCoin 8h must fetch 8hour');
+  assert.ok(seenUrls.some((u) => u.includes('kucoin.com') && u.includes('type=1day')), 'KuCoin 3d must fetch 1day for resampling');
+  assert.ok(seenUrls.some((u) => u.includes('okx.com') && u.includes('bar=4H')), 'OKX 8h must fetch bar=4H for resampling');
+  assert.ok(seenUrls.some((u) => u.includes('okx.com') && u.includes('bar=1D')), 'OKX 3d must fetch bar=1D for resampling');
+  assert.ok(seenUrls.some((u) => u.includes('gateio.ws') && u.includes('interval=8h')), 'Gate 8h must fetch 8h');
+  assert.ok(seenUrls.some((u) => u.includes('gateio.ws') && u.includes('interval=1d')), 'Gate 3d must fetch 1d for resampling');
+  assert.ok(seenUrls.some((u) => u.includes('binance') && u.includes('interval=3d')), 'Binance 3d must fetch 3d');
 });
 
 

@@ -4,12 +4,12 @@ import { createFetchJson } from './http.js';
 
 export const WALLEX_HISTORY_CONFIG = {
   '1H': ['1', 3600, 60],
-  '1D': ['15', 86400, 900],
-  '3D': ['60', 259200, 14400],
-  '1W': ['60', 604800, 21600],
-  '1M': ['1D', 2592000, 86400],
-  '1Y': ['1D', 31536000, 604800],
-  '3Y': ['1D', 94608000, 2592000]
+  '1D': ['60', 86400, 3600],
+  '3D': ['60', 259200, 3600],
+  '1W': ['60', 604800, 14400],
+  '1M': ['60', 2592000, 28800],
+  '1Y': ['1D', 31536000, 86400],
+  '3Y': ['1D', 94608000, 259200]
 };
 
 function getWallexNativeStepSec(res) {
@@ -20,7 +20,7 @@ function getWallexNativeStepSec(res) {
 }
 
 export function parseWallexUdfHistory(payload, { range, nowSec = Math.floor(Date.now() / 1000), refPrice = 0, skipResample = false } = {}) {
-  const [res] = WALLEX_HISTORY_CONFIG[range] || ['15', 86400, 900];
+  const [res] = WALLEX_HISTORY_CONFIG[range] || ['60', 86400, 3600];
   const nativeStep = getWallexNativeStepSec(res);
   if (payload?.s !== 'ok' || !Array.isArray(payload.t) || !Array.isArray(payload.c) || payload.t.length < 2) {
     return [];
@@ -57,7 +57,7 @@ export function parseWallexUdfHistory(payload, { range, nowSec = Math.floor(Date
     }
   }
   const validated = validateHistoryPoints(clean.length >= 2 ? clean : deduped, range, nowSec, true, refPrice, false);
-  return skipResample ? validated : resampleHistoryPointsForRange(validated, range);
+  return skipResample ? validated : resampleHistoryPointsForRange(validated, range, { include1D: true });
 }
 
 /** @param {any} opts */
@@ -70,14 +70,20 @@ export async function fetchWallexHistory({
   timeoutSec = 5,
   skipResample = false
 }) {
-  const [res, span] = WALLEX_HISTORY_CONFIG[range] || ['15', 86400, 900];
+  const [res, span] = WALLEX_HISTORY_CONFIG[range] || ['60', 86400, 3600];
   const nativeStep = getWallexNativeStepSec(res);
   const endTs = Math.floor(nowSec / nativeStep) * nativeStep;
   const startTs = endTs - span;
   const fetcher = typeof fetchJson === 'function' ? fetchJson : createFetchJson();
   try {
     const j = await fetcher(`https://api.wallex.ir/v1/udf/history?symbol=${symbol}&resolution=${res}&from=${startTs}&to=${endTs}`, timeoutSec);
-    return parseWallexUdfHistory(j, { range, nowSec, refPrice, skipResample });
+    const parsed = parseWallexUdfHistory(j, { range, nowSec, refPrice, skipResample });
+    if (parsed.length >= 2 || range !== '1M' || res === '1D') {
+      return parsed;
+    }
+    const dailyEnd = Math.floor(nowSec / 86400) * 86400;
+    const jDaily = await fetcher(`https://api.wallex.ir/v1/udf/history?symbol=${symbol}&resolution=1D&from=${dailyEnd - span}&to=${dailyEnd}`, timeoutSec);
+    return parseWallexUdfHistory(jDaily, { range, nowSec, refPrice, skipResample });
   } catch {
     return [];
   }

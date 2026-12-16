@@ -232,6 +232,13 @@
 :root[data-theme=dark] #portfolioHistoryChart .chart-glow-dot {
   border-color: #141820;
 }
+:root[data-theme=dark] .chart-missing-history-label {
+  background: #141820;
+  color: #94a3b8;
+}
+:root[data-theme=dark] .detail-hero .chart-missing-history-label {
+  background: #0d1016;
+}
 :root[data-theme=dark] .btn-lime,
 :root[data-theme=dark] .btn-navy,
 :root[data-theme=dark] .btn-dark,

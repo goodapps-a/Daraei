@@ -1,5 +1,5 @@
-/* CoinSplash v3 — 3D coin toss + word-by-word title. Raw WebGL, zero dependencies.
-   CoinSplash.run({face:'coin-face.png', fallback:'icon-512.png', words:['دارایی','من'], onDone:fn}) */
+/* CoinSplash v3 — 3D coin toss + letter/word reveal title. Raw WebGL, zero dependencies.
+   CoinSplash.run({face:'coin-face.png', fallback:'icon-512.png', text:'maallet', onDone:fn}) */
 (function(w){'use strict';
 var R=1,T=.6737,H=T/2,B=.03,FOV=14*Math.PI/180,E=.5714,sE=Math.sin(E),cE=Math.cos(E),TH=Math.tan(FOV/2),END=3,DT=1/240,PI=Math.PI;
 function mul(a,b){var o=new Float32Array(16),i,j,k,s;for(i=0;i<4;i++)for(j=0;j<4;j++){s=0;for(k=0;k<4;k++)s+=a[k*4+j]*b[i*4+k];o[i*4+j]=s}return o}
@@ -63,10 +63,11 @@ function run(o){o=o||{};var SP=o.speed||1.25;var dark=o.mode==='dark'||(o.mode==
  try{cv=document.createElement('canvas');cv.style.cssText='position:absolute;inset:0;width:100%;height:100%;display:block';
   gl=cv.getContext('webgl',{antialias:false,alpha:false,powerPreference:'low-power'});if(!gl)throw 0;ov.appendChild(cv)}catch(e){return still()}
  ov.addEventListener('click',done);
- /* title: each word is its own element so it can be revealed one by one */
- txt=document.createElement('div');txt.style.cssText='position:absolute;left:0;right:0;text-align:center;direction:rtl;color:'+inkC+';font-family:Vazirmatn,Vazir,Tahoma,system-ui,sans-serif;font-weight:900;-webkit-text-stroke:.025em '+inkC+';line-height:1.5;white-space:nowrap;pointer-events:none';
- (o.words||['دارایی','من']).forEach(function(t){var m=document.createElement('span'),e=document.createElement('span');m.style.cssText='display:inline-block;overflow:hidden;vertical-align:top;padding:.25em .08em;margin:-.25em .12em';e.textContent=t;e.style.cssText='display:inline-block;transform:translateY(150%);will-change:transform';m.appendChild(e);txt.appendChild(m);spans.push(e)});ov.appendChild(txt);
- function show(e){e.style.transition='transform '+(.8/SP)+'s cubic-bezier(.16,1,.3,1)';e.style.transform='none'}
+ /* title: supports letter-by-letter LTR reveal (default 'maallet') or word-by-word RTL reveal */
+ var rawText=o.text!=null?String(o.text):(!o.words?'maallet':''),isChar=!!rawText,parts=isChar?Array.from(rawText):(o.words||['مالت']);
+ txt=document.createElement('div');txt.style.cssText='position:absolute;left:0;right:0;text-align:center;direction:'+(isChar?'ltr':'rtl')+';'+(isChar?'letter-spacing:.02em;':'')+'color:'+inkC+';font-family:Vazirmatn,Vazir,Tahoma,system-ui,sans-serif;font-weight:900;-webkit-text-stroke:.025em '+inkC+';line-height:1.5;white-space:nowrap;pointer-events:none';
+ parts.forEach(function(t){var m=document.createElement('span'),e=document.createElement('span');m.style.cssText=isChar?'display:inline-block;overflow:hidden;vertical-align:top;padding:.25em .03em;margin:-.25em -.01em':'display:inline-block;overflow:hidden;vertical-align:top;padding:.25em .08em;margin:-.25em .12em';e.textContent=t===' '?'\u00A0':t;e.style.cssText='display:inline-block;transform:translateY(150%);will-change:transform';m.appendChild(e);txt.appendChild(m);spans.push(e)});ov.appendChild(txt);
+ function show(e){e.style.transition='transform '+((isChar?.55:.8)/SP)+'s cubic-bezier(.16,1,.3,1)';e.style.transform='none'}
  var img=new Image(),imgP=new Promise(function(r,j){img.onload=r;img.onerror=j});img.src=o.face;
  var fontP=Promise.race([w.document.fonts&&document.fonts.load?document.fonts.load('900 32px Vazirmatn'):0,new Promise(function(r){setTimeout(r,700)})]).catch(function(){});
  Promise.all([imgP,fontP]).then(function(){try{start(img)}catch(e){gl=null;still()}},still);
@@ -78,7 +79,7 @@ function run(o){o=o||{};var SP=o.speed||1.25;var dark=o.mode==='dark'||(o.mode==
   gl.bindBuffer(gl.ARRAY_BUFFER,gb);gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-40,0,-40,40,0,-40,-40,0,40,40,0,40]),gl.STATIC_DRAW);
   var cam,S,oy=0,zs=0;
   function layout(){var dpr=Math.min(w.devicePixelRatio||1,2),W=ov.clientWidth||innerWidth,Hh=ov.clientHeight||innerHeight;cv.width=Math.round(W*dpr);cv.height=Math.round(Hh*dpr);gl.viewport(0,0,cv.width,cv.height);fbo(cv.width,cv.height);
-   var c=camera(W/Hh),l=pj(c.vp,-1,H,0),r=pj(c.vp,1,H,0),wp=(r[0]-l[0])/2*W,fz=Math.max(16,Math.min(40,wp*.17)),gap=fz*1.1,dx=(o.dx==null?fz*.18:o.dx);
+   var c=camera(W/Hh),l=pj(c.vp,-1,H,0),r=pj(c.vp,1,H,0),wp=(r[0]-l[0])/2*W,fz=Math.max(16,Math.min(40,wp*.17)),gap=fz*1.1,dx=(o.dx==null?0:o.dx);
    oy=0;c.vp=mul(tr(0,oy,0),c.vp);cam=c;var b=pj(c.vp,0,0,1);
    txt.style.fontSize=fz+'px';txt.style.left=dx+'px';txt.style.right=(-dx)+'px';txt.style.top='auto';txt.style.bottom='calc(env(safe-area-inset-bottom,0px) + '+Math.round(o.bottom==null?Math.max(36,Hh*.09):o.bottom)+'px)'}
   layout();w.addEventListener('resize',layout);
@@ -108,7 +109,7 @@ function run(o){o=o||{};var SP=o.speed||1.25;var dark=o.mode==='dark'||(o.mode==
    gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,ft);gl.uniform1i(U(pq,'uT'),0);gl.uniform2f(U(pq,'uPx'),1/Wd,1/Hd);gl.uniform1f(U(pq,'uRho'),.17*rpx);gl.uniform3fv(U(pq,'uInk'),ink);
    var hf=rpx*1.15+4;gl.enable(gl.SCISSOR_TEST);gl.scissor(Math.floor((p0[0]*.5+.5)*Wd-hf),Math.floor((p0[1]*.5+.5)*Hd-hf),Math.ceil(2*hf),Math.ceil(2*hf));
    gl.drawArrays(gl.TRIANGLE_STRIP,0,4);gl.disable(gl.SCISSOR_TEST);gl.enable(gl.DEPTH_TEST)}
-  if(reduced){draw(END);spans.forEach(function(e){e.style.transform='none'});setTimeout(done,900);return}var t0=performance.now(),at=[TU+.15,TU+.4];
+  if(reduced){draw(END);spans.forEach(function(e){e.style.transform='none'});setTimeout(done,900);return}var t0=performance.now(),at=isChar?spans.map(function(_,idx){return TU+.12+idx*.065}):[TU+.15,TU+.4];
   (function loop(now){if(fin)return;var el=(now-t0)/1000*SP;draw(Math.min(el,END));
    while(shown<spans.length&&el>=at[shown])show(spans[shown++]);
    if(el>END+.6)return done();raf=requestAnimationFrame(loop)})(t0)}

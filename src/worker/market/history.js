@@ -40,6 +40,7 @@ import {
   ASSETS,
   getPrices,
   getSparks,
+  getIsolatePricesSnapshot,
   getIsolateSparksSnapshot,
   getSnapshotStaleS,
   getIsolateCacheVersion,
@@ -517,6 +518,17 @@ export async function archiveHistory(id, range, liveItem = null, env = null, opt
             : getDomesticIntradayTicks(assetId).filter((p) => p[0] >= windowStart && p[0] <= nowSec + 60);
         return [...d1Pts, ...memPts];
       },
+      getRecentIntradayForMultiTail: async (assetId, minTs, nowSec) => {
+        const [hourlyPts, rawPts] = await Promise.all([
+          queryD1HourlyHistoryRaw(env, assetId, Math.floor(minTs / 3600) * 3600, 800),
+          queryD1DomesticHistoryRaw(env, assetId, minTs, 1500)
+        ]);
+        const memPts =
+          assetId === 'usdt' && rawPts.length >= 4
+            ? []
+            : getDomesticIntradayTicks(assetId).filter((p) => p[0] >= minTs && p[0] <= nowSec + 60);
+        return [...hourlyPts, ...rawPts, ...memPts];
+      },
       getMultiDayFallbackPoints: (assetId, minTs, nowSec, r) =>
         resolveMultiTierD1Fallback(env, assetId, minTs, nowSec, r),
       fetchIranMarketDaily: fetchIranMarketDailyRaw,
@@ -647,7 +659,11 @@ export async function resolveSingleChartPayload(env, opts = {}) {
           const saved = await loadUsdtHistoryCache(env, usdtCacheKey);
           const maxAge = 21600;
           if (saved && Array.isArray(saved.points) && saved.points.length >= 2 && t - (saved.t || 0) <= maxAge) {
-            pts = resampleHistoryPointsForRange(validateHistoryPoints(saved.points, range, t, true, refP, false, liveRefTs), range);
+            pts = resampleHistoryPointsForRange(
+              validateHistoryPoints(saved.points, range, t, true, refP, false, liveRefTs),
+              range,
+              { include1D: true }
+            );
             srcUsed = 'wallex_cache';
           }
         } catch {}
@@ -926,6 +942,15 @@ export async function buildAndPersistServerHistoryBundle(env, pricesSnap, nowSec
               : getDomesticIntradayTicks(aid).filter((p) => p[0] >= windowStart && p[0] <= nSec + 60);
           return [...d1Slice, ...memSlice];
         },
+        getRecentIntradayForMultiTail: async (aid, minTs, nSec) => {
+          const hSlice = hourlyPts.filter((p) => p[0] >= Math.floor(minTs / 3600) * 3600 && p[0] <= nSec + 3600);
+          const d1Slice = rawPts.filter((p) => p[0] >= minTs && p[0] <= nSec + 60);
+          const memSlice =
+            aid === 'usdt' && d1Slice.length >= 4
+              ? []
+              : getDomesticIntradayTicks(aid).filter((p) => p[0] >= minTs && p[0] <= nSec + 60);
+          return [...hSlice, ...d1Slice, ...memSlice];
+        },
         getMultiDayFallbackPoints: async (_aid, minTs, nSec, r) =>
           buildMultiTierD1ResultFromArrays({
             daily: dailyPts,
@@ -1044,11 +1069,9 @@ export async function buildAndPersistServerHistoryBundle(env, pricesSnap, nowSec
       }
     }
 
-    // اشتراک کندل‌های رمزارزهای اولویت‌دار (1h×168 -> 3D[4h] + 1W[6h] و 1w×158 -> 1Y[1w] + 3Y[1mo]) با رعایت سقف بودجه ساب‌ریکوئست کلادفلر رایگان
+    // اشتراک کندل‌های رمزارزهای اولویت‌دار (1h×168 -> 3D[1h] + 1W[4h]) با رعایت سقف بودجه ساب‌ریکوئست کلادفلر رایگان
     let crypto1WHit = null;
-    let crypto3YHit = null;
     let triedCrypto1W = false;
-    let triedCrypto3Y = false;
     const liveRefTs = liveItem
       ? Number(liveItem.sourceTimestamp) > 1500000000
         ? Math.floor(Number(liveItem.sourceTimestamp))
@@ -1060,7 +1083,6 @@ export async function buildAndPersistServerHistoryBundle(env, pricesSnap, nowSec
 
     if (!isCore && isCryptoAsset && liveItem && Number(liveItem.price) > 0) {
       const need1WOr3D = shouldRebuildRange(assetId, '1W') || shouldRebuildRange(assetId, '3D');
-      const need3YOr1Y = shouldRebuildRange(assetId, '3Y') || shouldRebuildRange(assetId, '1Y');
       if (need1WOr3D && consumeExtraFetchBudget()) {
         triedCrypto1W = true;
         try {
@@ -1073,22 +1095,6 @@ export async function buildAndPersistServerHistoryBundle(env, pricesSnap, nowSec
             liveRefTs,
             overrideInterval: '1h',
             overrideLimit: 168,
-            skipResample: true
-          });
-        } catch {}
-      }
-      if (need3YOr1Y && consumeExtraFetchBudget()) {
-        triedCrypto3Y = true;
-        try {
-          crypto3YHit = await resolveExchangeCryptoHistory({
-            id: assetId,
-            range: '3Y',
-            liveItem,
-            nowSec: t,
-            sources: SOURCES,
-            liveRefTs,
-            overrideInterval: '1w',
-            overrideLimit: 158,
             skipResample: true
           });
         } catch {}
@@ -1121,7 +1127,7 @@ export async function buildAndPersistServerHistoryBundle(env, pricesSnap, nowSec
         }
       }
 
-      // اشتراک کندل‌های 1W->(3D[4h], 1W[6h]) و 3Y->(1Y[1w], 3Y[1mo]) برای رمزارزهای اولویت‌دار
+      // اشتراک کندل‌های 1W->(3D[1h], 1W[4h]) برای رمزارزهای اولویت‌دار
       if (!isCore && isCryptoAsset) {
         if ((range === '3D' || range === '1W') && triedCrypto1W) {
           const basePts = crypto1WHit?.points
@@ -1136,46 +1142,6 @@ export async function buildAndPersistServerHistoryBundle(env, pricesSnap, nowSec
               range,
               source: crypto1WHit.name,
               chartSource: crypto1WHit.name,
-              points: pts,
-              liveItem,
-              nowSec: t,
-              isDomestic: false
-            });
-            nextAssetRanges[range] = {
-              cachedAt: t,
-              data: { id: assetId, range, currency: 'USDT', ...meta, points: pts }
-            };
-            anyUpdated = true;
-            continue;
-          }
-          if (prevEntry?.data?.points?.length >= 2) {
-            nextAssetRanges[range] = {
-              cachedAt: Number(prevEntry.cachedAt) || Number(prevBundle.checkedAt) || t,
-              data: {
-                ...prevEntry.data,
-                stale: true,
-                cachedFallback: true,
-                dataStatus: 'published',
-                sourceError: 'exchange_klines_unavailable'
-              }
-            };
-          }
-          continue;
-        }
-
-        if ((range === '1Y' || range === '3Y') && triedCrypto3Y) {
-          const basePts = crypto3YHit?.points
-            ? (range === '1Y'
-              ? validateHistoryPoints(crypto3YHit.points, '1Y', t, false, curCryptoPrice, false, liveRefTs)
-              : crypto3YHit.points)
-            : [];
-          const pts = basePts.length >= 2 ? resampleHistoryPointsForRange(basePts, range) : [];
-          if (pts.length >= 2 && hasSufficientRangeCoverage(pts, range)) {
-            const meta = buildHistoryMetadata({
-              id: assetId,
-              range,
-              source: crypto3YHit.name,
-              chartSource: crypto3YHit.name,
               points: pts,
               liveItem,
               nowSec: t,
@@ -1442,15 +1408,15 @@ export async function history(env, url, ctx = null) {
     }
   };
 
-  // ۰. برای بازه 1D، اسنپ‌شات کانونیکال اسپارک سرور اولویت نخست است تا نمودار کوچک و نمودار روزانه ۱۰۰٪ یکسان باشند
-  if (range === '1D') {
+  const tryServeCanonicalSpark1D = async (useCoordinator = false) => {
+    if (range !== '1D') return null;
     try {
-      const sparksSnap = getIsolateSparksSnapshot() || (await getSparks(env));
+      const sparksSnap = getIsolateSparksSnapshot() || (await getSparks(env, { skipCoordinator: !useCoordinator }));
       const sparkEntry = sparksSnap?.sparks?.[id];
       const sparksAt = Number(sparksSnap?.checkedAt || sparksSnap?.updatedAt || 0);
       const sparkFreshLimit = Math.max(ttlSec, getSnapshotStaleS(env));
       if (sparkEntry && (sparkEntry.r || '1D') === '1D' && Array.isArray(sparkEntry.p) && sparkEntry.p.length >= 2) {
-        const pricesSnap = await getPrices(env).catch(() => null);
+        const pricesSnap = getIsolatePricesSnapshot() || (await getPrices(env, { skipCoordinator: !useCoordinator }).catch(() => null));
         const liveItem = pricesSnap?.items?.[id] || null;
         const sparkPayload = buildHistoryPayloadFromSparkEntry({
           id,
@@ -1468,7 +1434,12 @@ export async function history(env, url, ctx = null) {
         }
       }
     } catch {}
-  }
+    return null;
+  };
+
+  // ۰. برای بازه 1D، اسنپ‌شات کانونیکال اسپارک سرور در Isolate/KV اولویت نخست است (بدون تماس با DO روی KV گرم)
+  const kvSparkHit = await tryServeCanonicalSpark1D(false);
+  if (kvSparkHit) return kvSparkHit;
 
   // ۱. بررسی کش حافظه Isolate (شامل باندل آماده سرور و کش هر نمودار)
   const mem = historyMemCache.get(cacheKey);
@@ -1550,6 +1521,11 @@ export async function history(env, url, ctx = null) {
       }
     }
   } catch {}
+
+  if (range === '1D' && hasPriceCoordinator(env)) {
+    const doSparkHit = await tryServeCanonicalSpark1D(true);
+    if (doSparkHit) return doSparkHit;
+  }
 
   if (isPrecomputed && hasPriceCoordinator(env)) {
     try {

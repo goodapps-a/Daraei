@@ -29,9 +29,9 @@ export function registerStaticRoutes(app: express.Express, ctx: PreviewContext) 
   app.get('/manifest.webmanifest', (_req, res) => {
     res.setHeader('content-type', 'application/manifest+json; charset=utf-8');
     res.json({
-      name: 'دارایی من',
-      short_name: 'دارایی من',
-      description: 'پیگیری قیمت طلا، ارز و رمزارز و مدیریت سبد دارایی',
+      name: 'Maallet',
+      short_name: 'Maallet',
+      description: 'مالت (Maallet.ir) — پیگیری قیمت طلا، ارز و رمزارز و مدیریت سبد سرمایه‌گذاری',
       lang: 'fa',
       dir: 'rtl',
       start_url: '/?source=pwa',

@@ -4,9 +4,9 @@ import { ICON192, ICON512, ICONM, ICON180 } from '../static/pwa-icons.js';
 
 export const MANIFEST = {
   id: '/',
-  name: 'دارایی من',
-  short_name: 'دارایی من',
-  description: 'پیگیری قیمت طلا، ارز و رمزارز و مدیریت سبد دارایی',
+  name: 'Maallet',
+  short_name: 'Maallet',
+  description: 'مالت (Maallet.ir) — پیگیری قیمت طلا، ارز و رمزارز و مدیریت سبد سرمایه‌گذاری',
   lang: 'fa',
   dir: 'rtl',
   start_url: '/?source=pwa',

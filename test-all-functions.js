@@ -2878,7 +2878,7 @@ test('candle timestamps standardize on openTime across Binance and other exchang
     const body = await res.json();
     assert.equal(body.source, 'binance');
     assert.deepEqual(body.points, [[openSecA, 91050], [openSecB, 91180]]);
-    assert.equal(body.resolution, '30m');
+    assert.equal(body.resolution, '5m');
     assert.equal(body.dataStatus, 'live');
     assert.equal(body.lastDataAt, openSecB);
   } finally {
@@ -2956,7 +2956,7 @@ test('recordD1DomesticHistory preserves real sourceTimestamp for old/unchanged p
   });
   assert.equal(meta.priceSource, 'nerkhara');
   assert.equal(meta.lastDataAt, realUpstreamTs);
-  assert.equal(meta.resolution, '5m');
+  assert.equal(meta.resolution, '1h');
   assert.equal(meta.dataStatus, 'published');
 });
 
@@ -3381,7 +3381,7 @@ test('IQD fractional history precision, chartGeometry vertical scaling on 177-17
   // 3. Evaluate actual chart functions from src/index.html for IQD 177 & 178 (0.56% move)
   const html = assembleFrontendHtml();
   assert.doesNotMatch(html, /paintChart\(box,\s*pts,\s*chartColor,\s*valFormatter,\s*\{\s*isDaily:\s*res\.isDaily,\s*range:\s*res\.apiRange \|\| range,\s*isDomestic:\s*false/);
-  assert.ok(html.includes('paintChart(box,pts,chartColor,(n,dec)=>quote(a,n,dec),{isDaily:isDailyTooltip,range,isDomestic});'));
+  assert.ok(html.includes('paintChart(box,pts,chartColor,(n,dec)=>quote(a,n,dec),{isDaily:isDailyTooltip,range,isDomestic,rangeStartTs,rangeEndTs:anchorEndTs});'));
 
   const fnStart = html.indexOf('function isDomesticMarketAsset(');
   const fnEnd = html.indexOf('function paintChart(');
@@ -6307,8 +6307,9 @@ test('domestic 1H/1D charts and /api/sparks eliminate cross-source zigzag across
     const sparksBody = await sparksRes.json();
     assert.equal(sparksRes.status, 200);
     assert.equal(sparksBody.sparks.usd.u, 'nerkhara');
-    assert.equal(sparksBody.sparks.usd.p.some((p) => p[1] === 94300), false, 'USD sparkline must exclude cross-source Bonbast spike');
-    assert.deepEqual(sparksBody.sparks.usd.p.map((p) => p[1]), [90800, 91000, 91200, 91500, 91600]);
+    assert.equal(sparksBody.sparks.usd.p.some((p) => p[1] === 94300 || p[1] === 87000 || p[1] === 87200), false, 'USD sparkline must exclude cross-source Bonbast spike and mismatched iran_market anchor');
+    assert.equal(sparksBody.sparks.usd.p[0][1], 90800);
+    assert.equal(sparksBody.sparks.usd.p.at(-1)[1], 91600);
     assert.deepEqual(body1d.points.map((p) => p[1]), sparksBody.sparks.usd.p.map((p) => p[1]), '1D chart and server sparkline must share aligned 24h NerkhAra anchor');
 
     // Check USDT Wallex history path remains intact and ignores non-Wallex live tail (95200 from nerkhara)

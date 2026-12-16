@@ -121,6 +121,7 @@ export const CLIENT_APP_MODULES = [
       'spark',
       'lineChart',
       'normalizeChartPoints',
+      'getMissingLeftHistoryInfo',
       'chartGeometry',
       'getClientGapThresholdSec',
       'splitClientChartGapSegments',

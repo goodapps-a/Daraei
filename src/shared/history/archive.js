@@ -15,8 +15,7 @@ import {
   isArchiveAnchorCompatible,
   isLivePointCompatibleWithChart,
   parseArchiveRecTs,
-  resampleHistoryPointsForRange,
-  HISTORY_RESAMPLE_TARGET_POINTS
+  resampleHistoryPointsForRange
 } from './series.js';
 
 export function extractIranMarket1DAnchors(jIm, { windowStart, upperBoundTs, nowSec }) {
@@ -179,7 +178,7 @@ export async function resolveArchiveHistory({
 
   const span = CHART_RANGES[range] || 86400;
   const minTs = nowSec - span;
-  const maxSlice = range === '3D' ? 10 : range === '1W' ? 18 : range === '1M' ? 45 : range === '3Y' ? 1200 : 400;
+  const maxSlice = range === '3D' ? 72 : range === '1W' ? 48 : range === '1M' ? 90 : range === '3Y' ? 1200 : 400;
   const liveSrc = normalizeHistorySourceTag(liveItem?.src);
   const curPrice = (liveItem && Number(liveItem.price) > 0 && !isPriceItemStale(liveItem, id, nowSec))
     ? preservePricePrecision(liveItem.price)
@@ -247,7 +246,11 @@ export async function resolveArchiveHistory({
         if (compatibleAnchor) {
           const finalOut = dedupeSortedPairs([...compatibleAnchor.pts, ...deduped]);
           if (finalOut.length >= 2) {
-            return { points: finalOut, source: 'd1_intraday', chartSource: canonicalSrc || compatibleAnchor.src || null };
+            return {
+              points: range === '1D' ? resampleHistoryPointsForRange(finalOut, '1D', { include1D: true }) : finalOut,
+              source: 'd1_intraday',
+              chartSource: canonicalSrc || compatibleAnchor.src || null
+            };
           }
         }
       } else {
@@ -267,16 +270,23 @@ export async function resolveArchiveHistory({
           }
           const finalOut = dedupeSortedPairs(merged);
           if (finalOut.length >= 2) {
-            return { points: finalOut, source: 'd1_intraday', chartSource: singleArchive.src || null };
+            return {
+              points: range === '1D' ? resampleHistoryPointsForRange(finalOut, '1D', { include1D: true }) : finalOut,
+              source: 'd1_intraday',
+              chartSource: singleArchive.src || null
+            };
           }
         }
       }
     }
 
-    return { points: deduped.length >= 2 ? deduped : [], source: 'd1_intraday', chartSource: canonicalSrc || null };
+    const outIntraday = deduped.length >= 2
+      ? (range === '1D' ? resampleHistoryPointsForRange(deduped, '1D', { include1D: true }) : deduped)
+      : [];
+    return { points: outIntraday, source: 'd1_intraday', chartSource: canonicalSrc || null };
   }
 
-  const rawTail = (range === '3D' || range === '1W') && typeof adapters.getRecentIntradayForMultiTail === 'function'
+  const rawTail = (range === '3D' || range === '1W' || range === '1M') && typeof adapters.getRecentIntradayForMultiTail === 'function'
     ? await adapters.getRecentIntradayForMultiTail(id, minTs, nowSec)
     : [];
   const recentIntradayForTail = Array.isArray(rawTail) ? rawTail : [];
@@ -298,13 +308,8 @@ export async function resolveArchiveHistory({
     }
   };
 
-  const finalizeMultiDaySeries = (pts, sourceTag) => {
+  const finalizeMultiDaySeries = (pts) => {
     if (!Array.isArray(pts) || pts.length < 2) return pts || [];
-    // برای داده‌های خام d1_intraday در دیتابیس تازه/کم‌داده، نقاط دقیق فقط وقتی بیش از سقف بازه باشند نمونه‌برداری می‌شوند
-    const targetCap = HISTORY_RESAMPLE_TARGET_POINTS[range] || 0;
-    if (sourceTag === 'd1_intraday' && targetCap > 0 && pts.length <= targetCap) {
-      return pts;
-    }
     return resampleHistoryPointsForRange(pts, range);
   };
 
@@ -402,9 +407,9 @@ export function hasSufficientD1MultiDayCoverage(points, range, nowSec = Math.flo
   const firstTs = Number(points[0]?.[0] || 0);
   const lastTs = Number(points[points.length - 1]?.[0] || 0);
   if (!(firstTs > 1500000000) || !(lastTs > firstTs)) return false;
-  if (range === '3D') return points.length >= 6 && firstTs <= nowSec - 36 * 3600;
-  if (range === '1W') return points.length >= 8 && firstTs <= nowSec - 3 * 86400;
-  if (range === '1M') return points.length >= 12 && firstTs <= nowSec - 10 * 86400;
+  if (range === '3D') return points.length >= 4 && firstTs <= nowSec - 18 * 3600;
+  if (range === '1W') return points.length >= 6 && firstTs <= nowSec - 2 * 86400;
+  if (range === '1M') return points.length >= 10 && firstTs <= nowSec - 7 * 86400;
   if (range === '1Y' || range === '3Y') return points.length >= 15 && firstTs <= nowSec - 60 * 86400;
   return false;
 }

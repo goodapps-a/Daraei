@@ -53,9 +53,13 @@ let inMemoryPrices = null;
 let inMemoryPricesTime = 0;
 let inMemoryPricesLoadedAt = 0;
 let inMemoryCoordinatorReadAt = 0;
+let inMemoryPricesDoPromise = null;
+let inMemoryPricesKvPromise = null;
 let inMemorySparks = null;
 let inMemorySparksLoadedAt = 0;
 let inMemorySparksCoordReadAt = 0;
+let inMemorySparksDoPromise = null;
+let inMemorySparksKvPromise = null;
 let inMemorySparksCooldowns = null;
 let inMemorySparksDirtySince = null;
 let inMemorySparksDirtyRev = null;
@@ -147,9 +151,13 @@ export function clearSnapshotsState() {
   inMemoryPricesTime = 0;
   inMemoryPricesLoadedAt = 0;
   inMemoryCoordinatorReadAt = 0;
+  inMemoryPricesDoPromise = null;
+  inMemoryPricesKvPromise = null;
   inMemorySparks = null;
   inMemorySparksLoadedAt = 0;
   inMemorySparksCoordReadAt = 0;
+  inMemorySparksDoPromise = null;
+  inMemorySparksKvPromise = null;
   inMemorySparksCooldowns = null;
   inMemorySparksDirtySince = null;
   inMemorySparksDirtyRev = null;
@@ -452,60 +460,92 @@ export const getSparks = async (env, opts = {}) => {
   const hasCoordinator = !opts.skipCoordinator && hasPriceCoordinator(env);
 
   if (hasCoordinator) {
-    if (!force && inMemorySparksCoordReadAt > 0 && t - inMemorySparksCoordReadAt < COORDINATOR_READ_TTL_S) {
-      return inMemorySparks || emptySparksSnapshot();
+    if (!force && hasCur && inMemorySparksCoordReadAt > 0 && t - inMemorySparksCoordReadAt < COORDINATOR_READ_TTL_S) {
+      return inMemorySparks;
     }
-    inMemorySparksCoordReadAt = t;
-    try {
-      const stub = getPriceCoordinatorStub(env);
-      const coordRes = await stub.fetch(new Request('https://price-coordinator.internal/sparks', { method: 'GET' }));
-      if (coordRes && coordRes.ok) {
-        const body = await coordRes.json();
-        if (Number.isFinite(Number(body?.cacheVersion))) {
-          syncIsolateCacheVersion(body.cacheVersion, t);
-        }
-        if (body && body.cooldowns && typeof body.cooldowns === 'object') {
-          inMemorySparksCooldowns = body.cooldowns;
-        }
-        if (body && body.dirtySince && typeof body.dirtySince === 'object') {
-          inMemorySparksDirtySince = body.dirtySince;
-        }
-        if (body && body.dirtyRev && typeof body.dirtyRev === 'object') {
-          inMemorySparksDirtyRev = body.dirtyRev;
-        }
-        if (body && body.snapshot && body.snapshot.sparks && Object.keys(body.snapshot.sparks).length > 0) {
-          syncIsolateSparks(body.snapshot);
-          return inMemorySparks;
-        }
-      }
-    } catch {}
-  } else if (!force && hasCur && inMemorySparksLoadedAt > 0 && t - inMemorySparksLoadedAt < Math.min(freshnessS, 30)) {
-    return inMemorySparks;
+    if (!force && inMemorySparksDoPromise) {
+      return inMemorySparksDoPromise;
+    }
+  } else {
+    if (!force && hasCur && inMemorySparksLoadedAt > 0 && t - inMemorySparksLoadedAt < Math.min(freshnessS, 30)) {
+      return inMemorySparks;
+    }
+    if (!force && !opts.skipKvRead && inMemorySparksKvPromise) {
+      return inMemorySparksKvPromise;
+    }
   }
 
-  const kvRefreshNeeded = !inMemorySparksLoadedAt || force || !hasCur || t - inMemorySparksLoadedAt >= Math.min(freshnessS, 30);
-  if (!opts.skipKvRead && kvRefreshNeeded) {
-    inMemorySparksLoadedAt = t;
-    if (hasPricesKv(env)) {
-      const snap = await readSparksKvSnapshot(env);
-      if (snap) {
-        syncIsolateSparks(snap);
-      }
-    } else if (env && env.DB) {
+  const runRead = async () => {
+    if (hasCoordinator) {
+      inMemorySparksCoordReadAt = nowS();
       try {
-        const row = await kvGet(env, SPARKS_SNAPSHOT_KEY);
-        if (row && row.v) {
-          const parsed = JSON.parse(row.v);
-          if (parsed && parsed.sparks && Object.keys(parsed.sparks).length > 0) {
-            if (!parsed.checkedAt) parsed.checkedAt = parsed.updatedAt || row.updated_at || 0;
-            syncIsolateSparks(parsed);
+        const stub = getPriceCoordinatorStub(env);
+        const coordRes = await stub.fetch(new Request('https://price-coordinator.internal/sparks', { method: 'GET' }));
+        if (coordRes && coordRes.ok) {
+          const body = await coordRes.json();
+          if (Number.isFinite(Number(body?.cacheVersion))) {
+            syncIsolateCacheVersion(body.cacheVersion, nowS());
+          }
+          if (body && body.cooldowns && typeof body.cooldowns === 'object') {
+            inMemorySparksCooldowns = body.cooldowns;
+          }
+          if (body && body.dirtySince && typeof body.dirtySince === 'object') {
+            inMemorySparksDirtySince = body.dirtySince;
+          }
+          if (body && body.dirtyRev && typeof body.dirtyRev === 'object') {
+            inMemorySparksDirtyRev = body.dirtyRev;
+          }
+          if (body && body.snapshot && body.snapshot.sparks && Object.keys(body.snapshot.sparks).length > 0) {
+            syncIsolateSparks(body.snapshot);
+            return inMemorySparks;
           }
         }
       } catch {}
     }
-  }
 
-  return inMemorySparks || emptySparksSnapshot();
+    const curAfterDo = Boolean(inMemorySparks && inMemorySparks.sparks && Object.keys(inMemorySparks.sparks).length > 0);
+    const curT = nowS();
+    const kvRefreshNeeded = !inMemorySparksLoadedAt || force || !curAfterDo || curT - inMemorySparksLoadedAt >= Math.min(freshnessS, 30);
+    if (!opts.skipKvRead && kvRefreshNeeded) {
+      inMemorySparksLoadedAt = curT;
+      if (hasPricesKv(env)) {
+        const snap = await readSparksKvSnapshot(env);
+        if (snap) {
+          syncIsolateSparks(snap);
+        }
+      } else if (env && env.DB) {
+        try {
+          const row = await kvGet(env, SPARKS_SNAPSHOT_KEY);
+          if (row && row.v) {
+            const parsed = JSON.parse(row.v);
+            if (parsed && parsed.sparks && Object.keys(parsed.sparks).length > 0) {
+              if (!parsed.checkedAt) parsed.checkedAt = parsed.updatedAt || row.updated_at || 0;
+              syncIsolateSparks(parsed);
+            }
+          }
+        } catch {}
+      }
+    }
+
+    return inMemorySparks || emptySparksSnapshot();
+  };
+
+  if (force) {
+    return runRead();
+  }
+  if (hasCoordinator) {
+    inMemorySparksDoPromise = runRead().finally(() => {
+      inMemorySparksDoPromise = null;
+    });
+    return inMemorySparksDoPromise;
+  }
+  if (!opts.skipKvRead) {
+    inMemorySparksKvPromise = runRead().finally(() => {
+      inMemorySparksKvPromise = null;
+    });
+    return inMemorySparksKvPromise;
+  }
+  return runRead();
 };
 
 export function publicSparks(snap, env = null, nowOverride = null, opts = {}) {
@@ -698,51 +738,83 @@ export const getPrices = async (env, opts = {}) => {
     if (!force && hasCur && inMemoryCoordinatorReadAt > 0 && t - inMemoryCoordinatorReadAt < COORDINATOR_READ_TTL_S) {
       return inMemoryPrices;
     }
-    inMemoryCoordinatorReadAt = t;
-    try {
-      const stub = getPriceCoordinatorStub(env);
-      const coordRes = await stub.fetch('https://price-coordinator.internal/snapshot', { method: 'GET' });
-      if (coordRes && coordRes.ok) {
-        const body = await coordRes.json();
-        if (Number.isFinite(Number(body?.cacheVersion))) {
-          syncIsolateCacheVersion(body.cacheVersion, t);
-        }
-        if (body && body.snapshot && body.snapshot.items && Object.keys(body.snapshot.items).length > 0) {
-          syncIsolateSnapshot(body.snapshot);
-          return inMemoryPrices;
-        }
-      }
-    } catch {}
-  } else if (!force && hasCur && inMemoryPricesLoadedAt > 0 && t - inMemoryPricesLoadedAt < Math.min(freshnessS, 15)) {
-    return inMemoryPrices;
+    if (!force && inMemoryPricesDoPromise) {
+      return inMemoryPricesDoPromise;
+    }
+  } else {
+    if (!force && hasCur && inMemoryPricesLoadedAt > 0 && t - inMemoryPricesLoadedAt < Math.min(freshnessS, 15)) {
+      return inMemoryPrices;
+    }
+    if (!force && !opts.skipKvRead && inMemoryPricesKvPromise) {
+      return inMemoryPricesKvPromise;
+    }
   }
 
-  // ۲. مخزن مشترک پشتیبان: Cloudflare KV یا جدول kv در D1 (بدون هیچ درخواست خارجی)
-  const kvRefreshNeeded = !inMemoryKvLoaded || force || !hasCur || t - inMemoryKvLoadedAt >= Math.min(freshnessS, 30);
-  if (!opts.skipKvRead && kvRefreshNeeded) {
-    inMemoryKvLoaded = true;
-    inMemoryKvLoadedAt = t;
-    if (hasPricesKv(env)) {
-      const snap = await readPricesKvSnapshot(env);
-      if (snap) {
-        syncIsolateSnapshot(snap);
-        lastKvSnapshotSig = computeSnapshotSignature(snap.items, snap.lastHistory);
-      }
-    } else if (env && env.DB) {
+  const runRead = async () => {
+    if (hasCoordinator) {
+      inMemoryCoordinatorReadAt = nowS();
       try {
-        const row = await kvGet(env, KV_SNAPSHOT_KEY);
-        if (row && row.v) {
-          const parsed = JSON.parse(row.v);
-          if (parsed && parsed.items && Object.keys(parsed.items).length > 0) {
-            if (!parsed.checkedAt) parsed.checkedAt = parsed.updatedAt || row.updated_at || 0;
-            syncIsolateSnapshot(parsed);
+        const stub = getPriceCoordinatorStub(env);
+        const coordRes = await stub.fetch('https://price-coordinator.internal/snapshot', { method: 'GET' });
+        if (coordRes && coordRes.ok) {
+          const body = await coordRes.json();
+          if (Number.isFinite(Number(body?.cacheVersion))) {
+            syncIsolateCacheVersion(body.cacheVersion, nowS());
+          }
+          if (body && body.snapshot && body.snapshot.items && Object.keys(body.snapshot.items).length > 0) {
+            syncIsolateSnapshot(body.snapshot);
+            return inMemoryPrices;
           }
         }
       } catch {}
     }
-  }
 
-  return inMemoryPrices || emptyCanonicalSnapshot();
+    // ۲. مخزن مشترک پشتیبان: Cloudflare KV یا جدول kv در D1 (بدون هیچ درخواست خارجی)
+    const curAfterDo = Boolean(inMemoryPrices && inMemoryPrices.items && Object.keys(inMemoryPrices.items).length > 0);
+    const curT = nowS();
+    const kvRefreshNeeded = !inMemoryKvLoaded || force || !curAfterDo || curT - inMemoryKvLoadedAt >= Math.min(freshnessS, 30);
+    if (!opts.skipKvRead && kvRefreshNeeded) {
+      inMemoryKvLoaded = true;
+      inMemoryKvLoadedAt = curT;
+      if (hasPricesKv(env)) {
+        const snap = await readPricesKvSnapshot(env);
+        if (snap) {
+          syncIsolateSnapshot(snap);
+          lastKvSnapshotSig = computeSnapshotSignature(snap.items, snap.lastHistory);
+        }
+      } else if (env && env.DB) {
+        try {
+          const row = await kvGet(env, KV_SNAPSHOT_KEY);
+          if (row && row.v) {
+            const parsed = JSON.parse(row.v);
+            if (parsed && parsed.items && Object.keys(parsed.items).length > 0) {
+              if (!parsed.checkedAt) parsed.checkedAt = parsed.updatedAt || row.updated_at || 0;
+              syncIsolateSnapshot(parsed);
+            }
+          }
+        } catch {}
+      }
+    }
+
+    return inMemoryPrices || emptyCanonicalSnapshot();
+  };
+
+  if (force) {
+    return runRead();
+  }
+  if (hasCoordinator) {
+    inMemoryPricesDoPromise = runRead().finally(() => {
+      inMemoryPricesDoPromise = null;
+    });
+    return inMemoryPricesDoPromise;
+  }
+  if (!opts.skipKvRead) {
+    inMemoryPricesKvPromise = runRead().finally(() => {
+      inMemoryPricesKvPromise = null;
+    });
+    return inMemoryPricesKvPromise;
+  }
+  return runRead();
 };
 
 export function publicPrices(p, env = null, nowOverride = null) {

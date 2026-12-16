@@ -16,7 +16,7 @@ if ('serviceWorker' in navigator) {
     }).catch(function() {});
   });
 }
-</script><link rel="manifest" href="/manifest.webmanifest"><link rel="icon" type="image/svg+xml" href="/favicon.svg"><link rel="icon" type="image/png" sizes="192x192" href="/icons/icon-192.png"><link rel="icon" type="image/png" sizes="512x512" href="/icons/icon-512.png"><link rel="apple-touch-icon" href="/apple-touch-icon.png"><meta name="mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-status-bar-style" id="appleStatusMeta" content="black-translucent"><meta name="apple-mobile-web-app-title" content="دارایی من"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="color-scheme" id="colorSchemeMeta" content="light dark"><meta name="theme-color" id="themeColorMeta" content="#0b0d11"><meta name="description" content="دارایی من؛ داشبورد تعاملی پیگیری طلا، ارز و رمزارز و مدیریت سبد سرمایه‌گذاری"><title>دارایی من (Darayi)</title>
+</script><link rel="manifest" href="/manifest.webmanifest"><link rel="icon" type="image/svg+xml" href="/favicon.svg"><link rel="icon" type="image/png" sizes="192x192" href="/icons/icon-192.png"><link rel="icon" type="image/png" sizes="512x512" href="/icons/icon-512.png"><link rel="apple-touch-icon" href="/apple-touch-icon.png"><meta name="mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-status-bar-style" id="appleStatusMeta" content="black-translucent"><meta name="apple-mobile-web-app-title" content="Maallet"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="color-scheme" id="colorSchemeMeta" content="light dark"><meta name="theme-color" id="themeColorMeta" content="#0b0d11"><meta name="description" content="مالت (Maallet.ir)؛ داشبورد تعاملی پیگیری طلا، ارز و رمزارز و مدیریت سبد سرمایه‌گذاری"><title>مالت | Maallet</title>
 <script>
 try {
   var _stRaw = localStorage.getItem('darayi-v5');
@@ -58,7 +58,7 @@ try {
         </svg>
       </span>
       <div class="brand-live-slot">
-        <span class="brand-title">دارایی من</span>
+        <span class="brand-title">داشبورد</span>
         <button type="button" class="brand-status-pill js-server-status" id="homeServerStatus" aria-live="polite" title="وضعیت اتصال">
           <span class="server-status-dot"></span>
           <span class="brand-status-detail">
@@ -477,8 +477,8 @@ try {
       theme: 'gold',
       mode: document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light',
       speed: 1.25,
-      dx: -3,
-      words: ['دارایی', 'من'],
+      dx: 0,
+      text: 'maallet',
       onDone: function() {
         if (window.onSplashDone) window.onSplashDone();
       }

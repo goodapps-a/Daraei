@@ -2,7 +2,7 @@
 // تمام قیمت‌ها از جمله تتر (USDT/IRT) صرفاً از اسنپ‌شات مرکزی سرور (/api/prices) دریافت می‌شوند؛ مرورگر هرگز مستقیماً به صرافی‌ها متصل نمی‌شود.
 let chartReq=0;const RANGE_LABEL={'1H':'۱ ساعت اخیر','1D':'۲۴ ساعت اخیر','3D':'۳ روز اخیر','1W':'۱ هفته اخیر','1M':'۱ ماه اخیر','1Y':'۱ سال اخیر','3Y':'۳ سال اخیر'};
 const CLIENT_RANGES={'1H':3600,'1D':86400,'3D':259200,'1W':604800,'1M':2592000,'1Y':31536000,'3Y':94608000};
-const CLIENT_MIN_RANGE_SPAN_SEC={'3D':129600,'1W':302400,'1M':864000,'1Y':5184000,'3Y':34560000};
+const CLIENT_MIN_RANGE_SPAN_SEC={'3D':21600,'1W':86400,'1M':172800,'1Y':604800,'3Y':604800};
 function hasClientRangeCoverage(pts, range, skipCoverage = false) {
   if (!Array.isArray(pts) || pts.length < 2) return false;
   if (skipCoverage) return true;
@@ -106,7 +106,9 @@ const RESOLUTION_LABELS = {
   '1h': '۱ ساعته',
   '4h': '۴ ساعته',
   '6h': '۶ ساعته',
+  '8h': '۸ ساعته',
   '1d': 'روزانه',
+  '3d': '۳ روزه',
   '1w': 'هفتگی',
   '1mo': 'ماهانه'
 };
@@ -127,13 +129,19 @@ const CLIENT_HISTORY_TTL_MS = {
 function getClientHistoryTtlMs(range) {
   return CLIENT_HISTORY_TTL_MS[range] || 300000;
 }
-function formatChartResolutionLabel(res, range, isDomestic) {
+function formatChartResolutionLabel(res, range, isDomestic, id = '') {
   const k = String(res || '').toLowerCase();
   if (RESOLUTION_LABELS[k]) return RESOLUTION_LABELS[k];
-  if (isDomestic) {
-    return { '1H': '۵ دقیقه‌ای', '1D': '۵ دقیقه‌ای', '3D': '۴ ساعته', '1W': '۶ ساعته', '1M': 'روزانه', '1Y': 'هفتگی', '3Y': 'ماهانه' }[range] || 'روزانه';
-  }
-  return { '1H': '۱ دقیقه‌ای', '1D': '۳۰ دقیقه‌ای', '3D': '۴ ساعته', '1W': '۶ ساعته', '1M': 'روزانه', '1Y': 'هفتگی', '3Y': 'ماهانه' }[range] || '۳۰ دقیقه‌ای';
+  const isCrypto = !isDomestic && id !== 'usdt';
+  return {
+    '1H': isCrypto ? '۱ دقیقه‌ای' : '۵ دقیقه‌ای',
+    '1D': isCrypto ? '۵ دقیقه‌ای' : '۱ ساعته',
+    '3D': '۱ ساعته',
+    '1W': '۴ ساعته',
+    '1M': '۸ ساعته',
+    '1Y': 'روزانه',
+    '3Y': '۳ روزه'
+  }[range] || '۱ ساعته';
 }
 function renderDetailSourceMeta(a, range, pts, meta = null) {
   const box = $('#detailSourceMeta');
@@ -145,7 +153,7 @@ function renderDetailSourceMeta(a, range, pts, meta = null) {
   const itemTs = Number(a?.sourceTimestamp || 0) || Number(a?.updatedAt || 0);
   const lastAt = Math.max(Number(meta?.lastDataAt || 0), lastPtTs, itemTs);
   const timeText = lastAt > 1500000000 ? formatRelativeDate(lastAt) : '—';
-  const resText = formatChartResolutionLabel(meta?.resolution, range, isDomestic);
+  const resText = formatChartResolutionLabel(meta?.resolution, range, isDomestic, a?.id || '');
   let statusKey = String(meta?.dataStatus || '').toLowerCase();
   if (!DATA_STATUS_LABELS[statusKey]) {
     if (isDomestic) {
@@ -259,18 +267,20 @@ function drawDetail(){
   const firstPrice=pts[0][1],lastPrice=pts.at(-1)[1];
   const rangePct=firstPrice>0?((lastPrice-firstPrice)/firstPrice)*100:0;
   const chartColor=rangePct>=0?'#16865b':'#d84b55';
-  const isDailyTooltip = range === '1M' || range === '1Y' || range === '3Y' || (isDomestic && range !== '1D' && range !== '1H');
-  paintChart(box,pts,chartColor,(n,dec)=>quote(a,n,dec),{isDaily:isDailyTooltip,range,isDomestic});
-  const canonicalSparkRange = (typeof serverSparksMap !== 'undefined' && serverSparksMap && serverSparksMap[detailState.id]?.r === '1W') ? '1W' : '1D';
-  if (range === '1D' || range === canonicalSparkRange) {
-    renderSparkFromPoints(detailState.id, detailState.points, range, false, detailState.meta || null);
-  }
+  const isDailyTooltip = range === '1Y' || range === '3Y';
+  const rangeSpan = CLIENT_RANGES[range] || 0;
+  const nowSec = Math.floor(Date.now() / 1000);
+  const lastTs = pts.at(-1)[0];
+  const anchorEndTs = Math.abs(nowSec - lastTs) < Math.max(86400 * 7, rangeSpan * 0.25) ? Math.max(nowSec, lastTs) : lastTs;
+  const rangeStartTs = rangeSpan > 0 ? Math.max(1500000000, anchorEndTs - rangeSpan) : pts[0][0];
+  const missingInfo = getMissingLeftHistoryInfo(pts, { range, isDomestic, rangeStartTs, rangeEndTs: anchorEndTs });
+  paintChart(box,pts,chartColor,(n,dec)=>quote(a,n,dec),{isDaily:isDailyTooltip,range,isDomestic,rangeStartTs,rangeEndTs:anchorEndTs});
   if(hdrChange){
     hdrChange.innerHTML=`${fmtPctSign(rangePct)} <bdi dir="rtl">(${escapeHtml(RANGE_LABEL[range]||range)})</bdi>`;
     hdrChange.className='change '+(rangePct>=0?'up':'down');
   }
   $('#detailNote').textContent='تاریخچهٔ واقعی و تاییدشده قیمت ('+(RANGE_LABEL[range]||range)+')';
-  $('#detailRangeStart').textContent=formatAxisTime(pts[0][0],range,isDomestic);
+  $('#detailRangeStart').textContent=formatAxisTime(missingInfo.hasMissingLeft?missingInfo.rangeStartTs:pts[0][0],range,isDomestic);
   const cap=$('.detail-chart-caption');
   if(cap)cap.style.direction='ltr';
   const end=cap?.lastElementChild;

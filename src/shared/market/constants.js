@@ -208,12 +208,12 @@ export const CHART_RANGES = {
 
 export const CHART_KLINE_CONFIG = {
   '1H': ['1m', 60],
-  '1D': ['30m', 48],
-  '3D': ['4h', 18],
-  '1W': ['6h', 28],
-  '1M': ['1d', 30],
-  '1Y': ['1w', 52],
-  '3Y': ['1mo', 36]
+  '1D': ['5m', 288],
+  '3D': ['1h', 72],
+  '1W': ['4h', 42],
+  '1M': ['8h', 90],
+  '1Y': ['1d', 365],
+  '3Y': ['3d', 365]
 };
 
 export const PRIORITY_SPARK_CRYPTO_IDS = [

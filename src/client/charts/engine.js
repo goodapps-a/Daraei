@@ -47,7 +47,7 @@ function buildCanonicalSparkMeta(id, entry, curA = null) {
     chartSource: entry.u || normalizeClientSourceTag(entry.s) || null,
     priceSource: a?.source || entry.u || entry.s || null,
     lastDataAt: lastPtTs > 1500000000 ? lastPtTs : null,
-    resolution: isDom ? (entryRange === '1W' ? '6h' : '5m') : (id === 'usdt' ? '15m' : '30m'),
+    resolution: (isDom || id === 'usdt') ? (entryRange === '1W' ? '4h' : '1h') : '5m',
     dataStatus: isDom
       ? (typeof isClientTehranMarketOpen === 'function' && isClientTehranMarketOpen() && typeof isStale === 'function' && !isStale(a) ? 'live' : 'published')
       : (a?.stale ? 'published' : 'live'),
@@ -119,10 +119,36 @@ function normalizeChartPoints(rawPoints) {
   }
   return deduped;
 }
-function chartGeometry(points) {
+function getMissingLeftHistoryInfo(points, opts = {}) {
+  const pts = normalizeChartPoints(points);
+  if (pts.length < 2) return { hasMissingLeft: false, rangeStartTs: 0, rangeEndTs: 0 };
+  const range = String(opts.range || '1D');
+  const isDom = Boolean(opts.isDomestic);
+  const rangeMap = (typeof CLIENT_RANGES !== 'undefined' && CLIENT_RANGES) ? CLIENT_RANGES : { '1H': 3600, '1D': 86400, '3D': 259200, '1W': 604800, '1M': 2592000, '1Y': 31536000, '3Y': 94608000 };
+  const rangeSpan = Number(opts.rangeSpan) || Number(rangeMap[range]) || 0;
+  const rawStart = Number(opts.rangeStartTs);
+  const rawEnd = Number(opts.rangeEndTs);
+  const lastTs = pts[pts.length - 1][0];
+  const firstTs = pts[0][0];
+  const rangeEndTs = (Number.isFinite(rawEnd) && rawEnd > 1500000000) ? Math.max(rawEnd, lastTs) : lastTs;
+  const rangeStartTs = (Number.isFinite(rawStart) && rawStart > 1500000000)
+    ? Math.floor(rawStart)
+    : ((rangeSpan > 0 && Number.isFinite(rawEnd) && rawEnd > 1500000000) ? Math.max(1500000000, Math.floor(rangeEndTs - rangeSpan)) : 0);
+  if (!(rangeStartTs > 1500000000) || !(firstTs > rangeStartTs) || !(rangeEndTs > rangeStartTs)) {
+    return { hasMissingLeft: false, rangeStartTs, rangeEndTs };
+  }
+  const stepSec = range === '1H' ? (isDom ? 300 : 60) : (range === '1D' ? (isDom ? 3600 : 300) : (range === '3D' ? 3600 : (range === '1W' ? 14400 : (range === '1M' ? 28800 : (range === '1Y' ? 86400 : (range === '3Y' ? 259200 : 3600))))));
+  const minGap = Math.max(stepSec * 3, rangeSpan * 0.08);
+  const hasMissingLeft = (firstTs - rangeStartTs) > minGap;
+  return { hasMissingLeft, rangeStartTs, rangeEndTs };
+}
+function chartGeometry(points, bounds = null) {
   const pts = normalizeChartPoints(points);
   if (!pts.length) return [];
-  const vals = pts.map(p => p[1]), min = Math.min(...vals), max = Math.max(...vals), span = max - min || (min * 0.01 || 1), t0 = pts[0][0], t1 = pts.at(-1)[0];
+  const vals = pts.map(p => p[1]), min = Math.min(...vals), max = Math.max(...vals), span = max - min || (min * 0.01 || 1);
+  const rawT0 = pts[0][0], rawT1 = pts.at(-1)[0];
+  const t0 = (bounds && Number.isFinite(bounds.t0Override) && bounds.t0Override > 1500000000 && bounds.t0Override < rawT0) ? bounds.t0Override : rawT0;
+  const t1 = (bounds && Number.isFinite(bounds.t1Override) && bounds.t1Override > rawT1) ? bounds.t1Override : rawT1;
   return pts.map(p => [8 + ((p[0] - t0) / (t1 - t0 || 1)) * 624, 168 - ((p[1] - min) / span) * 140]);
 }
 function getClientGapThresholdSec(range='1D',isDomestic=false){
@@ -153,7 +179,7 @@ function splitClientChartGapSegments(points,range='1D',isDomestic=false){
   return segs;
 }
 function smoothPath(p){if(p.length<2)return '';let d=`M${p[0][0]},${p[0][1]}`;for(let i=1;i<p.length;i++){d+=` L${p[i][0]},${p[i][1]}`}return d}
-function chartSVG(points,color,fill=true,sparkMode=false,range='1D',isDomestic=false,splitTs=null){
+function chartSVG(points,color,fill=true,sparkMode=false,range='1D',isDomestic=false,splitTs=null,bounds=null){
   points=normalizeChartPoints(points);
   if(points.length<2)return '';
   const rawSegs=splitClientChartGapSegments(points,range,isDomestic);
@@ -168,14 +194,17 @@ function chartSVG(points,color,fill=true,sparkMode=false,range='1D',isDomestic=f
     const last=sp[sp.length-1];
     return `<svg style="direction:ltr;overflow:visible" viewBox="0 0 128 48" preserveAspectRatio="xMidYMid meet" role="img" aria-label="نمودار روند قیمت"><defs><linearGradient id="${gid}" x1="0" x2="0" y1="0" y2="1"><stop stop-color="${color}" stop-opacity=".34"/><stop offset="1" stop-color="${color}" stop-opacity="0"/></linearGradient></defs>${areaPaths}${strokeD?`<path d="${strokeD}" fill="none" stroke="${color}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>`:''}${singleDots}<circle class="spark-dot-halo" cx="${last[0]}" cy="${last[1]}" r="6.5" fill="${color}"/><circle class="spark-dot-core" cx="${last[0]}" cy="${last[1]}" r="3.2" fill="${color}" stroke="var(--paper, #ffffff)" stroke-width="1"/></svg>`;
   }
-  const p=chartGeometry(points),gid='chart-'+uid();
+  const missingInfo=bounds?getMissingLeftHistoryInfo(points,{range,isDomestic,rangeStartTs:bounds.rangeStartTs,rangeEndTs:bounds.rangeEndTs}):{hasMissingLeft:false,rangeStartTs:0,rangeEndTs:0};
+  const geomBounds=missingInfo.hasMissingLeft?{t0Override:missingInfo.rangeStartTs,t1Override:missingInfo.rangeEndTs}:null;
+  const p=chartGeometry(points,geomBounds),gid='chart-'+uid();
+  const missingMarkup=(missingInfo.hasMissingLeft&&p.length&&p[0][0]>12)?`<line class="chart-missing-history-line" x1="8" y1="${p[0][1]}" x2="${p[0][0]}" y2="${p[0][1]}" stroke="var(--muted, #94a3b8)" stroke-width="1.8" stroke-dasharray="5 5" stroke-linecap="round" opacity="0.85" vector-effect="non-scaling-stroke"/><circle class="chart-missing-history-dot" cx="${p[0][0]}" cy="${p[0][1]}" r="2.8" fill="var(--muted, #94a3b8)" stroke="var(--paper, #ffffff)" stroke-width="1" vector-effect="non-scaling-stroke"/>`:'';
   const hasPreSplit=Number.isFinite(splitTs)&&splitTs>points[0][0]&&splitTs<points[points.length-1][0];
   if(!hasPreSplit){
     const geomSegs=rawSegs.map(seg=>seg.map(([,idx])=>p[idx]));
     const areaPaths=fill?geomSegs.filter(seg=>seg.length>=2).map(seg=>{const d=smoothPath(seg);return `<path d="${d} L${seg[seg.length-1][0]},180 L${seg[0][0]},180 Z" fill="url(#${gid})"/>`;}).join(''):'';
     const strokeD=geomSegs.filter(seg=>seg.length>=2).map(smoothPath).join(' ');
     const singleDots=geomSegs.filter(seg=>seg.length===1).map(seg=>`<circle cx="${seg[0][0]}" cy="${seg[0][1]}" r="3" fill="${color}" stroke="var(--paper, #ffffff)" stroke-width="1.2"/>`).join('');
-    return `<svg style="direction:ltr" viewBox="0 0 640 180" preserveAspectRatio="none" role="img" aria-label="تاریخچه واقعی قیمت؛ زمان از چپ به راست"><defs><linearGradient id="${gid}" x1="0" x2="0" y1="0" y2="1"><stop stop-color="${color}" stop-opacity=".28"/><stop offset="1" stop-color="${color}" stop-opacity="0"/></linearGradient></defs>${areaPaths}${strokeD?`<path d="${strokeD}" fill="none" stroke="${color}" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" vector-effect="non-scaling-stroke"/>`:''}${singleDots}<g class="crosshair" visibility="hidden"><line y1="0" y2="180" stroke="${color}" stroke-dasharray="3 4" vector-effect="non-scaling-stroke"/></g></svg>`;
+    return `<svg style="direction:ltr" viewBox="0 0 640 180" preserveAspectRatio="none" role="img" aria-label="تاریخچه واقعی قیمت؛ زمان از چپ به راست"><defs><linearGradient id="${gid}" x1="0" x2="0" y1="0" y2="1"><stop stop-color="${color}" stop-opacity=".28"/><stop offset="1" stop-color="${color}" stop-opacity="0"/></linearGradient></defs>${missingMarkup}${areaPaths}${strokeD?`<path d="${strokeD}" fill="none" stroke="${color}" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" vector-effect="non-scaling-stroke"/>`:''}${singleDots}<g class="crosshair" visibility="hidden"><line y1="0" y2="180" stroke="${color}" stroke-dasharray="3 4" vector-effect="non-scaling-stroke"/></g></svg>`;
   }
   const preColor='#94a3b8';
   const preSegs=[],postSegs=[];
@@ -217,7 +246,7 @@ function chartSVG(points,color,fill=true,sparkMode=false,range='1D',isDomestic=f
   const singlePreDots=preSegs.filter(s=>s.length===1).map(s=>`<circle cx="${s[0][0]}" cy="${s[0][1]}" r="2.6" fill="${preColor}" stroke="var(--paper, #ffffff)" stroke-width="1"/>`).join('');
   const singlePostDots=postSegs.filter(s=>s.length===1).map(s=>`<circle cx="${s[0][0]}" cy="${s[0][1]}" r="3" fill="${color}" stroke="var(--paper, #ffffff)" stroke-width="1.2"/>`).join('');
   const splitDot=splitMarkerCoord?`<circle cx="${splitMarkerCoord[0]}" cy="${splitMarkerCoord[1]}" r="3.2" fill="${color}" stroke="${preColor}" stroke-width="1.4" vector-effect="non-scaling-stroke"/>`:'';
-  return `<svg style="direction:ltr" viewBox="0 0 640 180" preserveAspectRatio="none" role="img" aria-label="تاریخچه واقعی قیمت؛ بخش خاکستری پیش از خرید و بخش رنگی دوره نگهداری"><defs><linearGradient id="${gid}-pre" x1="0" x2="0" y1="0" y2="1"><stop stop-color="${preColor}" stop-opacity=".18"/><stop offset="1" stop-color="${preColor}" stop-opacity="0"/></linearGradient><linearGradient id="${gid}" x1="0" x2="0" y1="0" y2="1"><stop stop-color="${color}" stop-opacity=".28"/><stop offset="1" stop-color="${color}" stop-opacity="0"/></linearGradient></defs>${preAreas}${preStrokeD?`<path data-chart-phase="pre" d="${preStrokeD}" fill="none" stroke="${preColor}" stroke-width="2" stroke-opacity="0.85" stroke-linecap="round" stroke-linejoin="round" vector-effect="non-scaling-stroke"/>`:''}${postAreas}${postStrokeD?`<path data-chart-phase="post" d="${postStrokeD}" fill="none" stroke="${color}" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" vector-effect="non-scaling-stroke"/>`:''}${singlePreDots}${singlePostDots}${splitDot}<g class="crosshair" visibility="hidden"><line y1="0" y2="180" stroke="${color}" stroke-dasharray="3 4" vector-effect="non-scaling-stroke"/></g></svg>`;
+  return `<svg style="direction:ltr" viewBox="0 0 640 180" preserveAspectRatio="none" role="img" aria-label="تاریخچه واقعی قیمت؛ بخش خاکستری پیش از خرید و بخش رنگی دوره نگهداری"><defs><linearGradient id="${gid}-pre" x1="0" x2="0" y1="0" y2="1"><stop stop-color="${preColor}" stop-opacity=".18"/><stop offset="1" stop-color="${preColor}" stop-opacity="0"/></linearGradient><linearGradient id="${gid}" x1="0" x2="0" y1="0" y2="1"><stop stop-color="${color}" stop-opacity=".28"/><stop offset="1" stop-color="${color}" stop-opacity="0"/></linearGradient></defs>${missingMarkup}${preAreas}${preStrokeD?`<path data-chart-phase="pre" d="${preStrokeD}" fill="none" stroke="${preColor}" stroke-width="2" stroke-opacity="0.85" stroke-linecap="round" stroke-linejoin="round" vector-effect="non-scaling-stroke"/>`:''}${postAreas}${postStrokeD?`<path data-chart-phase="post" d="${postStrokeD}" fill="none" stroke="${color}" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" vector-effect="non-scaling-stroke"/>`:''}${singlePreDots}${singlePostDots}${splitDot}<g class="crosshair" visibility="hidden"><line y1="0" y2="180" stroke="${color}" stroke-dasharray="3 4" vector-effect="non-scaling-stroke"/></g></svg>`;
 }
 function paintChart(box, points, color, formatter, opts = {}) {
   points = normalizeChartPoints(points);
@@ -230,9 +259,24 @@ function paintChart(box, points, color, formatter, opts = {}) {
 
   let tip = box.querySelector(':scope > .chart-tooltip');
   let glowDot = box.querySelector(':scope > .chart-glow-dot');
+  const prevMissingLabel = box.querySelector(':scope > .chart-missing-history-label');
+  if (prevMissingLabel) prevMissingLabel.remove();
   const existingSvg = box.querySelector(':scope > svg');
   const splitTs = Number.isFinite(opts.splitTs) && opts.splitTs > 0 ? opts.splitTs : null;
-  const svgMarkup = chartSVG(points, color, true, false, opts.range || '1D', !!opts.isDomestic, splitTs);
+  const rangeStr = opts.range || '1D';
+  const missingInfo = getMissingLeftHistoryInfo(points, {
+    range: rangeStr,
+    isDomestic: !!opts.isDomestic,
+    rangeStartTs: opts.rangeStartTs,
+    rangeEndTs: opts.rangeEndTs
+  });
+  const svgBounds = missingInfo.hasMissingLeft
+    ? { rangeStartTs: missingInfo.rangeStartTs, rangeEndTs: missingInfo.rangeEndTs }
+    : null;
+  const geomBounds = missingInfo.hasMissingLeft
+    ? { t0Override: missingInfo.rangeStartTs, t1Override: missingInfo.rangeEndTs }
+    : null;
+  const svgMarkup = chartSVG(points, color, true, false, rangeStr, !!opts.isDomestic, splitTs, svgBounds);
 
   if (existingSvg && tip && glowDot) {
     const tmp = document.createElement('div');
@@ -254,7 +298,20 @@ function paintChart(box, points, color, formatter, opts = {}) {
   glowDot.style.setProperty('--dot-color', color);
   glowDot.style.setProperty('--dot-halo', color === '#d84b55' || color === '#fb7185' || color === '#f43f5e' ? 'rgba(244,63,94,0.24)' : 'rgba(16,185,129,0.24)');
 
-  const geom = chartGeometry(points), svg = box.querySelector('svg'), cross = box.querySelector('.crosshair');
+  const geom = chartGeometry(points, geomBounds), svg = box.querySelector('svg'), cross = box.querySelector('.crosshair');
+  if (missingInfo.hasMissingLeft && geom.length && geom[0][0] > 12) {
+    const xFirst = geom[0][0];
+    const yFirst = geom[0][1];
+    const midX = (8 + xFirst) / 2;
+    const leftPct = Math.max(12, Math.min(82, (midX / 640) * 100));
+    const topPct = Math.max(14, Math.min(86, (yFirst / 180) * 100));
+    const missingLabel = document.createElement('div');
+    missingLabel.className = 'chart-missing-history-label';
+    missingLabel.textContent = 'تاریخچه موجود نیست';
+    missingLabel.style.left = leftPct + '%';
+    missingLabel.style.top = topPct + '%';
+    box.appendChild(missingLabel);
+  }
   box.tabIndex = 0;
 
   const isModalChart = box.id === 'detailChart';
@@ -274,6 +331,15 @@ function paintChart(box, points, color, formatter, opts = {}) {
   const showAtX = (rawX, interactive = true) => {
     if (!geom.length) return;
     const minX = geom[0][0], maxX = geom[geom.length - 1][0];
+    if (missingInfo.hasMissingLeft && rawX < minX - 4) {
+      tip.hidden = true;
+      cross.setAttribute('visibility', 'hidden');
+      const last = geom[geom.length - 1];
+      positionDot(last[0], last[1], false);
+      for (const m of modalLives) m.el.innerHTML = m.orig;
+      if (portLiveEl && origPortText) portLiveEl.innerHTML = origPortText;
+      return;
+    }
     const clampedX = Math.max(minX, Math.min(maxX, rawX));
 
     // اتصال دقیق به نزدیک‌ترین نقطه واقعی ثبت‌شده (بدون هیچ‌گونه درون‌یابی خطی یا ساخت قیمت/ساعت فرضی بین دو نقطه)
