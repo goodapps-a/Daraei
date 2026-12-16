@@ -323,21 +323,44 @@ export async function resolveArchiveHistory({
       }
     }
 
-    const earlierDaily = compatibleTail.length >= 2
-      ? out.filter((d) => d[0] < compatibleTail[0][0] - 1800)
+    let activeTail = compatibleTail;
+    let tailUsedSource = archSource;
+    if (activeTail.length < 2 && sortedTail.length >= 2) {
+      const tailSel = selectSeries(sortedTail, {
+        preferredSource: liveSrc,
+        minTs,
+        maxTs: nowSec + 60
+      });
+      const candTail = tailSel.points;
+      if (candTail.length >= 2) {
+        const firstTailTs = candTail[0][0];
+        const firstTailVal = candTail[0][1];
+        const anchorBar = out.filter((d) => d[0] <= firstTailTs).at(-1)
+          || out.find((d) => d[0] >= firstTailTs && d[0] - firstTailTs <= 43200)
+          || out[0];
+        const anchorVal = Number(anchorBar?.[1] || 0);
+        if (anchorVal > 0 && Math.abs(firstTailVal - anchorVal) / anchorVal <= 0.015) {
+          activeTail = candTail.map((p) => [p[0], p[1]]);
+          tailUsedSource = tailSel.canonicalSource || archSource;
+        }
+      }
+    }
+
+    const earlierDaily = activeTail.length >= 2
+      ? out.filter((d) => d[0] < activeTail[0][0] - 1800)
       : out;
-    const minTailAfter = compatibleTail.length >= 2 ? 0 : (out.at(-1)?.[0] || 0);
-    const tailToAppend = compatibleTail.length >= 2
-      ? compatibleTail
-      : compatibleTail.filter((p) => p[0] > minTailAfter);
+    const minTailAfter = activeTail.length >= 2 ? 0 : (out.at(-1)?.[0] || 0);
+    const tailToAppend = activeTail.length >= 2
+      ? activeTail
+      : activeTail.filter((p) => p[0] > minTailAfter);
     const merged = dedupeSortedPairs([...earlierDaily, ...tailToAppend]);
 
     if (curPrice > 0 && curTs >= minTs && curTs <= nowSec + 60) {
       const lastTs = merged.at(-1)?.[0] || 0;
       const lastP = merged.at(-1)?.[1] || 0;
-      if (curTs > lastTs && checkLive(archSource, liveSrc, lastP, curPrice, 0.015)) {
+      if (curTs > lastTs && checkLive(tailUsedSource, liveSrc, lastP, curPrice, 0.015)) {
         merged.push([curTs, curPrice]);
-      } else if (curTs === lastTs && merged.length && checkLive(archSource, liveSrc, lastP, curPrice, 0.015)) {
+      } else if (curTs === lastTs && merged.length && checkLive(tailUsedSource, liveSrc, lastP, curPrice, 0.015)) {
         merged[merged.length - 1] = [curTs, curPrice];
       }
     }

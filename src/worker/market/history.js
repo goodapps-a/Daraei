@@ -436,13 +436,20 @@ function buildMultiTierD1ResultFromArrays({ daily = [], hourly = [], raw = [], m
     const filteredDaily = daily.filter((p) => p[0] >= minD && p[0] <= nowSec + 3600);
     const filteredRaw = raw.filter((p) => p[0] >= minTs && p[0] <= nowSec + 60);
     if (filteredHourly.length >= 2) {
-      const firstHourlyDay = Math.floor(filteredHourly[0][0] / 86400) * 86400;
+      const firstHourlyTs = filteredHourly[0][0];
+      const firstHourlyDay = Math.floor(firstHourlyTs / 86400) * 86400;
       const earlierDaily = filteredDaily.filter((p) => p[0] < firstHourlyDay);
+      const rawHeadMin = earlierDaily.length
+        ? Math.max(minTs, earlierDaily[earlierDaily.length - 1][0] + 86400)
+        : minTs;
+      const rawHead = firstHourlyTs > rawHeadMin
+        ? filteredRaw.filter((p) => p[0] >= rawHeadMin && p[0] < firstHourlyTs)
+        : [];
       const lastHourEnd = filteredHourly[filteredHourly.length - 1][0] + 3600;
       const rawTail = lastHourEnd <= nowSec + 60
         ? filteredRaw.filter((p) => p[0] >= Math.max(minTs, lastHourEnd))
         : [];
-      return { points: [...earlierDaily, ...filteredHourly, ...rawTail], source: 'd1_hourly' };
+      return { points: [...earlierDaily, ...rawHead, ...filteredHourly, ...rawTail], source: 'd1_hourly' };
     }
     if (filteredDaily.length >= 2) {
       const lastDailyEnd = filteredDaily[filteredDaily.length - 1][0] + 86400;
@@ -462,14 +469,18 @@ function buildMultiTierD1ResultFromArrays({ daily = [], hourly = [], raw = [], m
 
   const minH = Math.floor(minTs / 3600) * 3600;
   const filteredHourly = hourly.filter((p) => p[0] >= minH && p[0] <= nowSec + 3600);
+  const filteredRaw = raw.filter((p) => p[0] >= minTs && p[0] <= nowSec + 60);
   if (filteredHourly.length >= 2) {
+    const firstHourlyTs = filteredHourly[0][0];
+    const rawHead = firstHourlyTs > minTs
+      ? filteredRaw.filter((p) => p[0] >= minTs && p[0] < firstHourlyTs)
+      : [];
     const lastHourEnd = filteredHourly[filteredHourly.length - 1][0] + 3600;
     const rawTail = lastHourEnd <= nowSec + 60
-      ? raw.filter((p) => p[0] >= Math.max(minTs, lastHourEnd) && p[0] <= nowSec + 60)
+      ? filteredRaw.filter((p) => p[0] >= Math.max(minTs, lastHourEnd))
       : [];
-    return { points: [...filteredHourly, ...rawTail], source: 'd1_hourly' };
+    return { points: [...rawHead, ...filteredHourly, ...rawTail], source: 'd1_hourly' };
   }
-  const filteredRaw = raw.filter((p) => p[0] >= minTs && p[0] <= nowSec + 60);
   return { points: filteredRaw.length >= 2 ? filteredRaw : [...filteredHourly, ...filteredRaw], source: 'd1_intraday' };
 }
 
@@ -505,44 +516,20 @@ async function resolveMultiTierD1Fallback(env, assetId, minTs, nowSec, range) {
   }
 
   if (range === '1M') {
-    const [hourly, daily] = await Promise.all([
+    const [hourly, daily, raw] = await Promise.all([
       queryD1HourlyHistoryRaw(env, assetId, Math.floor(minTs / 3600) * 3600, 1500),
-      queryD1DailyHistoryRaw(env, assetId, Math.floor(minTs / 86400) * 86400, 100)
+      queryD1DailyHistoryRaw(env, assetId, Math.floor(minTs / 86400) * 86400, 100),
+      queryD1DomesticHistoryRaw(env, assetId, minTs, 2500)
     ]);
-    if (hourly.length >= 2) {
-      const firstHourlyDay = Math.floor(hourly[0][0] / 86400) * 86400;
-      const earlierDaily = daily.filter((p) => p[0] < firstHourlyDay);
-      const lastHourEnd = hourly[hourly.length - 1][0] + 3600;
-      const rawTail = lastHourEnd <= nowSec + 60
-        ? await queryD1DomesticHistoryRaw(env, assetId, Math.max(minTs, lastHourEnd), 1500)
-        : [];
-      return { points: [...earlierDaily, ...hourly, ...rawTail], source: 'd1_hourly' };
-    }
-    if (daily.length >= 2) {
-      const lastDailyEnd = daily[daily.length - 1][0] + 86400;
-      const rawTail = lastDailyEnd <= nowSec + 60
-        ? await queryD1DomesticHistoryRaw(env, assetId, Math.max(minTs, lastDailyEnd), 1500)
-        : [];
-      return { points: [...daily, ...rawTail], source: 'd1_daily' };
-    }
-    const raw = await queryD1DomesticHistoryRaw(env, assetId, minTs, 2500);
-    if (raw.length >= 2) {
-      return { points: raw, source: 'd1_intraday' };
-    }
-    return { points: [...daily, ...hourly, ...raw], source: hourly.length ? 'd1_hourly' : 'd1_daily' };
+    return buildMultiTierD1ResultFromArrays({ daily, hourly, raw, minTs, nowSec, range });
   }
 
-  // بازه‌های 3D و 1W: ترکیب هوشمند خلاصه ساعتی + دنباله خام روزهای اخیر بدون هم‌پوشانی
-  const hourly = await queryD1HourlyHistoryRaw(env, assetId, Math.floor(minTs / 3600) * 3600, 500);
-  if (hourly.length >= 2) {
-    const lastHourEnd = hourly[hourly.length - 1][0] + 3600;
-    const rawTail = lastHourEnd <= nowSec + 60
-      ? await queryD1DomesticHistoryRaw(env, assetId, Math.max(minTs, lastHourEnd), 2500)
-      : [];
-    return { points: [...hourly, ...rawTail], source: 'd1_hourly' };
-  }
-  const raw = await queryD1DomesticHistoryRaw(env, assetId, minTs, 2500);
-  return { points: raw.length >= 2 ? raw : [...hourly, ...raw], source: 'd1_intraday' };
+  // بازه‌های 3D و 1W: ترکیب هوشمند خلاصه ساعتی + دنباله و ابتدای خام بدون هم‌پوشانی
+  const [hourly, raw] = await Promise.all([
+    queryD1HourlyHistoryRaw(env, assetId, Math.floor(minTs / 3600) * 3600, 500),
+    queryD1DomesticHistoryRaw(env, assetId, minTs, 2500)
+  ]);
+  return buildMultiTierD1ResultFromArrays({ hourly, raw, minTs, nowSec, range });
 }
 
 // استخراج تاریخچه واقعی طلا، سکه و ارز از هسته مشترک با آداپتورهای D1 و کش کلادفلر
@@ -1034,31 +1021,66 @@ export async function buildAndPersistServerHistoryBundle(env, pricesSnap, nowSec
     ? await preloadDomesticD1Adapters('usd', usdNeedMulti, null)
     : null;
 
-  // ۲. پیش‌بارگذاری اشتراکی کندل‌های Wallex برای تتر (اشتراک 1W->3D/1W و 3Y->1M/1Y/3Y بدون درخواست اضافه)
+  // ۲. پیش‌بارگذاری اشتراکی کندل‌های Wallex برای تتر (اشتراک 1M[60]->3D/1W/1M در صورت پوشش ساعتی، یا 1W->3D/1W، و 3Y->1Y/3Y)
   const usdtRefPrice = items.usdt && !isPriceItemStale(items.usdt, 'usdt', t) ? items.usdt.price || 0 : 0;
   let wallex1WCandles = null;
+  let wallex1MCandles = null;
   let wallex3YCandles = null;
   let triedUsdt1W = false;
+  let triedUsdt1M = false;
   let triedUsdt3Y = false;
   const needUsdt3D = shouldRebuildRange('usdt', '3D');
   const needUsdt1W = shouldRebuildRange('usdt', '1W');
   const needUsdt1M = shouldRebuildRange('usdt', '1M');
   const needUsdt1Y = shouldRebuildRange('usdt', '1Y');
   const needUsdt3Y = shouldRebuildRange('usdt', '3Y');
+  const hasSubdailyWallexCoverage = (pts) => {
+    if (!Array.isArray(pts) || pts.length < 3) return false;
+    const span = Number(pts[pts.length - 1][0]) - Number(pts[0][0]);
+    if (span < 172800) return false;
+    const diffs = [];
+    for (let i = 1; i < pts.length; i++) {
+      const d = Number(pts[i][0]) - Number(pts[i - 1][0]);
+      if (d > 0) diffs.push(d);
+    }
+    if (!diffs.length) return false;
+    diffs.sort((a, b) => a - b);
+    return diffs[Math.floor(diffs.length / 2)] < 43200;
+  };
 
   if (needUsdt3D || needUsdt1W || needUsdt1M || needUsdt1Y || needUsdt3Y) {
-    triedUsdt1W = Boolean(needUsdt3D || needUsdt1W);
-    triedUsdt3Y = Boolean(needUsdt1M || needUsdt1Y || needUsdt3Y);
-    const [w1wSettled, w3ySettled] = await Promise.allSettled([
-      triedUsdt1W
+    triedUsdt1M = Boolean(needUsdt1M);
+    triedUsdt3Y = Boolean(needUsdt1Y || needUsdt3Y);
+    const need1WSeparateInitial = Boolean(!needUsdt1M && (needUsdt3D || needUsdt1W));
+    if (need1WSeparateInitial) triedUsdt1W = true;
+    const [w1wSettled, w1mSettled, w3ySettled] = await Promise.allSettled([
+      need1WSeparateInitial
         ? wallexHistory('USDTTMN', '1W', usdtRefPrice, { nowSec: t, skipResample: true })
+        : Promise.resolve(null),
+      triedUsdt1M
+        ? wallexHistory('USDTTMN', '1M', usdtRefPrice, { nowSec: t, skipResample: true })
         : Promise.resolve(null),
       triedUsdt3Y
         ? wallexHistory('USDTTMN', '3Y', usdtRefPrice, { nowSec: t, skipResample: true })
         : Promise.resolve(null)
     ]);
     wallex1WCandles = w1wSettled.status === 'fulfilled' ? w1wSettled.value : null;
+    wallex1MCandles = w1mSettled.status === 'fulfilled' ? w1mSettled.value : null;
     wallex3YCandles = w3ySettled.status === 'fulfilled' ? w3ySettled.value : null;
+    if ((needUsdt3D || needUsdt1W) && !triedUsdt1W) {
+      triedUsdt1W = true;
+      if (hasSubdailyWallexCoverage(wallex1MCandles)) {
+        const sliced1W = validateHistoryPoints(wallex1MCandles, '1W', t, true, usdtRefPrice, false);
+        wallex1WCandles = sliced1W.length >= 2 ? sliced1W : null;
+      }
+      if (!wallex1WCandles) {
+        try {
+          wallex1WCandles = await wallexHistory('USDTTMN', '1W', usdtRefPrice, { nowSec: t, skipResample: true });
+        } catch {
+          wallex1WCandles = null;
+        }
+      }
+    }
   }
 
   // ۳. مرتب‌سازی دارایی‌های اولویت‌دار اضافه (فقط دارایی‌های فعال در اسنپ‌شات فعلی یا باندل قبلی) با اولویت کسری بازه و قدیمی‌ترین کش
@@ -1235,7 +1257,17 @@ export async function buildAndPersistServerHistoryBundle(env, pricesSnap, nowSec
               }
               if (triedUsdt1W) return [];
             }
-            if (r === '1M' || r === '1Y' || r === '3Y') {
+            if (r === '1M') {
+              if (Array.isArray(wallex1MCandles) && wallex1MCandles.length >= 2) {
+                return resampleHistoryPointsForRange(wallex1MCandles, '1M');
+              }
+              if (Array.isArray(wallex3YCandles) && wallex3YCandles.length >= 2) {
+                const sliced = validateHistoryPoints(wallex3YCandles, '1M', t, true, refP, false);
+                return resampleHistoryPointsForRange(sliced, '1M');
+              }
+              if (triedUsdt1M) return [];
+            }
+            if (r === '1Y' || r === '3Y') {
               if (Array.isArray(wallex3YCandles) && wallex3YCandles.length >= 2) {
                 const sliced = r === '3Y'
                   ? wallex3YCandles

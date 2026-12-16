@@ -305,8 +305,12 @@
   padding: 0 !important;
   line-height: 0 !important;
 }
+.icon-btn svg {
+  display: block;
+}
 .conv-asset-btn > span:not(.conv-btn-icon) {
   max-width: 115px;
   overflow: hidden;
   text-overflow: ellipsis;
+  padding-top: 1px;
 }

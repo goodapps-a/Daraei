@@ -407,31 +407,35 @@
   gap: 8px !important;
 }
 .detail-actions .btn {
-  min-height: 40px;
+  height: 42px;
+  min-height: 42px;
+  line-height: 1;
 }
 .detail-actions .detail-buy-btn {
   flex: 1 1 auto !important;
   min-width: 0 !important;
+  gap: 6px !important;
+}
+.detail-actions .detail-buy-btn svg {
+  display: block;
+  flex: none;
 }
 .detail-actions .detail-icon-btn {
   flex: none !important;
   width: 42px !important;
   min-width: 42px !important;
-  height: 40px;
+  height: 42px;
+  min-height: 42px;
   padding: 0 !important;
   display: inline-flex !important;
   align-items: center !important;
   justify-content: center !important;
 }
 #detailWatch.detail-watch-active {
-  background: rgba(245, 158, 11, 0.14) !important;
-  color: #b45309 !important;
-  border: 1px solid rgba(245, 158, 11, 0.36) !important;
+  color: #f59e0b !important;
 }
 :root[data-theme=dark] #detailWatch.detail-watch-active {
-  background: rgba(251, 191, 36, 0.16) !important;
   color: #fbbf24 !important;
-  border-color: rgba(251, 191, 36, 0.34) !important;
 }
 .watch-card-remove {
   position: absolute;

@@ -860,7 +860,7 @@ function detail(id) {
       </div>
     </div>
     <div class="page-actions detail-actions" style="margin-top:14px">
-      <button class="btn btn-lime detail-buy-btn" type="button" id="detailBuy"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-2px;margin-left:5px" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>خرید</button>
+      <button class="btn btn-lime detail-buy-btn" type="button" id="detailBuy"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg><span>خرید</span></button>
       <button class="btn btn-soft detail-icon-btn" type="button" id="detailAlert" aria-label="ثبت هشدار قیمت" title="ثبت هشدار قیمت"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg></button>
       <button class="btn btn-soft detail-icon-btn ${state.featured.includes(id) ? 'detail-watch-active' : ''}" type="button" id="detailWatch" aria-pressed="${state.featured.includes(id)}"></button>
     </div>

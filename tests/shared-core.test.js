@@ -1174,5 +1174,46 @@ test('shared-core: domestic chart resolution validation, pre-noon UTC archive cl
   assert.ok(builtDomSpark.snapshot.sparks.usd.p.length <= sparks.SPARK_MAX_POINTS);
 });
 
+test('shared-core: 1W cross-source D1 intraday tail splices onto external daily archive when continuous and rejects large jumps', async () => {
+  const nowSec = Math.floor(Date.UTC(2026, 11, 16, 16, 0, 0) / 1000);
+  const dailyRows = [];
+  for (let d = 7; d >= 0; d--) {
+    const dt = new Date((nowSec - d * 86400) * 1000).toISOString().slice(0, 10);
+    dailyRows.push({ date: dt, close: 90000 + (7 - d) * 100 });
+  }
+  const archivePayload = { meta: { unit: 'toman' }, data: dailyRows };
+  const continuousTail = [];
+  for (let h = 36; h >= 1; h--) {
+    continuousTail.push([nowSec - h * 3600, 90560 + (36 - h) * 8, 'tgju']);
+  }
+  const continuousRes = await history.resolveArchiveHistory({
+    id: 'usd',
+    range: '1W',
+    liveItem: { price: 90850, src: 'tgju', t: nowSec - 60, sourceTimestamp: nowSec - 60 },
+    nowSec,
+    adapters: {
+      getRecentIntradayForMultiTail: async () => continuousTail,
+      fetchIranMarketDaily: async () => archivePayload
+    }
+  });
+  assert.equal(continuousRes.source, 'iran_market');
+  assert.ok(
+    continuousRes.points.length >= 10,
+    `Continuous tgju intraday tail must splice onto iran_market daily archive for 1W 4h density, got ${continuousRes.points.length} pts`
+  );
 
-
+  // Discontinuous >5% jump from mismatched source must be rejected
+  const jumpingTail = continuousTail.map(([ts, val, src]) => [ts, val * 1.15, src]);
+  const jumpRes = await history.resolveArchiveHistory({
+    id: 'usd',
+    range: '1W',
+    liveItem: { price: 90700, src: 'iran_market', t: nowSec - 60, sourceTimestamp: nowSec - 60 },
+    nowSec,
+    adapters: {
+      getRecentIntradayForMultiTail: async () => jumpingTail,
+      fetchIranMarketDaily: async () => archivePayload
+    }
+  });
+  assert.equal(jumpRes.source, 'iran_market');
+  assert.ok(jumpRes.points.every((p) => p[1] < 95000), 'Discontinuous cross-source tail (>5% jump) must be rejected');
+});

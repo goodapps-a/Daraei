@@ -5848,4 +5848,89 @@ test('worker-modules: domestic D1 DESC-LIMIT tail retention and stale resolution
   }
 });
 
+test('worker-modules: multi-tier D1 retains rawHead ticks preceding sparse hourly rows and USDT 1M builds 8h points from Wallex 60m candles', async () => {
+  __resetWorkerStateForTests();
+  const schemaSql = fs.readFileSync(path.join(rootDir, 'schema.sql'), 'utf8');
+  const dbRaw = new DatabaseSync(':memory:');
+  dbRaw.exec(schemaSql);
+
+  const now = Math.floor(Date.now() / 1000);
+  // Seed raw 30m ticks spanning the past 5 days for usd, while hourly rollup only exists for the latest 12 hours
+  const insRaw = dbRaw.prepare('INSERT INTO price_history_v2 (asset_id, t, price, src) VALUES (?, ?, ?, ?)');
+  for (let h = 120; h >= 1; h -= 0.5) {
+    insRaw.run('usd', Math.floor(now - h * 3600), 91000 + Math.round((120 - h) * 8), 'nerkhara');
+  }
+  const insHourly = dbRaw.prepare('INSERT INTO price_history_hourly (asset_id, bucket_ts, price, open_price, high_price, low_price, samples, src, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)');
+  for (let h = 12; h >= 2; h--) {
+    const bTs = Math.floor((now - h * 3600) / 3600) * 3600;
+    insHourly.run('usd', bTs, 91900 + (12 - h) * 8, 91900, 91950, 91850, 2, 'nerkhara', now);
+  }
+
+  const { env, kvMap } = createStage4InstrumentedEnv(dbRaw);
+  const wallexResolutions = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (input) => {
+    const u = typeof input === 'string' ? input : input?.url || '';
+    if (u === 'https://nerkhara.com/api/v1/latest.json') {
+      const iso = new Date().toISOString();
+      return new Response(JSON.stringify({
+        stale: false,
+        generated_utc: iso,
+        items: [
+          { id: 'usd', price: 92000, unit: 'IRT', updated_utc: iso },
+          { id: 'usdt', price: 92100, unit: 'IRT', updated_utc: iso }
+        ]
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (u.startsWith('https://api.wallex.ir/v1/udf/history?')) {
+      const parsed = new URL(u);
+      const res = parsed.searchParams.get('resolution') || '60';
+      const fromTs = Number(parsed.searchParams.get('from') || 0);
+      const toTs = Number(parsed.searchParams.get('to') || now);
+      wallexResolutions.push({ res, spanDays: Math.round((toTs - fromTs) / 86400) });
+      const ptsT = [];
+      const ptsC = [];
+      if (res === '1D') {
+        for (let d = 90; d >= 1; d--) {
+          ptsT.push(now - d * 86400);
+          ptsC.push(88000 + (90 - d) * 45);
+        }
+      } else if (res === '60') {
+        const hours = Math.max(24, Math.min(720, Math.round((toTs - fromTs) / 3600)));
+        for (let h = hours; h >= 1; h--) {
+          ptsT.push(now - h * 3600);
+          ptsC.push(90500 + ((hours - h) % 24) * 15);
+        }
+      } else {
+        for (let m = 30; m >= 1; m--) {
+          ptsT.push(now - m * 120);
+          ptsC.push(92050 + (30 - m) * 2);
+        }
+      }
+      return new Response(JSON.stringify({ s: 'ok', t: ptsT, c: ptsC }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    return new Response('{}', { status: 404 });
+  };
+
+  try {
+    await runCron(env);
+
+    const usdRes1W = await history(env, new URL('https://darayi.example/api/history?id=usd&range=1W'), { waitUntil() {} });
+    assert.equal(usdRes1W.status, 200);
+    const usd1W = await usdRes1W.json();
+    assert.equal(usd1W.resolution, '4h');
+    assert.ok(usd1W.points.length >= 25, `1W must retain rawHead ticks before sparse hourly rows (got ${usd1W.points.length})`);
+    assert.ok(usd1W.points[0][0] < now - 72 * 3600, 'rawHead must preserve early multi-day ticks preceding sparse hourly rows');
+
+    const bundle = JSON.parse(kvMap.get('charts:bundle:v1'));
+    const usdt1M = bundle?.assets?.usdt?.['1M']?.data;
+    assert.ok(usdt1M, 'Bundle must contain USDT 1M payload');
+    assert.equal(usdt1M.resolution, '8h');
+    assert.ok(usdt1M.points.length >= 60, `USDT 1M at 8h cadence should have ~90 pts from Wallex 60m candles, got ${usdt1M.points.length}`);
+    assert.ok(wallexResolutions.some((x) => x.res === '60' && x.spanDays >= 28), 'Bundle must fetch Wallex 60m candles for USDT 1M');
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
 
