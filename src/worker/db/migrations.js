@@ -15,7 +15,10 @@ export const REQUIRED_SCHEMA_COLUMNS = {
   price_history: ['asset_id', 't', 'price'],
   price_history_v2: ['asset_id', 't', 'price', 'src'],
   price_history_hourly: ['asset_id', 'bucket_ts', 'price', 'open_price', 'high_price', 'low_price', 'samples', 'src', 'updated_at', 'open_ts', 'close_ts'],
+  price_history_4h: ['asset_id', 'bucket_ts', 'price', 'open_price', 'high_price', 'low_price', 'samples', 'src', 'updated_at', 'open_ts', 'close_ts'],
+  price_history_8h: ['asset_id', 'bucket_ts', 'price', 'open_price', 'high_price', 'low_price', 'samples', 'src', 'updated_at', 'open_ts', 'close_ts'],
   price_history_daily: ['asset_id', 'day_ts', 'price', 'open_price', 'high_price', 'low_price', 'samples', 'src', 'updated_at', 'open_ts', 'close_ts'],
+  price_history_3d: ['asset_id', 'bucket_ts', 'price', 'open_price', 'high_price', 'low_price', 'samples', 'src', 'updated_at', 'open_ts', 'close_ts'],
   api_keys: ['key_hash', 'label', 'active', 'created_at'],
   rate_limits: ['k', 'count', 'reset_at'],
   mail_deliveries: ['delivery_id', 'status', 'updated_at'],
@@ -24,7 +27,7 @@ export const REQUIRED_SCHEMA_COLUMNS = {
   app_auth_codes: ['code_hash', 'user_id', 'session_id_hash', 'token_enc', 'expires_at', 'created_at', 'consumed_at']
 };
 
-export const CURRENT_SCHEMA_FINGERPRINT = 'v8_20t_13i_100c';
+export const CURRENT_SCHEMA_FINGERPRINT = 'v9_23t_16i_133c';
 
 let rateLimitSchemaMode = 'standard'; // 'standard' | 'legacy_altered'
 let adminRolesTableEnsured = false;
@@ -200,7 +203,7 @@ export async function ensureDatabaseMigrations(env, opts = {}) {
       missingColumns: [],
       missingIndexes: [],
       rateLimitSchemaMode,
-      appliedMigrations: ['001_fix', '002_admin_roles', '003_legacy_columns', '004_schema_reconcile', '005_android_app_auth', '006_price_history_source', '007_price_history_rollups', '008_rollup_timestamps']
+      appliedMigrations: ['001_fix', '002_admin_roles', '003_legacy_columns', '004_schema_reconcile', '005_android_app_auth', '006_price_history_source', '007_price_history_rollups', '008_rollup_timestamps', '009_timeframe_buckets']
     };
   }
 
@@ -208,7 +211,7 @@ export async function ensureDatabaseMigrations(env, opts = {}) {
   if (!force) {
     try {
       const migRow = await env.DB.prepare(
-        "SELECT version, status, details FROM schema_migrations WHERE version = '008_rollup_timestamps' LIMIT 1"
+        "SELECT version, status, details FROM schema_migrations WHERE version = '009_timeframe_buckets' LIMIT 1"
       ).first();
       if (migRow && migRow.status === 'applied' && migRow.details) {
         const parsed = JSON.parse(migRow.details);
@@ -232,7 +235,7 @@ export async function ensureDatabaseMigrations(env, opts = {}) {
             missingColumns: [],
             missingIndexes: [],
             rateLimitSchemaMode,
-            appliedMigrations: ['001_fix', '002_admin_roles', '003_legacy_columns', '004_schema_reconcile', '005_android_app_auth', '006_price_history_source', '007_price_history_rollups', '008_rollup_timestamps']
+            appliedMigrations: ['001_fix', '002_admin_roles', '003_legacy_columns', '004_schema_reconcile', '005_android_app_auth', '006_price_history_source', '007_price_history_rollups', '008_rollup_timestamps', '009_timeframe_buckets']
           };
         }
       }
@@ -263,7 +266,10 @@ export async function ensureDatabaseMigrations(env, opts = {}) {
     'CREATE TABLE IF NOT EXISTS admin_roles (user_id TEXT PRIMARY KEY, email TEXT NOT NULL, role TEXT NOT NULL DEFAULT \'secondary_admin\', granted_by TEXT NOT NULL DEFAULT \'\', created_at INTEGER NOT NULL DEFAULT 0)',
     'CREATE TABLE IF NOT EXISTS app_auth_codes (code_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL, session_id_hash TEXT NOT NULL, token_enc TEXT NOT NULL, expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL DEFAULT 0, consumed_at INTEGER)',
     "CREATE TABLE IF NOT EXISTS price_history_hourly (asset_id TEXT NOT NULL, bucket_ts INTEGER NOT NULL, price REAL NOT NULL, open_price REAL NOT NULL DEFAULT 0, high_price REAL NOT NULL DEFAULT 0, low_price REAL NOT NULL DEFAULT 0, samples INTEGER NOT NULL DEFAULT 1, src TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL DEFAULT 0, open_ts INTEGER NOT NULL DEFAULT 0, close_ts INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (asset_id, bucket_ts, src))",
-    "CREATE TABLE IF NOT EXISTS price_history_daily (asset_id TEXT NOT NULL, day_ts INTEGER NOT NULL, price REAL NOT NULL, open_price REAL NOT NULL DEFAULT 0, high_price REAL NOT NULL DEFAULT 0, low_price REAL NOT NULL DEFAULT 0, samples INTEGER NOT NULL DEFAULT 1, src TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL DEFAULT 0, open_ts INTEGER NOT NULL DEFAULT 0, close_ts INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (asset_id, day_ts, src))"
+    "CREATE TABLE IF NOT EXISTS price_history_4h (asset_id TEXT NOT NULL, bucket_ts INTEGER NOT NULL, price REAL NOT NULL, open_price REAL NOT NULL DEFAULT 0, high_price REAL NOT NULL DEFAULT 0, low_price REAL NOT NULL DEFAULT 0, samples INTEGER NOT NULL DEFAULT 1, src TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL DEFAULT 0, open_ts INTEGER NOT NULL DEFAULT 0, close_ts INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (asset_id, bucket_ts))",
+    "CREATE TABLE IF NOT EXISTS price_history_8h (asset_id TEXT NOT NULL, bucket_ts INTEGER NOT NULL, price REAL NOT NULL, open_price REAL NOT NULL DEFAULT 0, high_price REAL NOT NULL DEFAULT 0, low_price REAL NOT NULL DEFAULT 0, samples INTEGER NOT NULL DEFAULT 1, src TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL DEFAULT 0, open_ts INTEGER NOT NULL DEFAULT 0, close_ts INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (asset_id, bucket_ts))",
+    "CREATE TABLE IF NOT EXISTS price_history_daily (asset_id TEXT NOT NULL, day_ts INTEGER NOT NULL, price REAL NOT NULL, open_price REAL NOT NULL DEFAULT 0, high_price REAL NOT NULL DEFAULT 0, low_price REAL NOT NULL DEFAULT 0, samples INTEGER NOT NULL DEFAULT 1, src TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL DEFAULT 0, open_ts INTEGER NOT NULL DEFAULT 0, close_ts INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (asset_id, day_ts, src))",
+    "CREATE TABLE IF NOT EXISTS price_history_3d (asset_id TEXT NOT NULL, bucket_ts INTEGER NOT NULL, price REAL NOT NULL, open_price REAL NOT NULL DEFAULT 0, high_price REAL NOT NULL DEFAULT 0, low_price REAL NOT NULL DEFAULT 0, samples INTEGER NOT NULL DEFAULT 1, src TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL DEFAULT 0, open_ts INTEGER NOT NULL DEFAULT 0, close_ts INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (asset_id, bucket_ts))"
   ];
 
   for (const sql of tableDdls) {
@@ -288,7 +294,10 @@ export async function ensureDatabaseMigrations(env, opts = {}) {
     ['price_history', [['price', 'REAL NOT NULL DEFAULT 0']]],
     ['price_history_v2', [['price', 'REAL NOT NULL DEFAULT 0'], ['src', "TEXT NOT NULL DEFAULT ''"]]],
     ['price_history_hourly', [['open_price', 'REAL NOT NULL DEFAULT 0'], ['high_price', 'REAL NOT NULL DEFAULT 0'], ['low_price', 'REAL NOT NULL DEFAULT 0'], ['samples', 'INTEGER NOT NULL DEFAULT 1'], ['src', "TEXT NOT NULL DEFAULT ''"], ['updated_at', 'INTEGER NOT NULL DEFAULT 0'], ['open_ts', 'INTEGER NOT NULL DEFAULT 0'], ['close_ts', 'INTEGER NOT NULL DEFAULT 0']]],
+    ['price_history_4h', [['open_price', 'REAL NOT NULL DEFAULT 0'], ['high_price', 'REAL NOT NULL DEFAULT 0'], ['low_price', 'REAL NOT NULL DEFAULT 0'], ['samples', 'INTEGER NOT NULL DEFAULT 1'], ['src', "TEXT NOT NULL DEFAULT ''"], ['updated_at', 'INTEGER NOT NULL DEFAULT 0'], ['open_ts', 'INTEGER NOT NULL DEFAULT 0'], ['close_ts', 'INTEGER NOT NULL DEFAULT 0']]],
+    ['price_history_8h', [['open_price', 'REAL NOT NULL DEFAULT 0'], ['high_price', 'REAL NOT NULL DEFAULT 0'], ['low_price', 'REAL NOT NULL DEFAULT 0'], ['samples', 'INTEGER NOT NULL DEFAULT 1'], ['src', "TEXT NOT NULL DEFAULT ''"], ['updated_at', 'INTEGER NOT NULL DEFAULT 0'], ['open_ts', 'INTEGER NOT NULL DEFAULT 0'], ['close_ts', 'INTEGER NOT NULL DEFAULT 0']]],
     ['price_history_daily', [['open_price', 'REAL NOT NULL DEFAULT 0'], ['high_price', 'REAL NOT NULL DEFAULT 0'], ['low_price', 'REAL NOT NULL DEFAULT 0'], ['samples', 'INTEGER NOT NULL DEFAULT 1'], ['src', "TEXT NOT NULL DEFAULT ''"], ['updated_at', 'INTEGER NOT NULL DEFAULT 0'], ['open_ts', 'INTEGER NOT NULL DEFAULT 0'], ['close_ts', 'INTEGER NOT NULL DEFAULT 0']]],
+    ['price_history_3d', [['open_price', 'REAL NOT NULL DEFAULT 0'], ['high_price', 'REAL NOT NULL DEFAULT 0'], ['low_price', 'REAL NOT NULL DEFAULT 0'], ['samples', 'INTEGER NOT NULL DEFAULT 1'], ['src', "TEXT NOT NULL DEFAULT ''"], ['updated_at', 'INTEGER NOT NULL DEFAULT 0'], ['open_ts', 'INTEGER NOT NULL DEFAULT 0'], ['close_ts', 'INTEGER NOT NULL DEFAULT 0']]],
     ['api_keys', [['label', 'TEXT'], ['active', 'INTEGER NOT NULL DEFAULT 1'], ['created_at', 'INTEGER NOT NULL DEFAULT 0']]],
     ['rate_limits', [['count', 'INTEGER NOT NULL DEFAULT 0'], ['reset_at', 'INTEGER NOT NULL DEFAULT 0']]],
     ['mail_deliveries', [['status', "TEXT NOT NULL DEFAULT ''"], ['updated_at', 'INTEGER NOT NULL DEFAULT 0']]],
@@ -319,7 +328,10 @@ export async function ensureDatabaseMigrations(env, opts = {}) {
   const indexDdls = [
     'CREATE INDEX IF NOT EXISTS idx_ph2_t ON price_history_v2(t)',
     'CREATE INDEX IF NOT EXISTS idx_phh_bucket ON price_history_hourly(bucket_ts)',
+    'CREATE INDEX IF NOT EXISTS idx_ph4h_bucket ON price_history_4h(bucket_ts)',
+    'CREATE INDEX IF NOT EXISTS idx_ph8h_bucket ON price_history_8h(bucket_ts)',
     'CREATE INDEX IF NOT EXISTS idx_phd_day ON price_history_daily(day_ts)',
+    'CREATE INDEX IF NOT EXISTS idx_ph3d_bucket ON price_history_3d(bucket_ts)',
     'CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id)',
     'CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at)',
     'CREATE INDEX IF NOT EXISTS idx_otp_expires ON otp_codes(expires_at)',
@@ -372,6 +384,11 @@ export async function ensureDatabaseMigrations(env, opts = {}) {
     })],
     ['008_rollup_timestamps', 'Add open_ts and close_ts columns to price_history_hourly and price_history_daily for chronological OHLC merge accuracy', JSON.stringify({
       file: '008_rollup_timestamps.sql',
+      verified: isHealthy,
+      destructive: false
+    })],
+    ['009_timeframe_buckets', 'Add price_history_4h, price_history_8h, and price_history_3d timeframe bucket tables aligned with chart intervals', JSON.stringify({
+      file: '009_timeframe_buckets.sql',
       fingerprint: CURRENT_SCHEMA_FINGERPRINT,
       verified: isHealthy,
       addedColumns,
@@ -422,7 +439,8 @@ export async function getDatabaseMigrationStatus(env) {
   }
   const requiredTables = Object.keys(REQUIRED_SCHEMA_COLUMNS);
   const requiredIndexes = [
-    'idx_ph2_t', 'idx_phh_bucket', 'idx_phd_day', 'idx_sessions_user', 'idx_sessions_expires', 'idx_otp_expires',
+    'idx_ph2_t', 'idx_phh_bucket', 'idx_ph4h_bucket', 'idx_ph8h_bucket', 'idx_phd_day', 'idx_ph3d_bucket',
+    'idx_sessions_user', 'idx_sessions_expires', 'idx_otp_expires',
     'idx_oauth_expires', 'idx_alerts_user', 'idx_alerts_active', 'idx_rate_limits_reset',
     'idx_admin_roles_email', 'idx_app_auth_codes_expires', 'idx_app_auth_codes_user'
   ];

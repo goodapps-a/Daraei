@@ -163,6 +163,69 @@ function dedupeSortedPairs(points) {
   return out;
 }
 
+const SUBDAILY_BACKFILL_STEP_BY_RANGE = {
+  '3D': 3600,
+  '1W': 14400,
+  '1M': 28800
+};
+
+// گسترش کندل‌های روزانه به بازه‌های برابر ۴ ساعته/۸ ساعته/۱ ساعته پیش از اولین کندل زیرروزانه واقعی،
+// بدون ساختن هیچ نقطه‌ای قبل از قدیمی‌ترین تاریخچه ثبت‌شده تا نمودار روی شکاف سمت چپ خط صاف بماند.
+export function expandDailyArchiveToSubdailySlots(
+  dailyPts,
+  firstRealSubdailyTs = 0,
+  range = '1M',
+  { minTs = 0, nowSec = Math.floor(Date.now() / 1000), coveredDays = null } = {}
+) {
+  const stepSec = SUBDAILY_BACKFILL_STEP_BY_RANGE[range];
+  if (!stepSec || !Array.isArray(dailyPts) || !dailyPts.length) {
+    return Array.isArray(dailyPts) ? dailyPts : [];
+  }
+
+  const coveredSet = coveredDays instanceof Set ? coveredDays : null;
+  const hasSubdailyCutoff = !coveredSet && Number.isFinite(Number(firstRealSubdailyTs)) && Number(firstRealSubdailyTs) > 1500000000;
+  const subdailyCutoffBucket = hasSubdailyCutoff
+    ? Math.floor(Number(firstRealSubdailyTs) / stepSec) * stepSec
+    : (Math.floor(nowSec) + 60);
+  const firstSubdailyDayStart = hasSubdailyCutoff
+    ? Math.floor(Number(firstRealSubdailyTs) / 86400) * 86400
+    : Number.MAX_SAFE_INTEGER;
+  const effectiveMinSlot = Number.isFinite(Number(minTs)) && Number(minTs) > 1500000000
+    ? Math.floor(Number(minTs) / stepSec) * stepSec
+    : 0;
+
+  const byDay = new Map();
+  for (let i = 0; i < dailyPts.length; i++) {
+    const pt = dailyPts[i];
+    if (!Array.isArray(pt) || pt.length < 2) continue;
+    const rawTs = Math.floor(Number(pt[0]));
+    const price = preservePricePrecision(pt[1]);
+    if (!Number.isFinite(rawTs) || rawTs <= 1500000000 || !(price > 0)) continue;
+    const dayStart = Math.floor(rawTs / 86400) * 86400;
+    if (coveredSet && coveredSet.has(dayStart)) continue;
+    if (hasSubdailyCutoff && dayStart >= firstSubdailyDayStart) continue;
+    const src = typeof pt[2] === 'string' && pt[2] ? pt[2] : undefined;
+    const prev = byDay.get(dayStart);
+    if (!prev || rawTs >= prev.rawTs) {
+      byDay.set(dayStart, { rawTs, dayStart, price, src });
+    }
+  }
+
+  if (!byDay.size) return [];
+  const days = [...byDay.values()].sort((a, b) => a.dayStart - b.dayStart);
+  const expanded = [];
+  for (const d of days) {
+    const dayEnd = d.dayStart + 86400;
+    for (let slotTs = d.dayStart; slotTs < dayEnd; slotTs += stepSec) {
+      if (slotTs < effectiveMinSlot) continue;
+      if (slotTs > nowSec + 60) break;
+      if (hasSubdailyCutoff && slotTs >= subdailyCutoffBucket) break;
+      expanded.push(d.src ? [slotTs, d.price, d.src] : [slotTs, d.price]);
+    }
+  }
+  return expanded;
+}
+
 // استخراج تاریخچه واقعی طلا، سکه و ارز بدون هیچ‌گونه نقطه مصنوعی، خط فرضی، یا ترکیب منابع ناسازگار
 export async function resolveArchiveHistory({
   id,
@@ -287,7 +350,7 @@ export async function resolveArchiveHistory({
   }
 
   const rawTail = (range === '3D' || range === '1W' || range === '1M') && typeof adapters.getRecentIntradayForMultiTail === 'function'
-    ? await adapters.getRecentIntradayForMultiTail(id, minTs, nowSec)
+    ? await adapters.getRecentIntradayForMultiTail(id, minTs, nowSec, range)
     : [];
   const recentIntradayForTail = Array.isArray(rawTail) ? rawTail : [];
 
@@ -346,14 +409,18 @@ export async function resolveArchiveHistory({
       }
     }
 
-    const earlierDaily = activeTail.length >= 2
+    const firstSubdailyTs = activeTail.length >= 2 ? activeTail[0][0] : 0;
+    const rawEarlierDaily = activeTail.length >= 2
       ? out.filter((d) => d[0] < activeTail[0][0] - 1800)
       : out;
+    const expandedEarlierDaily = (range === '3D' || range === '1W' || range === '1M') && rawEarlierDaily.length
+      ? expandDailyArchiveToSubdailySlots(rawEarlierDaily, firstSubdailyTs, range, { minTs, nowSec })
+      : rawEarlierDaily;
     const minTailAfter = activeTail.length >= 2 ? 0 : (out.at(-1)?.[0] || 0);
     const tailToAppend = activeTail.length >= 2
       ? activeTail
       : activeTail.filter((p) => p[0] > minTailAfter);
-    const merged = dedupeSortedPairs([...earlierDaily, ...tailToAppend]);
+    const merged = dedupeSortedPairs([...expandedEarlierDaily, ...tailToAppend]);
 
     if (curPrice > 0 && curTs >= minTs && curTs <= nowSec + 60) {
       const lastTs = merged.at(-1)?.[0] || 0;

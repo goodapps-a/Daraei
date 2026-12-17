@@ -5933,4 +5933,150 @@ test('worker-modules: multi-tier D1 retains rawHead ticks preceding sparse hourl
   }
 });
 
+test('worker-modules: timeframe buckets (4h/8h/3d) bootstrap, 0-D1 same-hour skip, offline daily-backfill reads, and 3d/14d/30d/90d verified retention', async () => {
+  __resetWorkerStateForTests();
+  const { runHourlyIncrementalRollup, resetRollupState } = await import('../src/worker/market/history-rollup.js');
+  const schemaSql = fs.readFileSync(path.join(rootDir, 'schema.sql'), 'utf8');
+  const { raw: dbRaw, DB, metrics } = createInstrumentedD1(schemaSql);
+
+  // Align strictly to an 8h UTC boundary so every bucket fits cleanly
+  const now = Math.floor(Date.UTC(2026, 11, 16, 12, 0, 0) / 1000);
+  const baseDay = Math.floor(now / 86400) * 86400;
+
+  // 1. Seed D1 with:
+  // - Permanent daily archive from days -450 (3Y), -25..-10 (partial 1M archive leaving -30..-26 unrecorded!)
+  // - Hourly rows covering days -9..-2 (before and across 14d cutoff)
+  // - Expired >30d 4h row, expired >90d 8h row, expired >14d hourly row, and >3d raw ticks + fresh recent raw ticks
+  const insDaily = dbRaw.prepare(
+    'INSERT INTO price_history_daily (asset_id, day_ts, price, open_price, high_price, low_price, samples, src, updated_at, open_ts, close_ts) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+  );
+  insDaily.run('usd', baseDay - 450 * 86400, 74000, 73800, 74200, 73700, 6, 'nerkhara', now, baseDay - 450 * 86400 + 3600, baseDay - 450 * 86400 + 72000);
+  insDaily.run('usd', baseDay - 120 * 86400, 81000, 80800, 81200, 80700, 6, 'nerkhara', now, baseDay - 120 * 86400 + 3600, baseDay - 120 * 86400 + 72000);
+  for (let d = 25; d >= 10; d--) {
+    const dTs = baseDay - d * 86400;
+    const p = 85000 + (25 - d) * 100;
+    insDaily.run('usd', dTs, p, p - 50, p + 50, p - 50, 6, 'nerkhara', now, dTs + 3600, dTs + 72000);
+  }
+
+  const insHourly = dbRaw.prepare(
+    'INSERT INTO price_history_hourly (asset_id, bucket_ts, price, open_price, high_price, low_price, samples, src, updated_at, open_ts, close_ts) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+  );
+  // 8 days of hourly history (-9..-2) so 4h & 8h bootstrap covers last 9d
+  for (let h = 9 * 24; h >= 48; h -= 2) {
+    const bTs = baseDay + 12 * 3600 - h * 3600;
+    const p = 87000 + Math.round((9 * 24 - h) * 15);
+    insHourly.run('usd', bTs, p, p - 10, p + 15, p - 15, 2, 'nerkhara', now, bTs + 60, bTs + 1800);
+  }
+  // Old >14d hourly row that should be pruned by 14d retention while keeping daily intact
+  insHourly.run('usd', baseDay - 20 * 86400 + 3600, 85500, 85400, 85550, 85400, 2, 'nerkhara', now, baseDay - 20 * 86400 + 3660, baseDay - 20 * 86400 + 4200);
+
+  // Recent 2 days of raw ticks (within 3d window) + expired >3d raw ticks
+  const insRaw = dbRaw.prepare('INSERT INTO price_history_v2 (asset_id, t, price, src) VALUES (?, ?, ?, ?)');
+  insRaw.run('usd', baseDay - 5 * 86400 + 3600, 86200, 'nerkhara'); // >3d expired
+  for (let h = 47; h >= 1; h--) {
+    const tTs = now - h * 3600;
+    insRaw.run('usd', tTs, 89500 + (48 - h) * 10, 'nerkhara');
+  }
+
+  const env = {
+    DB,
+    PRICE_HISTORY_DAYS: '3',
+    PRICE_HISTORY_HOURLY_DAYS: '14',
+    PRICE_HISTORY_4H_DAYS: '30',
+    PRICE_HISTORY_8H_DAYS: '90'
+  };
+
+  // 2. First call runs one-time bootstrap across raw, hourly, and daily -> populates 4h, 8h, and 3d tables
+  const r1 = await runHourlyIncrementalRollup(env, { nowSec: now });
+  assert.equal(r1.ok, true);
+  assert.equal(r1.bootstrapped, true, 'First empty run must bootstrap timeframe bucket tables');
+  assert.ok(dbRaw.prepare("SELECT COUNT(*) AS c FROM price_history_4h WHERE asset_id='usd'").get().c >= 20);
+  assert.ok(dbRaw.prepare("SELECT COUNT(*) AS c FROM price_history_8h WHERE asset_id='usd'").get().c >= 15);
+  assert.ok(dbRaw.prepare("SELECT COUNT(*) AS c FROM price_history_3d WHERE asset_id='usd'").get().c >= 5);
+
+  // 3. Same-UTC-hour call performs 0 D1 queries!
+  metrics.reset();
+  const rSameHour = await runHourlyIncrementalRollup(env, { nowSec: now + 600 });
+  assert.equal(rSameHour.ok, true);
+  assert.equal(rSameHour.skipped, 'same_hour');
+  assert.equal(metrics.historySelects.length, 0, 'Same-hour call must execute 0 D1 SELECT queries');
+
+  // 4. Next UTC hour executes incremental rollup ONLY on changed buckets
+  const nextHour = now + 3600;
+  insRaw.run('usd', nextHour - 120, 90200, 'nerkhara');
+  const rNextHour = await runHourlyIncrementalRollup(env, { nowSec: nextHour });
+  assert.equal(rNextHour.ok, true);
+  assert.equal(rNextHour.bootstrapped, false);
+  assert.ok(rNextHour.hourly >= 1);
+  assert.ok(rNextHour.b4h >= 1);
+  assert.ok(rNextHour.b8h >= 1);
+
+  // 5. Offline /api/history reads with 503 upstream failure verify 4h (1W), 8h + 3x/day backfill (1M), and 3d (3Y)
+  const kvStore = new Map([[
+    'prices:v1:snapshot',
+    JSON.stringify({
+      version: 1,
+      snapshotId: 'snap-tf-1',
+      snapshotSeq: 1,
+      updatedAt: nextHour,
+      checkedAt: nextHour,
+      items: { usd: { price: 90200, change: 0.3, unit: 'IRT', kind: 'domestic', src: 'nerkhara', t: nextHour, receivedAt: nextHour, sourceTimestamp: nextHour } },
+      feeds: {}
+    })
+  ]]);
+  const histEnv = {
+    ...env,
+    PRICES_KV: {
+      async get(k, o) { const v = kvStore.get(k); return v && o?.type === 'json' ? JSON.parse(v) : v; },
+      async put(k, v) { kvStore.set(k, typeof v === 'string' ? v : JSON.stringify(v)); }
+    }
+  };
+
+  const origFetch = globalThis.fetch;
+  const origDateNow = Date.now;
+  Date.now = () => nextHour * 1000;
+  globalThis.fetch = async () => new Response('{}', { status: 503 });
+  try {
+    const body1W = await (await history(histEnv, new URL('https://darayi.example/api/history?id=usd&range=1W'))).json();
+    assert.equal(body1W.resolution, '4h');
+    assert.ok(body1W.points.length >= 25, `Offline 1W should return 4h buckets from price_history_4h, got ${body1W.points.length}`);
+
+    const body1M = await (await history(histEnv, new URL('https://darayi.example/api/history?id=usd&range=1M'))).json();
+    assert.equal(body1M.resolution, '8h');
+    // Earliest recorded point is day -25 (NOT -30, keeping unrecorded left gap empty!), with 3x/day 8h expansion over daily-only days -25..-10
+    assert.equal(body1M.points[0][0], baseDay - 25 * 86400, '1M must preserve left gap before oldest recorded daily point');
+    assert.ok(body1M.points.length >= 55, `1M should expand daily-only days (3x/day) + 8h buckets, got ${body1M.points.length}`);
+
+    const body3Y = await (await history(histEnv, new URL('https://darayi.example/api/history?id=usd&range=3Y'))).json();
+    assert.equal(body3Y.resolution, '3d');
+    assert.equal(body3Y.source, 'd1_daily');
+    assert.ok(body3Y.points[0][1] === 74000, '3Y must preserve 450d permanent point from 3d/daily archive');
+  } finally {
+    globalThis.fetch = origFetch;
+    Date.now = origDateNow;
+  }
+
+  // 6. Verify 3d/14d/30d/90d Free Tier pruning with permanent daily & 3d preservation
+  // Seed expired 4h (>30d) and expired 8h (>90d) rows with daily backing rows + verify cleanup
+  const exp4hTs = baseDay - 45 * 86400 + 14400;
+  const exp8hTs = baseDay - 110 * 86400 + 28800;
+  dbRaw.prepare(
+    'INSERT INTO price_history_4h (asset_id, bucket_ts, price, open_price, high_price, low_price, samples, src, updated_at, open_ts, close_ts) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+  ).run('usd', exp4hTs, 83500, 83400, 83600, 83300, 4, 'nerkhara', now, exp4hTs, exp4hTs + 3600);
+  dbRaw.prepare(
+    'INSERT INTO price_history_8h (asset_id, bucket_ts, price, open_price, high_price, low_price, samples, src, updated_at, open_ts, close_ts) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+  ).run('usd', exp8hTs, 79500, 79400, 79600, 79300, 8, 'nerkhara', now, exp8hTs, exp8hTs + 7200);
+
+  resetRollupState();
+  const pruneRes = await rollupAndPrunePriceHistory(env, { nowSec: nextHour });
+  assert.equal(pruneRes.ok, true, `Prune failed: ${JSON.stringify(pruneRes.errors)}`);
+  assert.equal(pruneRes.deletedRaw, 1, 'Expired >3d raw row must be deleted after verification');
+  assert.equal(pruneRes.deletedHourly, 1, 'Expired >14d hourly row must be deleted after verification');
+  assert.equal(pruneRes.deleted4h, 1, 'Expired >30d 4h row must be deleted after daily verification');
+  assert.equal(pruneRes.deleted8h, 1, 'Expired >90d 8h row must be deleted after daily verification');
+  assert.ok(dbRaw.prepare("SELECT COUNT(*) AS c FROM price_history_daily WHERE asset_id='usd'").get().c >= 18, 'Daily archive remains permanent');
+  assert.ok(dbRaw.prepare("SELECT COUNT(*) AS c FROM price_history_3d WHERE asset_id='usd'").get().c >= 6, '3d archive remains permanent');
+});
+
+
 

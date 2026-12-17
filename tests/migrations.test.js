@@ -71,7 +71,8 @@ test('migrations: all SQL files and schema.sql contain zero destructive DDL/DML 
     '005_android_app_auth.sql',
     '006_price_history_source.sql',
     '007_price_history_rollups.sql',
-    '008_rollup_timestamps.sql'
+    '008_rollup_timestamps.sql',
+    '009_timeframe_buckets.sql'
   ]);
 
   const targets = [
@@ -108,7 +109,8 @@ test('migrations: schema.sql, cumulative SQL migrations (001->002->004->005->006
     '005_android_app_auth.sql',
     '006_price_history_source.sql',
     '007_price_history_rollups.sql',
-    '008_rollup_timestamps.sql'
+    '008_rollup_timestamps.sql',
+    '009_timeframe_buckets.sql'
   ]) {
     migDb.exec(fs.readFileSync(path.join(MIGRATIONS_DIR, file), 'utf8'));
   }
@@ -131,7 +133,7 @@ test('migrations: schema.sql, cumulative SQL migrations (001->002->004->005->006
 
   assert.deepEqual(schemaTables, requiredTables, 'schema.sql tables must match REQUIRED_SCHEMA_COLUMNS');
   assert.deepEqual(migTables, requiredTables, 'Cumulative migrations must produce exact REQUIRED_SCHEMA_COLUMNS tables');
-  assert.equal(schemaTables.length, 20, 'Expected 20 D1 tables matching fingerprint ' + CURRENT_SCHEMA_FINGERPRINT);
+  assert.equal(schemaTables.length, 23, 'Expected 23 D1 tables matching fingerprint ' + CURRENT_SCHEMA_FINGERPRINT);
 
   let totalCols = 0;
   for (const tbl of requiredTables) {
@@ -141,12 +143,12 @@ test('migrations: schema.sql, cumulative SQL migrations (001->002->004->005->006
     assert.deepEqual(migCols, REQUIRED_SCHEMA_COLUMNS[tbl], `migrations columns mismatch for ${tbl}`);
     totalCols += schemaCols.length;
   }
-  assert.equal(totalCols, 100, 'Expected 100 total columns across 20 tables');
+  assert.equal(totalCols, 133, 'Expected 133 total columns across 23 tables');
 
   const schemaIndexes = getIndexes(schemaDb);
   const migIndexes = getIndexes(migDb);
   assert.deepEqual(migIndexes, schemaIndexes, 'Cumulative migrations indexes must match schema.sql');
-  assert.equal(schemaIndexes.length, 13, 'Expected 13 explicit named indexes');
+  assert.equal(schemaIndexes.length, 16, 'Expected 16 explicit named indexes');
 
   // Verify every table queried by src/worker/ SQL statements is defined in schema.sql
   const knownTables = new Set([...schemaTables, 'sqlite_master']);
@@ -173,7 +175,7 @@ test('migrations: schema.sql, cumulative SQL migrations (001->002->004->005->006
 
 test('migrations: audits idempotency of SQL files and proves runtime ensureDatabaseMigrations handles both legacy and fresh DBs safely', async () => {
   // 1. Idempotent SQL files can be safely executed repeatedly on an empty or initialized DB
-  for (const file of ['001_fix.sql', '002_admin_roles.sql', '004_schema_reconcile.sql', '005_android_app_auth.sql', '007_price_history_rollups.sql']) {
+  for (const file of ['001_fix.sql', '002_admin_roles.sql', '004_schema_reconcile.sql', '005_android_app_auth.sql', '007_price_history_rollups.sql', '009_timeframe_buckets.sql']) {
     const db = new DatabaseSync(':memory:');
     const sql = fs.readFileSync(path.join(MIGRATIONS_DIR, file), 'utf8');
     assert.doesNotThrow(() => db.exec(sql), `First run failed for ${file}`);

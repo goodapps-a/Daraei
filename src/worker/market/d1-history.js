@@ -307,6 +307,42 @@ export async function queryD1DailyHistoryRaw(env, id, sinceTs, limit = 1500) {
   }
 }
 
+const BUCKET_QUERY_TABLES = new Set(['price_history_4h', 'price_history_8h', 'price_history_3d']);
+
+async function queryD1BucketTableRaw(env, tableName, id, sinceTs, limit) {
+  if (!env || !env.DB || !id || !BUCKET_QUERY_TABLES.has(tableName)) return [];
+  const cap = Math.max(10, Math.min(2000, Math.floor(Number(limit) || 400)));
+  try {
+    const res = await env.DB
+      .prepare(`SELECT bucket_ts, price, src FROM ${tableName} WHERE asset_id = ? AND bucket_ts >= ? ORDER BY bucket_ts DESC LIMIT ?`)
+      .bind(id, Math.floor(sinceTs), cap)
+      .all();
+    return (res?.results || [])
+      .filter((r) => Number(r.bucket_ts) > 1500000000 && Number(r.price) > 0)
+      .map((r) => {
+        const s = normalizeHistorySourceTag(r.src);
+        return s
+          ? [Math.floor(Number(r.bucket_ts)), preservePricePrecision(r.price), s]
+          : [Math.floor(Number(r.bucket_ts)), preservePricePrecision(r.price)];
+      })
+      .reverse();
+  } catch {
+    return [];
+  }
+}
+
+export async function queryD1_4hHistoryRaw(env, id, sinceTs, limit = 180) {
+  return queryD1BucketTableRaw(env, 'price_history_4h', id, sinceTs, limit);
+}
+
+export async function queryD1_8hHistoryRaw(env, id, sinceTs, limit = 300) {
+  return queryD1BucketTableRaw(env, 'price_history_8h', id, sinceTs, limit);
+}
+
+export async function queryD1_3dHistoryRaw(env, id, sinceTs, limit = 450) {
+  return queryD1BucketTableRaw(env, 'price_history_3d', id, sinceTs, limit);
+}
+
 export async function queryD1DomesticHistory(env, id, sinceTs, preferredSource = '') {
   const raw = await queryD1DomesticHistoryRaw(env, id, sinceTs);
   return selectConsistentIntradaySeries(raw, { preferredSource, minTs: Math.floor(sinceTs) }).points;

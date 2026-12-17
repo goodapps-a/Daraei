@@ -23,7 +23,10 @@ crons = ["*/5 * * * *", "17 3 * * *"]
 APP_URL = "https://darayi.clearworks.workers.dev"
 GOOGLE_CLIENT_ID = "927651692028-q4rp0ir4lcgg94pc9r76rcu6t0veoele.apps.googleusercontent.com"
 INLINE_REFRESH_S = "60"
-PRICE_HISTORY_DAYS = "7"
+PRICE_HISTORY_DAYS = "3"
+PRICE_HISTORY_HOURLY_DAYS = "14"
+PRICE_HISTORY_4H_DAYS = "30"
+PRICE_HISTORY_8H_DAYS = "90"
 
 # هماهنگ‌کننده مرکزی و واحد دریافت قیمت (فقط برای هماهنگی Refresh و Snapshot؛ رایگان با SQLite DO)
 [[durable_objects.bindings]]

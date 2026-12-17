@@ -22,6 +22,7 @@ import {
   validateHistoryPoints,
   hasSufficientRangeCoverage,
   resampleHistoryPointsForRange,
+  expandDailyArchiveToSubdailySlots,
   appendCompatibleUsdtLiveTail,
   resolveArchiveHistory,
   resolveExchangeCryptoHistory,
@@ -35,7 +36,10 @@ import {
   getDirtySparksSinceMap,
   queryD1DomesticHistoryRaw,
   queryD1HourlyHistoryRaw,
-  queryD1DailyHistoryRaw
+  queryD1_4hHistoryRaw,
+  queryD1_8hHistoryRaw,
+  queryD1DailyHistoryRaw,
+  queryD1_3dHistoryRaw
 } from './d1-history.js';
 import {
   ASSETS,
@@ -400,7 +404,81 @@ export async function fetchNerkhsanjRatesTextWorker() {
   }
 }
 
-function buildMultiTierD1ResultFromArrays({ daily = [], hourly = [], raw = [], minTs, nowSec, range }) {
+function mergeBucketsWithRawAuthority(bucketPts = [], rawPts = [], stepSec = 3600) {
+  if (!Array.isArray(rawPts) || !rawPts.length) return Array.isArray(bucketPts) ? bucketPts : [];
+  if (!Array.isArray(bucketPts) || !bucketPts.length) return rawPts;
+  if (!(stepSec > 0)) return [...bucketPts, ...rawPts];
+
+  const rawByBucketAndSrc = new Map();
+  const rawBucketSet = new Set();
+  for (const pt of rawPts) {
+    if (!Array.isArray(pt) || pt.length < 2) continue;
+    const ts = Math.floor(Number(pt[0]));
+    const price = Number(pt[1]);
+    if (!Number.isFinite(ts) || ts <= 1500000000 || !(price > 0)) continue;
+    const src = normalizeHistorySourceTag(pt[2]);
+    const bTs = Math.floor(ts / stepSec) * stepSec;
+    rawBucketSet.add(bTs);
+    const k = `${bTs}\u0000${src}`;
+    const prev = rawByBucketAndSrc.get(k);
+    if (!prev || ts >= Number(prev[0])) {
+      rawByBucketAndSrc.set(k, src ? [ts, price, src] : [ts, price]);
+    }
+  }
+
+  const out = [];
+  for (const pt of bucketPts) {
+    if (!Array.isArray(pt) || pt.length < 2) continue;
+    const ts = Math.floor(Number(pt[0]));
+    const price = Number(pt[1]);
+    if (!Number.isFinite(ts) || ts <= 1500000000 || !(price > 0)) continue;
+    const src = normalizeHistorySourceTag(pt[2]);
+    const bTs = Math.floor(ts / stepSec) * stepSec;
+    if (rawByBucketAndSrc.has(`${bTs}\u0000${src}`)) continue;
+    if (!src && rawBucketSet.has(bTs)) continue;
+    out.push(pt);
+  }
+  for (const rPt of rawByBucketAndSrc.values()) {
+    out.push(rPt);
+  }
+  out.sort((a, b) => Number(a[0]) - Number(b[0]));
+  return out;
+}
+
+function buildMultiTierD1ResultFromArrays({
+  b4h = [],
+  b8h = [],
+  b3d = [],
+  daily = [],
+  hourly = [],
+  raw = [],
+  minTs,
+  nowSec,
+  range
+}) {
+  if (range === '3Y') {
+    const min3d = Math.floor(minTs / 259200) * 259200;
+    const minD = Math.floor(minTs / 86400) * 86400;
+    const filtered3d = b3d.filter((p) => p[0] >= min3d && p[0] <= nowSec + 3600);
+    const filteredDaily = daily.filter((p) => p[0] >= minD && p[0] <= nowSec + 3600);
+    if (filtered3d.length >= 2) {
+      const earlierDaily = filteredDaily.filter((p) => Math.floor(p[0] / 259200) * 259200 < filtered3d[0][0]);
+      const last3dEnd = filtered3d[filtered3d.length - 1][0] + 259200;
+      const tailDaily = filteredDaily.filter((p) => p[0] >= Math.max(minTs, last3dEnd));
+      const lastDailyOr3dEnd = tailDaily.length ? tailDaily[tailDaily.length - 1][0] + 86400 : last3dEnd;
+      const tailHourly = lastDailyOr3dEnd <= nowSec
+        ? hourly.filter((p) => p[0] >= Math.max(minTs, lastDailyOr3dEnd) && p[0] <= nowSec + 3600)
+        : [];
+      const lastCoveredEnd = tailHourly.length
+        ? tailHourly[tailHourly.length - 1][0] + 3600
+        : lastDailyOr3dEnd;
+      const rawTail = lastCoveredEnd <= nowSec + 60
+        ? raw.filter((p) => p[0] >= Math.max(minTs, lastCoveredEnd) && p[0] <= nowSec + 60)
+        : [];
+      return { points: [...earlierDaily, ...filtered3d, ...tailDaily, ...tailHourly, ...rawTail], source: 'd1_daily' };
+    }
+  }
+
   if (range === '1Y' || range === '3Y') {
     const filteredDaily = daily.filter((p) => p[0] >= Math.floor(minTs / 86400) * 86400 && p[0] <= nowSec + 3600);
     const lastDailyEnd = filteredDaily.length ? filteredDaily[filteredDaily.length - 1][0] + 86400 : minTs;
@@ -430,56 +508,108 @@ function buildMultiTierD1ResultFromArrays({ daily = [], hourly = [], raw = [], m
   }
 
   if (range === '1M') {
+    const min8h = Math.floor(minTs / 28800) * 28800;
     const minH = Math.floor(minTs / 3600) * 3600;
     const minD = Math.floor(minTs / 86400) * 86400;
+    const filtered8h = b8h.filter((p) => p[0] >= min8h && p[0] <= nowSec + 3600);
     const filteredHourly = hourly.filter((p) => p[0] >= minH && p[0] <= nowSec + 3600);
     const filteredDaily = daily.filter((p) => p[0] >= minD && p[0] <= nowSec + 3600);
     const filteredRaw = raw.filter((p) => p[0] >= minTs && p[0] <= nowSec + 60);
-    if (filteredHourly.length >= 2) {
-      const firstHourlyTs = filteredHourly[0][0];
-      const firstHourlyDay = Math.floor(firstHourlyTs / 86400) * 86400;
-      const earlierDaily = filteredDaily.filter((p) => p[0] < firstHourlyDay);
-      const rawHeadMin = earlierDaily.length
-        ? Math.max(minTs, earlierDaily[earlierDaily.length - 1][0] + 86400)
-        : minTs;
-      const rawHead = firstHourlyTs > rawHeadMin
-        ? filteredRaw.filter((p) => p[0] >= rawHeadMin && p[0] < firstHourlyTs)
+
+    let subdailyPts = [];
+    if (filtered8h.length >= 2) {
+      const first8hTs = filtered8h[0][0];
+      const last8hEnd = filtered8h[filtered8h.length - 1][0] + 28800;
+      const hourlyHead = filteredHourly.filter((p) => p[0] < first8hTs);
+      const hourlyTail = filteredHourly.filter((p) => p[0] >= last8hEnd);
+      subdailyPts = mergeBucketsWithRawAuthority([...hourlyHead, ...filtered8h, ...hourlyTail], filteredRaw, 28800);
+    } else if (filteredHourly.length >= 2) {
+      subdailyPts = mergeBucketsWithRawAuthority(filteredHourly, filteredRaw, 3600);
+    } else if (filteredRaw.length >= 2) {
+      subdailyPts = filteredRaw;
+    }
+
+    if (subdailyPts.length >= 2) {
+      const coveredDays = new Set(subdailyPts.map((p) => Math.floor(Number(p[0]) / 86400) * 86400));
+      const expandedEarlier = filteredDaily.length
+        ? expandDailyArchiveToSubdailySlots(filteredDaily, subdailyPts[0][0], '1M', { minTs, nowSec, coveredDays })
         : [];
-      const lastHourEnd = filteredHourly[filteredHourly.length - 1][0] + 3600;
-      const rawTail = lastHourEnd <= nowSec + 60
-        ? filteredRaw.filter((p) => p[0] >= Math.max(minTs, lastHourEnd))
-        : [];
-      return { points: [...earlierDaily, ...rawHead, ...filteredHourly, ...rawTail], source: 'd1_hourly' };
+      const merged = [...expandedEarlier, ...subdailyPts].sort((a, b) => Number(a[0]) - Number(b[0]));
+      return { points: merged, source: 'd1_hourly' };
     }
     if (filteredDaily.length >= 2) {
+      const expandedDaily = expandDailyArchiveToSubdailySlots(filteredDaily, 0, '1M', { minTs, nowSec });
       const lastDailyEnd = filteredDaily[filteredDaily.length - 1][0] + 86400;
       const rawTail = lastDailyEnd <= nowSec + 60
         ? filteredRaw.filter((p) => p[0] >= Math.max(minTs, lastDailyEnd))
         : [];
-      return { points: [...filteredDaily, ...rawTail], source: 'd1_daily' };
-    }
-    if (filteredRaw.length >= 2) {
-      return { points: filteredRaw, source: 'd1_intraday' };
+      return { points: [...expandedDaily, ...rawTail], source: 'd1_daily' };
     }
     return {
-      points: [...filteredDaily, ...filteredHourly, ...filteredRaw],
-      source: filteredHourly.length ? 'd1_hourly' : (filteredDaily.length ? 'd1_daily' : 'd1_intraday')
+      points: [...filteredDaily, ...filtered8h, ...filteredHourly, ...filteredRaw],
+      source: (filtered8h.length || filteredHourly.length) ? 'd1_hourly' : (filteredDaily.length ? 'd1_daily' : 'd1_intraday')
     };
   }
 
+  if (range === '1W') {
+    const min4h = Math.floor(minTs / 14400) * 14400;
+    const minH = Math.floor(minTs / 3600) * 3600;
+    const minD = Math.floor(minTs / 86400) * 86400;
+    const filtered4h = b4h.filter((p) => p[0] >= min4h && p[0] <= nowSec + 3600);
+    const filteredHourly = hourly.filter((p) => p[0] >= minH && p[0] <= nowSec + 3600);
+    const filteredDaily = daily.filter((p) => p[0] >= minD && p[0] <= nowSec + 3600);
+    const filteredRaw = raw.filter((p) => p[0] >= minTs && p[0] <= nowSec + 60);
+
+    let subdailyPts = [];
+    if (filtered4h.length >= 2) {
+      const first4hTs = filtered4h[0][0];
+      const last4hEnd = filtered4h[filtered4h.length - 1][0] + 14400;
+      const hourlyHead = filteredHourly.filter((p) => p[0] < first4hTs);
+      const hourlyTail = filteredHourly.filter((p) => p[0] >= last4hEnd);
+      subdailyPts = mergeBucketsWithRawAuthority([...hourlyHead, ...filtered4h, ...hourlyTail], filteredRaw, 14400);
+    } else if (filteredHourly.length >= 2) {
+      subdailyPts = mergeBucketsWithRawAuthority(filteredHourly, filteredRaw, 3600);
+    } else if (filteredRaw.length >= 2) {
+      subdailyPts = filteredRaw;
+    }
+
+    if (subdailyPts.length >= 2) {
+      const coveredDays = new Set(subdailyPts.map((p) => Math.floor(Number(p[0]) / 86400) * 86400));
+      const expandedEarlier = filteredDaily.length
+        ? expandDailyArchiveToSubdailySlots(filteredDaily, subdailyPts[0][0], '1W', { minTs, nowSec, coveredDays })
+        : [];
+      const src = filtered4h.length >= 2 || filteredHourly.length >= 2 ? 'd1_hourly' : 'd1_intraday';
+      const merged = [...expandedEarlier, ...subdailyPts].sort((a, b) => Number(a[0]) - Number(b[0]));
+      return { points: merged, source: src };
+    }
+    if (filteredDaily.length >= 2) {
+      const expandedDaily = expandDailyArchiveToSubdailySlots(filteredDaily, 0, '1W', { minTs, nowSec });
+      const lastDailyEnd = filteredDaily[filteredDaily.length - 1][0] + 86400;
+      const rawTail = lastDailyEnd <= nowSec + 60
+        ? filteredRaw.filter((p) => p[0] >= Math.max(minTs, lastDailyEnd))
+        : [];
+      return { points: [...expandedDaily, ...rawTail], source: 'd1_daily' };
+    }
+    return {
+      points: [...filtered4h, ...filteredHourly, ...filteredRaw],
+      source: (filtered4h.length || filteredHourly.length) ? 'd1_hourly' : 'd1_intraday'
+    };
+  }
+
+  // 3D: ۱ ساعته
   const minH = Math.floor(minTs / 3600) * 3600;
+  const minD = Math.floor(minTs / 86400) * 86400;
   const filteredHourly = hourly.filter((p) => p[0] >= minH && p[0] <= nowSec + 3600);
+  const filteredDaily = daily.filter((p) => p[0] >= minD && p[0] <= nowSec + 3600);
   const filteredRaw = raw.filter((p) => p[0] >= minTs && p[0] <= nowSec + 60);
   if (filteredHourly.length >= 2) {
-    const firstHourlyTs = filteredHourly[0][0];
-    const rawHead = firstHourlyTs > minTs
-      ? filteredRaw.filter((p) => p[0] >= minTs && p[0] < firstHourlyTs)
+    const subdailyPts = mergeBucketsWithRawAuthority(filteredHourly, filteredRaw, 3600);
+    const coveredDays = new Set(subdailyPts.map((p) => Math.floor(Number(p[0]) / 86400) * 86400));
+    const expandedEarlier = filteredDaily.length
+      ? expandDailyArchiveToSubdailySlots(filteredDaily, subdailyPts[0][0], '3D', { minTs, nowSec, coveredDays })
       : [];
-    const lastHourEnd = filteredHourly[filteredHourly.length - 1][0] + 3600;
-    const rawTail = lastHourEnd <= nowSec + 60
-      ? filteredRaw.filter((p) => p[0] >= Math.max(minTs, lastHourEnd))
-      : [];
-    return { points: [...rawHead, ...filteredHourly, ...rawTail], source: 'd1_hourly' };
+    const merged = [...expandedEarlier, ...subdailyPts].sort((a, b) => Number(a[0]) - Number(b[0]));
+    return { points: merged, source: 'd1_hourly' };
   }
   return { points: filteredRaw.length >= 2 ? filteredRaw : [...filteredHourly, ...filteredRaw], source: 'd1_intraday' };
 }
@@ -487,15 +617,33 @@ function buildMultiTierD1ResultFromArrays({ daily = [], hourly = [], raw = [], m
 async function resolveMultiTierD1Fallback(env, assetId, minTs, nowSec, range) {
   if (!env || !env.DB || !assetId) return { points: [], source: 'd1_intraday' };
 
-  if (range === '1Y' || range === '3Y') {
-    const daily = await queryD1DailyHistoryRaw(env, assetId, Math.floor(minTs / 86400) * 86400, range === '3Y' ? 1200 : 600);
+  if (range === '3Y') {
+    const min3d = Math.floor(minTs / 259200) * 259200;
+    const minD = Math.floor(minTs / 86400) * 86400;
+    const [b3d, daily] = await Promise.all([
+      queryD1_3dHistoryRaw(env, assetId, min3d, 450),
+      queryD1DailyHistoryRaw(env, assetId, minD, 1200)
+    ]);
+    const lastBucketEnd = b3d.length
+      ? b3d[b3d.length - 1][0] + 259200
+      : (daily.length ? daily[daily.length - 1][0] + 86400 : minTs);
+    const tailHourly = lastBucketEnd <= nowSec
+      ? await queryD1HourlyHistoryRaw(env, assetId, Math.max(minTs, lastBucketEnd), 1200)
+      : [];
+    const lastCoveredEnd = tailHourly.length ? tailHourly[tailHourly.length - 1][0] + 3600 : lastBucketEnd;
+    const rawTail = lastCoveredEnd <= nowSec - 300
+      ? await queryD1DomesticHistoryRaw(env, assetId, Math.max(minTs, lastCoveredEnd), 1200)
+      : [];
+    return buildMultiTierD1ResultFromArrays({ b3d, daily, hourly: tailHourly, raw: rawTail, minTs, nowSec, range });
+  }
+
+  if (range === '1Y') {
+    const daily = await queryD1DailyHistoryRaw(env, assetId, Math.floor(minTs / 86400) * 86400, 600);
     const lastDailyEnd = daily.length ? daily[daily.length - 1][0] + 86400 : minTs;
     const tailHourly = lastDailyEnd <= nowSec
       ? await queryD1HourlyHistoryRaw(env, assetId, Math.max(minTs, lastDailyEnd), 1200)
       : [];
-    const lastCoveredEnd = tailHourly.length
-      ? tailHourly[tailHourly.length - 1][0] + 3600
-      : lastDailyEnd;
+    const lastCoveredEnd = tailHourly.length ? tailHourly[tailHourly.length - 1][0] + 3600 : lastDailyEnd;
     const rawTail = lastCoveredEnd <= nowSec - 300
       ? await queryD1DomesticHistoryRaw(env, assetId, Math.max(minTs, lastCoveredEnd), 1200)
       : [];
@@ -509,27 +657,37 @@ async function resolveMultiTierD1Fallback(env, assetId, minTs, nowSec, range) {
       };
     }
     const hourly = await queryD1HourlyHistoryRaw(env, assetId, minTs, 1500);
-    if (hourly.length >= 2) {
-      return { points: hourly, source: 'd1_hourly' };
-    }
+    if (hourly.length >= 2) return { points: hourly, source: 'd1_hourly' };
     return { points: daily, source: 'd1_daily' };
   }
 
   if (range === '1M') {
-    const [hourly, daily, raw] = await Promise.all([
+    const [b8h, hourly, daily, raw] = await Promise.all([
+      queryD1_8hHistoryRaw(env, assetId, Math.floor(minTs / 28800) * 28800, 300),
       queryD1HourlyHistoryRaw(env, assetId, Math.floor(minTs / 3600) * 3600, 1500),
-      queryD1DailyHistoryRaw(env, assetId, Math.floor(minTs / 86400) * 86400, 100),
-      queryD1DomesticHistoryRaw(env, assetId, minTs, 2500)
+      queryD1DailyHistoryRaw(env, assetId, Math.floor(minTs / 86400) * 86400, 120),
+      queryD1DomesticHistoryRaw(env, assetId, Math.max(minTs, nowSec - RANGES['1W']), 2500)
     ]);
-    return buildMultiTierD1ResultFromArrays({ daily, hourly, raw, minTs, nowSec, range });
+    return buildMultiTierD1ResultFromArrays({ b8h, daily, hourly, raw, minTs, nowSec, range });
   }
 
-  // بازه‌های 3D و 1W: ترکیب هوشمند خلاصه ساعتی + دنباله و ابتدای خام بدون هم‌پوشانی
-  const [hourly, raw] = await Promise.all([
+  if (range === '1W') {
+    const [b4h, hourly, daily, raw] = await Promise.all([
+      queryD1_4hHistoryRaw(env, assetId, Math.floor(minTs / 14400) * 14400, 180),
+      queryD1HourlyHistoryRaw(env, assetId, Math.floor(minTs / 3600) * 3600, 500),
+      queryD1DailyHistoryRaw(env, assetId, Math.floor(minTs / 86400) * 86400, 30),
+      queryD1DomesticHistoryRaw(env, assetId, minTs, 2500)
+    ]);
+    return buildMultiTierD1ResultFromArrays({ b4h, daily, hourly, raw, minTs, nowSec, range });
+  }
+
+  // 3D: ۱ ساعته
+  const [hourly, daily, raw] = await Promise.all([
     queryD1HourlyHistoryRaw(env, assetId, Math.floor(minTs / 3600) * 3600, 500),
+    queryD1DailyHistoryRaw(env, assetId, Math.floor(minTs / 86400) * 86400, 20),
     queryD1DomesticHistoryRaw(env, assetId, minTs, 2500)
   ]);
-  return buildMultiTierD1ResultFromArrays({ hourly, raw, minTs, nowSec, range });
+  return buildMultiTierD1ResultFromArrays({ daily, hourly, raw, minTs, nowSec, range });
 }
 
 // استخراج تاریخچه واقعی طلا، سکه و ارز از هسته مشترک با آداپتورهای D1 و کش کلادفلر
@@ -550,16 +708,23 @@ export async function archiveHistory(id, range, liveItem = null, env = null, opt
             : getDomesticIntradayTicks(assetId).filter((p) => p[0] >= windowStart && p[0] <= nowSec + 60);
         return [...d1Pts, ...memPts];
       },
-      getRecentIntradayForMultiTail: async (assetId, minTs, nowSec) => {
-        const [hourlyPts, rawPts] = await Promise.all([
+      getRecentIntradayForMultiTail: async (assetId, minTs, nowSec, r) => {
+        const [stepPts, hourlyPts, rawPts] = await Promise.all([
+          r === '1W'
+            ? queryD1_4hHistoryRaw(env, assetId, Math.floor(minTs / 14400) * 14400, 180)
+            : (r === '1M' ? queryD1_8hHistoryRaw(env, assetId, Math.floor(minTs / 28800) * 28800, 300) : Promise.resolve([])),
           queryD1HourlyHistoryRaw(env, assetId, Math.floor(minTs / 3600) * 3600, 2000),
-          queryD1DomesticHistoryRaw(env, assetId, minTs, 2500)
+          queryD1DomesticHistoryRaw(env, assetId, Math.max(minTs, nowSec - RANGES['1W']), 2500)
         ]);
         const memPts =
           assetId === 'usdt' && rawPts.length >= 4
             ? []
             : getDomesticIntradayTicks(assetId).filter((p) => p[0] >= minTs && p[0] <= nowSec + 60);
-        return [...hourlyPts, ...rawPts, ...memPts];
+        const stepSec = r === '1W' ? 14400 : (r === '1M' ? 28800 : 3600);
+        const combinedBuckets = stepPts.length
+          ? [...hourlyPts.filter((p) => p[0] < stepPts[0][0]), ...stepPts, ...hourlyPts.filter((p) => p[0] >= stepPts[stepPts.length - 1][0] + stepSec)]
+          : hourlyPts;
+        return [...mergeBucketsWithRawAuthority(combinedBuckets, rawPts, stepSec), ...memPts];
       },
       getMultiDayFallbackPoints: (assetId, minTs, nowSec, r) =>
         resolveMultiTierD1Fallback(env, assetId, minTs, nowSec, r),
@@ -957,13 +1122,22 @@ export async function buildAndPersistServerHistoryBundle(env, pricesSnap, nowSec
   const preloadDomesticD1Adapters = async (assetId, needMulti, budgetGuard = null) => {
     if (!env || !env.DB) return null;
     try {
-      const [rawPts, hourlyPts, dailyPts] = await Promise.all([
+      const [rawPts, hourlyPts, b4hPts, b8hPts, dailyPts, b3dPts] = await Promise.all([
         queryD1DomesticHistoryRaw(env, assetId, t - (needMulti ? RANGES['1W'] : RANGES['1D']), needMulti ? 2500 : 1200),
         needMulti
           ? queryD1HourlyHistoryRaw(env, assetId, Math.floor((t - RANGES['1M']) / 3600) * 3600, 2000)
           : Promise.resolve([]),
         needMulti
+          ? queryD1_4hHistoryRaw(env, assetId, Math.floor((t - RANGES['1W']) / 14400) * 14400, 180)
+          : Promise.resolve([]),
+        needMulti
+          ? queryD1_8hHistoryRaw(env, assetId, Math.floor((t - RANGES['1M']) / 28800) * 28800, 300)
+          : Promise.resolve([]),
+        needMulti
           ? queryD1DailyHistoryRaw(env, assetId, Math.floor((t - RANGES['3Y']) / 86400) * 86400, 1500)
+          : Promise.resolve([]),
+        needMulti
+          ? queryD1_3dHistoryRaw(env, assetId, Math.floor((t - RANGES['3Y']) / 259200) * 259200, 450)
           : Promise.resolve([])
       ]);
       const baseAdapters = {
@@ -975,17 +1149,28 @@ export async function buildAndPersistServerHistoryBundle(env, pricesSnap, nowSec
               : getDomesticIntradayTicks(aid).filter((p) => p[0] >= windowStart && p[0] <= nSec + 60);
           return [...d1Slice, ...memSlice];
         },
-        getRecentIntradayForMultiTail: async (aid, minTs, nSec) => {
+        getRecentIntradayForMultiTail: async (aid, minTs, nSec, r) => {
+          const stepSec = r === '1W' ? 14400 : (r === '1M' ? 28800 : 3600);
           const hSlice = hourlyPts.filter((p) => p[0] >= Math.floor(minTs / 3600) * 3600 && p[0] <= nSec + 3600);
+          const sSlice =
+            r === '1W'
+              ? b4hPts.filter((p) => p[0] >= Math.floor(minTs / 14400) * 14400 && p[0] <= nSec + 3600)
+              : (r === '1M' ? b8hPts.filter((p) => p[0] >= Math.floor(minTs / 28800) * 28800 && p[0] <= nSec + 3600) : []);
           const d1Slice = rawPts.filter((p) => p[0] >= minTs && p[0] <= nSec + 60);
           const memSlice =
             aid === 'usdt' && d1Slice.length >= 4
               ? []
               : getDomesticIntradayTicks(aid).filter((p) => p[0] >= minTs && p[0] <= nSec + 60);
-          return [...hSlice, ...d1Slice, ...memSlice];
+          const combinedBuckets = sSlice.length
+            ? [...hSlice.filter((p) => p[0] < sSlice[0][0]), ...sSlice, ...hSlice.filter((p) => p[0] >= sSlice[sSlice.length - 1][0] + stepSec)]
+            : hSlice;
+          return [...mergeBucketsWithRawAuthority(combinedBuckets, d1Slice, stepSec), ...memSlice];
         },
         getMultiDayFallbackPoints: async (_aid, minTs, nSec, r) =>
           buildMultiTierD1ResultFromArrays({
+            b4h: b4hPts,
+            b8h: b8hPts,
+            b3d: b3dPts,
             daily: dailyPts,
             hourly: hourlyPts,
             raw: rawPts,

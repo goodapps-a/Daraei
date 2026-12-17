@@ -1217,3 +1217,56 @@ test('shared-core: 1W cross-source D1 intraday tail splices onto external daily 
   assert.equal(jumpRes.source, 'iran_market');
   assert.ok(jumpRes.points.every((p) => p[1] < 95000), 'Discontinuous cross-source tail (>5% jump) must be rejected');
 });
+
+test('shared-core: daily-to-subdaily expansion generates 4h/8h slots before first real candle while keeping unrecorded left gap empty', async () => {
+  const baseDay = Math.floor(Date.UTC(2026, 11, 16, 0, 0, 0) / 1000);
+  const firstSubdailyTs = baseDay - 2 * 86400 + 8 * 3600; // day -2 08:00 UTC
+
+  // Daily history exists only from day -12 to day -1 (days -30..-13 are unrecorded!)
+  const dailyOnlyPts = [];
+  for (let d = 12; d >= 1; d--) {
+    dailyOnlyPts.push([baseDay - d * 86400 + 12 * 3600, 88000 + (12 - d) * 100, 'nerkhara']);
+  }
+
+  // 1M -> 8h (3 slots per recorded day strictly before day -2)
+  const slots1M = history.expandDailyArchiveToSubdailySlots(dailyOnlyPts, firstSubdailyTs, '1M', {
+    minTs: baseDay - 30 * 86400,
+    nowSec: baseDay + 12 * 3600
+  });
+  // Days -12..-3 = 10 days -> 10 * 3 = 30 slots
+  assert.equal(slots1M.length, 30, `10 daily-only days at 8h should produce 30 slots, got ${slots1M.length}`);
+  assert.equal(slots1M[0][0], baseDay - 12 * 86400, 'Earliest slot starts at oldest recorded daily day (days -30..-13 remain empty)');
+  assert.equal(slots1M[0][1], 88000);
+  assert.equal(slots1M[1][1], 88000);
+  assert.equal(slots1M[2][1], 88000);
+  assert.equal(slots1M[1][0] - slots1M[0][0], 28800);
+
+  // 1W -> 4h (6 slots per recorded day strictly before day -2)
+  const slots1W = history.expandDailyArchiveToSubdailySlots(dailyOnlyPts, firstSubdailyTs, '1W', {
+    minTs: baseDay - 7 * 86400,
+    nowSec: baseDay + 12 * 3600
+  });
+  // Days -7..-3 = 5 days -> 5 * 6 = 30 slots
+  assert.equal(slots1W.length, 30, `5 daily-only days at 4h should produce 30 slots, got ${slots1W.length}`);
+  assert.equal(slots1W[1][0] - slots1W[0][0], 14400);
+
+  // End-to-end resolveArchiveHistory: days -12..-3 daily + last 2 days 8h candles -> smooth 8h series from day -12 with left gap -30..-13 intact
+  const subdailyTail = [];
+  for (let i = 0; i < 8; i++) {
+    subdailyTail.push([firstSubdailyTs + i * 28800, 89200 + i * 25, 'nerkhara']);
+  }
+  const nerkharaPts = dailyOnlyPts.map(([ts, p]) => [new Date(ts * 1000).toISOString().slice(0, 10), p]);
+  const res1M = await history.resolveArchiveHistory({
+    id: 'usd',
+    range: '1M',
+    liveItem: { price: 89400, src: 'nerkhara', t: baseDay + 10 * 3600, sourceTimestamp: baseDay + 10 * 3600 },
+    nowSec: baseDay + 10 * 3600,
+    adapters: {
+      getRecentIntradayForMultiTail: async () => subdailyTail,
+      fetchNerkharaDaily: async () => ({ points: nerkharaPts })
+    }
+  });
+  assert.equal(res1M.points[0][0], baseDay - 12 * 86400, 'Left history before oldest recorded date must NOT be backfilled');
+  assert.ok(res1M.points.length >= 35, `Expected combined 3x/day expanded + real 8h candles, got ${res1M.points.length}`);
+});
+

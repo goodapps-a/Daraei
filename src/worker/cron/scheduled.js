@@ -25,7 +25,7 @@ import {
 import { refreshPrices } from '../market/refresh.js';
 import { buildAndPersistServerSparks } from '../market/sparks.js';
 import { buildAndPersistServerHistoryBundle } from '../market/history.js';
-import { rollupAndPrunePriceHistory } from '../market/history-rollup.js';
+import { rollupAndPrunePriceHistory, runHourlyIncrementalRollup } from '../market/history-rollup.js';
 
 export async function runCron(env, opts = {}) {
   const t = nowS();
@@ -45,6 +45,13 @@ export async function runCron(env, opts = {}) {
   // ۱. ثبت نقاط واقعی قیمت دارایی‌های داخلی و تتر در جدول price_history_v2 دیتابیس D1 (فقط در صورت دریافت داده تازه)
   if (updatedCount > 0 && env && env.DB && items && Object.keys(items).length) {
     await recordD1DomesticHistory(env, items, t, true);
+  }
+  if (env && env.DB) {
+    try {
+      await runHourlyIncrementalRollup(env, { nowSec: t });
+    } catch (e) {
+      console.error('runHourlyIncrementalRollup error:', e?.message);
+    }
   }
   // ۲. آماده‌سازی و ذخیره مرکزی نمودارهای کوچک (Sparklines) تمام ارزها روی سرور قبل از انتشار متادیتای اسنپ‌شات قیمت‌ها
   let sparksSnap = null;
