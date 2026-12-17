@@ -367,8 +367,12 @@ function withCurrent(points, a, range = '1D', meta = null) {
   const diffRatio = Math.abs(a.price - last[1]) / last[1];
   if (chartSrc && liveSrc) {
     if (chartSrc !== liveSrc) {
+      const isDom = isDomesticMarketAsset(a, meta);
       const isWallexPair = (chartSrc === 'wallex' && liveSrc === 'wallex_depth_mid') || (chartSrc === 'wallex_depth_mid' && liveSrc === 'wallex');
-      if (!isWallexPair || diffRatio > 0.015) return valid;
+      const isCryptoExch = (s) => s === 'binance' || s === 'kucoin' || s === 'okx' || s === 'gate';
+      const bothDomProviders = isDom && !isCryptoExch(chartSrc) && !isCryptoExch(liveSrc);
+      const maxCrossDiff = isWallexPair ? 0.015 : ((range === '1H' || range === '1D') ? 0.025 : 0.05);
+      if ((!isWallexPair && !bothDomProviders) || diffRatio > maxCrossDiff) return valid;
     } else {
       const ratio = a.price / last[1];
       const isDom = isDomesticMarketAsset(a, meta);

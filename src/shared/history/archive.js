@@ -11,6 +11,7 @@ import {
 } from '../market/index.js';
 import {
   normalizeHistorySourceTag,
+  isDomesticProviderSource,
   selectConsistentIntradaySeries,
   isArchiveAnchorCompatible,
   isLivePointCompatibleWithChart,
@@ -323,7 +324,17 @@ export async function resolveArchiveHistory({
           for (const pt of deduped) {
             if (pt[0] > (merged[merged.length - 1]?.[0] || 0)) {
               const lastP = merged[merged.length - 1]?.[1] || 0;
-              const sameSrcOrContinuous = (canonicalSrc === singleArchive.src) || (!canonicalSrc && lastP > 0 && Math.abs(pt[1] - lastP) / lastP <= 0.015);
+              const crossDomContinuous = Boolean(
+                canonicalSrc &&
+                isDomesticProviderSource(canonicalSrc) &&
+                isDomesticProviderSource(singleArchive.src) &&
+                lastP > 0 &&
+                Math.abs(pt[1] - lastP) / lastP <= 0.03
+              );
+              const sameSrcOrContinuous =
+                (canonicalSrc === singleArchive.src) ||
+                crossDomContinuous ||
+                (!canonicalSrc && lastP > 0 && Math.abs(pt[1] - lastP) / lastP <= 0.015);
               if (sameSrcOrContinuous) merged.push(pt);
             }
           }
@@ -360,37 +371,11 @@ export async function resolveArchiveHistory({
       .slice()
       .sort((a, b) => Number(a[0]) - Number(b[0]));
 
-    const compatibleTail = [];
-    for (const pt of sortedTail) {
-      const ptTs = Math.floor(Number(pt[0]));
-      const ptVal = preservePricePrecision(pt[1]);
-      if (!(ptVal > 0)) continue;
-      const ptSrc = normalizeHistorySourceTag(pt[2]);
-      if (ptSrc === archSource) {
-        if (compatibleTail.length && compatibleTail[compatibleTail.length - 1][0] === ptTs) {
-          compatibleTail[compatibleTail.length - 1][1] = ptVal;
-        } else {
-          compatibleTail.push([ptTs, ptVal]);
-        }
-      } else if (!ptSrc) {
-        const refVal = compatibleTail.length
-          ? compatibleTail[compatibleTail.length - 1][1]
-          : (out.at(-1)?.[1] || 0);
-        if (refVal > 0 && Math.abs(ptVal - refVal) / refVal <= 0.015) {
-          if (compatibleTail.length && compatibleTail[compatibleTail.length - 1][0] === ptTs) {
-            compatibleTail[compatibleTail.length - 1][1] = ptVal;
-          } else {
-            compatibleTail.push([ptTs, ptVal]);
-          }
-        }
-      }
-    }
-
-    let activeTail = compatibleTail;
+    let activeTail = [];
     let tailUsedSource = archSource;
-    if (activeTail.length < 2 && sortedTail.length >= 2) {
+    if (sortedTail.length >= 2) {
       const tailSel = selectSeries(sortedTail, {
-        preferredSource: liveSrc,
+        preferredSource: liveSrc || archSource,
         minTs,
         maxTs: nowSec + 60
       });
@@ -402,10 +387,24 @@ export async function resolveArchiveHistory({
           || out.find((d) => d[0] >= firstTailTs && d[0] - firstTailTs <= 43200)
           || out[0];
         const anchorVal = Number(anchorBar?.[1] || 0);
-        if (anchorVal > 0 && Math.abs(firstTailVal - anchorVal) / anchorVal <= 0.015) {
+        const selSrc = normalizeHistorySourceTag(tailSel.canonicalSource);
+        const hasArchSrcTick = sortedTail.some((p) => normalizeHistorySourceTag(p[2]) === archSource);
+        const maxAnchorDiff = (selSrc === archSource || hasArchSrcTick) ? 0.20 : 0.03;
+        if (anchorVal > 0 && Math.abs(firstTailVal - anchorVal) / anchorVal <= maxAnchorDiff) {
           activeTail = candTail.map((p) => [p[0], p[1]]);
-          tailUsedSource = tailSel.canonicalSource || archSource;
+          tailUsedSource = selSrc || archSource;
         }
+      }
+    } else if (sortedTail.length === 1) {
+      const pt = sortedTail[0];
+      const ptTs = Math.floor(Number(pt[0]));
+      const ptVal = preservePricePrecision(pt[1]);
+      const ptSrc = normalizeHistorySourceTag(pt[2]);
+      const refVal = out.at(-1)?.[1] || 0;
+      const domCompat = isDomesticProviderSource(ptSrc) && isDomesticProviderSource(archSource);
+      if (ptVal > 0 && (ptSrc === archSource || (refVal > 0 && Math.abs(ptVal - refVal) / refVal <= (domCompat ? 0.025 : 0.015)))) {
+        activeTail = [[ptTs, ptVal]];
+        tailUsedSource = ptSrc || archSource;
       }
     }
 

@@ -6,7 +6,7 @@ export const MANIFEST = {
   id: '/',
   name: 'Maallet',
   short_name: 'Maallet',
-  description: 'مالت (Maallet.ir) — پیگیری قیمت طلا، ارز و رمزارز و مدیریت سبد سرمایه‌گذاری',
+  description: 'مالت (malet.ir) — پیگیری قیمت طلا، ارز و رمزارز و مدیریت سبد سرمایه‌گذاری',
   lang: 'fa',
   dir: 'rtl',
   start_url: '/?source=pwa',

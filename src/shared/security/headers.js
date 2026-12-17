@@ -17,6 +17,11 @@ export function extractInlineScriptBodies(html) {
   while ((match = scriptRe.exec(String(html || ''))) !== null) {
     const attrs = match[1] || '';
     if (/\bsrc\s*=/i.test(attrs)) continue;
+    const typeMatch = /\btype\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(attrs);
+    const scriptType = String(typeMatch ? (typeMatch[1] ?? typeMatch[2] ?? typeMatch[3] ?? '') : '').trim().toLowerCase();
+    if (scriptType && scriptType !== 'text/javascript' && scriptType !== 'application/javascript' && scriptType !== 'module') {
+      continue;
+    }
     bodies.push(match[2] || '');
   }
   return bodies;

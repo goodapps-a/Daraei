@@ -257,7 +257,15 @@ export function splitHistoryGapSegments(points, range = '1D', isDomestic = false
   return segments;
 }
 
-export function isLivePointCompatibleWithChart(chartSource, liveSource, chartLastPrice, livePrice, maxUnlabeledDiff = 0.015) {
+export const CRYPTO_EXCHANGE_SOURCE_TAGS = new Set(['binance', 'kucoin', 'okx', 'gate']);
+export const EXCHANGE_SOURCE_TAGS = new Set(['binance', 'kucoin', 'okx', 'gate', 'wallex', 'wallex_depth_mid', 'wallex_cache', 'nobitex']);
+
+export function isDomesticProviderSource(src) {
+  const s = normalizeHistorySourceTag(src);
+  return Boolean(s && !EXCHANGE_SOURCE_TAGS.has(s));
+}
+
+export function isLivePointCompatibleWithChart(chartSource, liveSource, chartLastPrice, livePrice, maxUnlabeledDiff = 0.015, opts = {}) {
   const cSrc = normalizeHistorySourceTag(chartSource);
   const lSrc = normalizeHistorySourceTag(liveSource);
   const lPrice = Number(livePrice);
@@ -269,17 +277,22 @@ export function isLivePointCompatibleWithChart(chartSource, liveSource, chartLas
     if ((cSrc === 'wallex' && lSrc === 'wallex_depth_mid') || (cSrc === 'wallex_depth_mid' && lSrc === 'wallex')) {
       return diffRatio <= maxUnlabeledDiff;
     }
+    if (opts?.allowDomesticCrossSource !== false && isDomesticProviderSource(cSrc) && isDomesticProviderSource(lSrc)) {
+      const maxDomDiff = Math.max(maxUnlabeledDiff, Number(opts?.maxDomesticDiff) > 0 ? Number(opts.maxDomesticDiff) : 0.025);
+      return diffRatio <= maxDomDiff;
+    }
     return false;
   }
   return diffRatio <= maxUnlabeledDiff;
 }
 
-// انتخاب سری زمانی پیوسته از یک منبع واحد برای نمودارهای کوتاه‌مدت داخلی بدون ترکیب منابع ناسازگار و بدون قیمت مصنوعی
+// انتخاب سری زمانی پیوسته برای نمودارها با حفظ تاریخچه بین منابع داخلی هم‌خانواده (فارغ از تغییر API) و جداسازی سخت صرافی‌های رمزارز
 export function selectConsistentIntradaySeries(rawPoints, opts = {}) {
   const minTs = Number.isFinite(Number(opts.minTs)) ? Math.floor(Number(opts.minTs)) : 0;
   const maxTs = Number.isFinite(Number(opts.maxTs)) ? Math.floor(Number(opts.maxTs)) : Number.MAX_SAFE_INTEGER;
   const preferredSource = normalizeHistorySourceTag(opts.preferredSource);
   const legacyBoundaryMaxDiff = Number(opts.legacyBoundaryMaxDiff) > 0 ? Number(opts.legacyBoundaryMaxDiff) : 0.015;
+  const domesticSingleTickMaxDiff = Number(opts.domesticSingleTickMaxDiff) > 0 ? Number(opts.domesticSingleTickMaxDiff) : 0.025;
 
   const normalized = [];
   if (Array.isArray(rawPoints)) {
@@ -389,30 +402,157 @@ export function selectConsistentIntradaySeries(rawPoints, opts = {}) {
   const firstCanonTs = canonEntries[0]?.[0] || Number.MAX_SAFE_INTEGER;
   const firstCanonPrice = canonEntries[0]?.[1] || 0;
 
-  // حفظ نقاط قدیمی بدون برچسب (src === '') فقط قبل از اولین نقطه برچسب‌دار و مشروط به پیوستگی قیمتی در مرز انتقال
-  const legacyBefore = uniqueEntries.filter(([ts, , src]) => !src && ts < firstCanonTs);
+  const hasCryptoExchangeSrc = [...sourceStats.keys()].some((s) => CRYPTO_EXCHANGE_SOURCE_TAGS.has(s));
+  const liveIsCryptoExchange = Boolean(validLivePt?.[2] && CRYPTO_EXCHANGE_SOURCE_TAGS.has(validLivePt[2]));
+  const allowDomesticCrossProvider = opts.singleSourceOnly !== true && !hasCryptoExchangeSrc && !liveIsCryptoExchange;
+
+  const findNearestPrice = (sortedPts, targetTs) => {
+    if (!sortedPts || !sortedPts.length) return 0;
+    let lo = 0;
+    let hi = sortedPts.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (sortedPts[mid][0] < targetTs) lo = mid + 1;
+      else hi = mid;
+    }
+    let best = sortedPts[lo];
+    if (lo > 0) {
+      const prev = sortedPts[lo - 1];
+      if (Math.abs(prev[0] - targetTs) <= Math.abs(best[0] - targetTs)) best = prev;
+    }
+    return Number(best?.[1] || 0);
+  };
+
   let keptLegacyBefore = [];
-  if (legacyBefore.length && firstCanonPrice > 0) {
-    const lastLeg = legacyBefore[legacyBefore.length - 1];
-    const boundaryDiff = Math.abs(firstCanonPrice - lastLeg[1]) / firstCanonPrice;
-    if (boundaryDiff <= legacyBoundaryMaxDiff) {
-      keptLegacyBefore = legacyBefore;
+  let keptCrossProvider = [];
+  if (allowDomesticCrossProvider && canonEntries.length) {
+    // حفظ تاریخچه ثبت‌شده در سایر منابع داخلی (پیش و پس از تغییر API)، بدون ورود اسپایک لحظه‌ای یا پرش واحد
+    const bySrc = new Map();
+    for (const entry of uniqueEntries) {
+      const s = entry[2];
+      if (s === canonicalSource) continue;
+      let arr = bySrc.get(s);
+      if (!arr) {
+        arr = [];
+        bySrc.set(s, arr);
+      }
+      arr.push(entry);
+    }
+    for (const [otherSrc, list] of bySrc.entries()) {
+      if (!otherSrc) {
+        const legacyBefore = list.filter(([ts]) => ts < firstCanonTs);
+        if (legacyBefore.length && firstCanonPrice > 0) {
+          const lastLeg = legacyBefore[legacyBefore.length - 1];
+          if (Math.abs(firstCanonPrice - lastLeg[1]) / firstCanonPrice <= legacyBoundaryMaxDiff) {
+            keptLegacyBefore.push(...legacyBefore);
+          }
+        }
+        continue;
+      }
+      const stat = sourceStats.get(otherSrc);
+      const count = stat ? stat.count : list.length;
+      if (count === 1) {
+        const pt = list[0];
+        const refP = findNearestPrice(canonEntries, pt[0]);
+        if (refP > 0 && Math.abs(pt[1] - refP) / refP <= domesticSingleTickMaxDiff) {
+          keptCrossProvider.push(pt);
+        }
+      } else {
+        // پیدا کردن نزدیک‌ترین نقطه مرز بین این منبع و سری مرجع
+        let minEdgeDist = Infinity;
+        let edgeDiff = Infinity;
+        let edgeMaxAdjDiff = 0;
+        for (const pt of list) {
+          let lo = 0;
+          let hi = canonEntries.length - 1;
+          while (lo < hi) {
+            const mid = (lo + hi) >> 1;
+            if (canonEntries[mid][0] < pt[0]) lo = mid + 1;
+            else hi = mid;
+          }
+          let refTs = canonEntries[lo][0];
+          let refVal = canonEntries[lo][1];
+          let altVal = refVal;
+          if (lo > 0) {
+            const prevTs = canonEntries[lo - 1][0];
+            const prevVal = canonEntries[lo - 1][1];
+            const dCur = Math.abs(refTs - pt[0]);
+            const dPrev = Math.abs(prevTs - pt[0]);
+            if (dPrev < dCur) {
+              refTs = prevTs;
+              altVal = refVal;
+              refVal = prevVal;
+            } else if (dPrev === dCur) {
+              altVal = prevVal;
+            }
+          }
+          if (!(refVal > 0)) continue;
+          const dist = Math.abs(pt[0] - refTs);
+          const rel = Math.abs(pt[1] - refVal) / refVal;
+          const relAlt = altVal > 0 ? Math.abs(pt[1] - altVal) / altVal : rel;
+          if (dist < minEdgeDist || (dist === minEdgeDist && rel < edgeDiff)) {
+            minEdgeDist = dist;
+            edgeDiff = rel;
+            edgeMaxAdjDiff = Math.max(rel, relAlt);
+          }
+        }
+        const maxEdge = count >= 4 ? 0.20 : domesticSingleTickMaxDiff;
+        const effectiveDiff = count < 4 && edgeMaxAdjDiff > 0 ? Math.max(edgeDiff, edgeMaxAdjDiff) : edgeDiff;
+        if (effectiveDiff <= maxEdge) {
+          let prevAccepted = 0;
+          for (const pt of list) {
+            if (prevAccepted > 0) {
+              const r = pt[1] / prevAccepted;
+              if (r < 0.35 || r > 2.85) continue;
+            }
+            keptCrossProvider.push(pt);
+            prevAccepted = pt[1];
+          }
+        }
+      }
+    }
+  } else {
+    // حفظ نقاط قدیمی بدون برچسب (src === '') فقط قبل از اولین نقطه برچسب‌دار و مشروط به پیوستگی قیمتی در مرز انتقال
+    const legacyBefore = uniqueEntries.filter(([ts, , src]) => !src && ts < firstCanonTs);
+    if (legacyBefore.length && firstCanonPrice > 0) {
+      const lastLeg = legacyBefore[legacyBefore.length - 1];
+      const boundaryDiff = Math.abs(firstCanonPrice - lastLeg[1]) / firstCanonPrice;
+      if (boundaryDiff <= legacyBoundaryMaxDiff) {
+        keptLegacyBefore = legacyBefore;
+      }
     }
   }
 
-  const combined = [...keptLegacyBefore, ...canonEntries];
+  const combined = [...keptLegacyBefore, ...keptCrossProvider, ...canonEntries];
   if (validLivePt) {
     const liveSrc = validLivePt[2];
     const sameLiveSrc = Boolean(liveSrc && liveSrc === canonicalSource);
-    const unlabelledCompatible = !liveSrc && (!canonicalSource || (canonEntries.length && Math.abs(validLivePt[1] - canonEntries[canonEntries.length - 1][1]) / canonEntries[canonEntries.length - 1][1] <= legacyBoundaryMaxDiff));
-    if (sameLiveSrc || unlabelledCompatible) {
+    const refLast = combined.length
+      ? combined.slice().sort((a, b) => a[0] - b[0])[combined.length - 1][1]
+      : (canonEntries.length ? canonEntries[canonEntries.length - 1][1] : 0);
+    const unlabelledCompatible = !liveSrc && (!canonicalSource || (refLast > 0 && Math.abs(validLivePt[1] - refLast) / refLast <= legacyBoundaryMaxDiff));
+    const crossDomesticCompatible = Boolean(
+      allowDomesticCrossProvider &&
+      liveSrc &&
+      isDomesticProviderSource(liveSrc) &&
+      (!canonicalSource || isDomesticProviderSource(canonicalSource)) &&
+      refLast > 0 &&
+      Math.abs(validLivePt[1] - refLast) / refLast <= domesticSingleTickMaxDiff
+    );
+    if (sameLiveSrc || unlabelledCompatible || crossDomesticCompatible) {
       combined.push(validLivePt);
     }
   }
 
-  combined.sort((a, b) => a[0] - b[0]);
+  const sourcePriority = (src) => {
+    if (src && preferredSource && src === preferredSource) return 3;
+    if (src && canonicalSource && src === canonicalSource) return 2;
+    return src ? 1 : 0;
+  };
+  combined.sort((a, b) => (a[0] - b[0]) || (sourcePriority(a[2]) - sourcePriority(b[2])));
   const out = dedupeSameTimestamp(combined);
-  const rejectedCount = Math.max(0, uniqueEntries.length - keptLegacyBefore.length - canonEntries.length);
+  const keptCount = keptLegacyBefore.length + keptCrossProvider.length + canonEntries.length;
+  const rejectedCount = Math.max(0, uniqueEntries.length - keptCount);
 
   return {
     points: out,
@@ -429,7 +569,13 @@ export function isArchiveAnchorCompatible(anchorSource, seriesSource, anchorLast
   const sP = Number(seriesFirstPrice);
   if (!(aP > 0) || !(sP > 0)) return false;
   const relDiff = Math.abs(aP - sP) / sP;
-  if (sSrc) return aSrc === sSrc && relDiff <= 0.20;
+  if (sSrc) {
+    if (aSrc === sSrc) return relDiff <= 0.20;
+    if (isDomesticProviderSource(aSrc) && isDomesticProviderSource(sSrc)) {
+      return relDiff <= Math.max(maxLegacyBridgeDiff, 0.025);
+    }
+    return false;
+  }
   return relDiff <= maxLegacyBridgeDiff;
 }
 

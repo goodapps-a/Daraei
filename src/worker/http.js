@@ -92,6 +92,12 @@ export function getAllowedOrigin(req, env, url) {
   const reqOrigin = req.headers.get('origin');
   if (!reqOrigin) return null;
   if (reqOrigin === url.origin) return reqOrigin;
+  if (env && env.WEB_APP_URL) {
+    try {
+      const webOrigin = new URL(env.WEB_APP_URL).origin;
+      if (reqOrigin === webOrigin) return reqOrigin;
+    } catch {}
+  }
   if (env && env.APP_URL) {
     try {
       const appOrigin = new URL(env.APP_URL).origin;
@@ -107,6 +113,11 @@ export function verifyCsrf(req, env, url) {
     throw new HttpError(403, 'درخواست از مبدا غیرمجاز مسدود شد (CSRF).');
   }
   const allowedOrigin = new Set([url.origin]);
+  if (env && env.WEB_APP_URL) {
+    try {
+      allowedOrigin.add(new URL(env.WEB_APP_URL).origin);
+    } catch {}
+  }
   if (env && env.APP_URL) {
     try {
       allowedOrigin.add(new URL(env.APP_URL).origin);

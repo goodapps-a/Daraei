@@ -245,3 +245,21 @@ test('build-contract: package.json root dependencies and devDependencies are con
     );
   }
 });
+
+test('build-contract: Web HTML/manifest/SEO outputs target https://malet.ir and keep darayi.clearworks.workers.dev isolated to Android APP_URL', () => {
+  const wrangler = fs.readFileSync(path.join(rootDir, 'wrangler.toml'), 'utf8');
+  assert.match(wrangler, /WEB_APP_URL\s*=\s*"https:\/\/malet\.ir"/);
+  assert.match(wrangler, /APP_URL\s*=\s*"https:\/\/darayi\.clearworks\.workers\.dev"/);
+
+  const distHtml = fs.readFileSync(distIndexHtmlPath, 'utf8');
+  assert.ok(distHtml.includes('<link rel="canonical" href="https://malet.ir/">'), 'dist/index.html must include canonical URL https://malet.ir/');
+  assert.ok(distHtml.includes('<meta property="og:url" content="https://malet.ir/">'), 'dist/index.html must include og:url https://malet.ir/');
+  assert.ok(distHtml.includes('<meta property="og:image" content="https://malet.ir/icons/icon-512.png">'), 'dist/index.html must include og:image https://malet.ir/icons/icon-512.png');
+  assert.ok(distHtml.includes('"url":"https://malet.ir/"'), 'dist/index.html JSON-LD must point to https://malet.ir/');
+  assert.equal(distHtml.includes('darayi.clearworks.workers.dev'), false, 'dist/index.html must never contain darayi.clearworks.workers.dev');
+
+  const distManifest = fs.readFileSync(path.join(distDir, 'manifest.webmanifest'), 'utf8');
+  assert.ok(distManifest.includes('malet.ir'));
+  assert.equal(distManifest.includes('darayi.clearworks.workers.dev'), false);
+});
+

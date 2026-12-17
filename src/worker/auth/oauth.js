@@ -61,6 +61,27 @@ export function getAppOriginBaseUrl(env, url) {
     : url.origin;
 }
 
+export function hasExplicitWebAppUrl(env) {
+  return Boolean(env && typeof env.WEB_APP_URL === 'string' && env.WEB_APP_URL.trim());
+}
+
+export function getWebOriginBaseUrl(env, url) {
+  if (hasExplicitWebAppUrl(env)) {
+    const raw = env.WEB_APP_URL.trim();
+    try {
+      return new URL(raw).origin;
+    } catch {
+      return raw.replace(/\/+$/, '');
+    }
+  }
+  return url.origin;
+}
+
+export function buildWebRedirectUrl(env, url, pathAndQuery) {
+  const suffix = String(pathAndQuery || '/').startsWith('/') ? String(pathAndQuery || '/') : `/${String(pathAndQuery || '')}`;
+  return hasExplicitWebAppUrl(env) ? `${getWebOriginBaseUrl(env, url)}${suffix}` : suffix;
+}
+
 export function getAppCallbackBaseUrl(env, url) {
   return `${getAppOriginBaseUrl(env, url)}/auth/app-callback`;
 }
@@ -136,7 +157,7 @@ export async function googleStart(env, url, req) {
     return new Response(null, {
       status: 302,
       headers: {
-        location: '/?auth_error=invalid',
+        location: buildWebRedirectUrl(env, url, '/?auth_error=invalid'),
         'cache-control': 'no-store, no-cache, private, must-revalidate',
         'referrer-policy': 'no-referrer'
       }
@@ -147,7 +168,7 @@ export async function googleStart(env, url, req) {
     const loc =
       flow === 'android'
         ? `${getAppCallbackBaseUrl(env, url)}?error=google_not_configured`
-        : '/?auth_error=google_not_configured';
+        : buildWebRedirectUrl(env, url, '/?auth_error=google_not_configured');
     return new Response(null, {
       status: 302,
       headers: {
@@ -168,9 +189,10 @@ export async function googleStart(env, url, req) {
     .bind(await sha256(state), verifier, now + 600)
     .run();
   const challenge = b64u(await crypto.subtle.digest('SHA-256', enc.encode(verifier)));
+  const oauthOrigin = flow === 'android' ? getAppOriginBaseUrl(env, url) : getWebOriginBaseUrl(env, url);
   const q = new URLSearchParams({
     client_id: env.GOOGLE_CLIENT_ID,
-    redirect_uri: `${getAppOriginBaseUrl(env, url)}/api/auth/google/callback`,
+    redirect_uri: `${oauthOrigin}/api/auth/google/callback`,
     response_type: 'code',
     scope: 'openid email profile',
     state,
@@ -228,7 +250,7 @@ export async function googleCallback(env, url, req) {
     const safeCode = Object.prototype.hasOwnProperty.call(APP_AUTH_ERROR_MESSAGES, errCode) ? errCode : 'invalid';
     const location = isAndroid
       ? `${getAppCallbackBaseUrl(env, url)}?error=${encodeURIComponent(safeCode)}`
-      : `/?auth_error=${encodeURIComponent(safeCode)}`;
+      : buildWebRedirectUrl(env, url, `/?auth_error=${encodeURIComponent(safeCode)}`);
     return { ok: false, location };
   };
 
@@ -341,7 +363,7 @@ export async function googleCallback(env, url, req) {
       const remainingTtl = Math.max(60, Number(sRow.expires_at) - curNow);
       return {
         ok: true,
-        location: `/#login_token=${encodeURIComponent(webToken)}`,
+        location: buildWebRedirectUrl(env, url, `/#login_token=${encodeURIComponent(webToken)}`),
         sidCookie: `sid=${webToken}; ${cookieOpts(url, remainingTtl)}`
       };
     }
@@ -422,7 +444,8 @@ export async function googleCallback(env, url, req) {
     }
 
     try {
-      const redirect = `${getAppOriginBaseUrl(env, url)}/api/auth/google/callback`;
+      const oauthOrigin = isAndroid ? getAppOriginBaseUrl(env, url) : getWebOriginBaseUrl(env, url);
+      const redirect = `${oauthOrigin}/api/auth/google/callback`;
       let tr;
       try {
         tr = await fetch('https://oauth2.googleapis.com/token', {
@@ -535,7 +558,7 @@ export async function googleCallback(env, url, req) {
 
       return {
         ok: true,
-        location: `/#login_token=${encodeURIComponent(sess.token)}`,
+        location: buildWebRedirectUrl(env, url, `/#login_token=${encodeURIComponent(sess.token)}`),
         sidCookie: sess.cookie
       };
     } catch {

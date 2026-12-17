@@ -87,6 +87,9 @@ export async function checkAlerts(env, items) {
     const name = items[a.asset_id]?.name || CORE_ASSETS[a.asset_id] || a.asset_id.toUpperCase();
     const fa = (n) => Number(n).toLocaleString('fa-IR', { maximumSignificantDigits: 8 });
     const dir = a.direction === 'above' ? 'بالاتر از' : 'پایین‌تر از';
+    const webAppUrl = env && typeof env.WEB_APP_URL === 'string' && env.WEB_APP_URL.trim()
+      ? env.WEB_APP_URL.trim().replace(/\/+$/, '')
+      : 'https://malet.ir';
     try {
       await sendMail(env, {
         deliveryId: 'alert-' + (await sha256(a.id + ':' + a.price + ':' + a.direction + ':' + a.currency + ':' + a.version)),
@@ -95,7 +98,7 @@ export async function checkAlerts(env, items) {
         text: `${name} به ${dir} ${fa(a.price)} ${unit} رسید. قیمت فعلی: ${fa(cur.price)} ${unit}.`,
         html: mailShell(
           `هشدار قیمت ${name}`,
-          `<p style="color:#444;line-height:1.9">${esc(name)} <b>${dir} ${fa(a.price)} ${unit}</b> رسید.</p><p style="font-size:22px;font-weight:800;color:#17231e;margin:6px 0">${fa(cur.price)} <span style="font-size:13px">${unit}</span></p><p style="font-size:12px;color:#8a8f88">این هشدار فقط یک بار ارسال می‌شود. برای فعال‌سازی دوباره، آن را در برنامه ویرایش کن.</p>${mailBtn(env.APP_URL || '#', 'باز کردن مالت')}`
+          `<p style="color:#444;line-height:1.9">${esc(name)} <b>${dir} ${fa(a.price)} ${unit}</b> رسید.</p><p style="font-size:22px;font-weight:800;color:#17231e;margin:6px 0">${fa(cur.price)} <span style="font-size:13px">${unit}</span></p><p style="font-size:12px;color:#8a8f88">این هشدار فقط یک بار ارسال می‌شود. برای فعال‌سازی دوباره، آن را در برنامه ویرایش کن.</p>${mailBtn(webAppUrl, 'باز کردن مالت')}`
         ),
         isAlert: true
       });

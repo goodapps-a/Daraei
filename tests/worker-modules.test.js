@@ -6078,5 +6078,246 @@ test('worker-modules: timeframe buckets (4h/8h/3d) bootstrap, 0-D1 same-hour ski
   assert.ok(dbRaw.prepare("SELECT COUNT(*) AS c FROM price_history_3d WHERE asset_id='usd'").get().c >= 6, '3d archive remains permanent');
 });
 
+test('worker-modules: WEB_APP_URL routes Web OAuth, CORS/CSRF, alerts email, and HTML SEO to https://malet.ir while keeping APP_URL intact for Android', async () => {
+  __resetWorkerStateForTests();
+  const schemaSql = fs.readFileSync(path.join(rootDir, 'schema.sql'), 'utf8');
+  const DB = createSqliteD1(schemaSql);
+  const db = DB.raw;
+
+  const ANDROID_ORIGIN = 'https://darayi.clearworks.workers.dev';
+  const WEB_ORIGIN = 'https://malet.ir';
+  const PKG = 'ir.maallet.app';
+  const env = {
+    DB,
+    WEB_APP_URL: WEB_ORIGIN,
+    APP_URL: ANDROID_ORIGIN,
+    AUTH_SECRET: 'test-web-vs-android-auth-secret-32-chars!!',
+    GOOGLE_CLIENT_ID: 'gid-malet-test.apps.googleusercontent.com',
+    GOOGLE_CLIENT_SECRET: 'gsec-malet-test',
+    ANDROID_PACKAGE_NAME: PKG,
+    ANDROID_SHA256_CERT_FINGERPRINTS: 'AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99',
+    MAIL_WEBHOOK_URL: 'https://mail.example/hook',
+    MAIL_WEBHOOK_SECRET: 'mail-secret-123'
+  };
+
+  let sentMailPayload = null;
+  const tokenRedirects = [];
+  const makeIdToken = (email) => {
+    const h = b64u(new TextEncoder().encode(JSON.stringify({ alg: 'RS256', typ: 'JWT' })));
+    const p = b64u(new TextEncoder().encode(JSON.stringify({
+      iss: 'https://accounts.google.com',
+      aud: env.GOOGLE_CLIENT_ID,
+      exp: Math.floor(Date.now() / 1000) + 3600,
+      email_verified: true,
+      sub: `sub_${email}`,
+      email,
+      name: 'Web User'
+    })));
+    return `${h}.${p}.sig`;
+  };
+
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (input, init = {}) => {
+    const u = typeof input === 'string' ? input : input?.url || '';
+    if (u === 'https://oauth2.googleapis.com/token') {
+      const params = new URLSearchParams(String(init.body || ''));
+      tokenRedirects.push(params.get('redirect_uri'));
+      return new Response(JSON.stringify({ id_token: makeIdToken('web-user@malet.ir') }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      });
+    }
+    if (u === 'https://mail.example/hook') {
+      sentMailPayload = JSON.parse(String(init.body || '{}'));
+      return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    return new Response('{}', { status: 404 });
+  };
+
+  try {
+    // 1. Web Google OAuth uses WEB_APP_URL for redirect_uri and final Web redirects
+    const webStartRes = await worker.fetch(
+      new Request(`${WEB_ORIGIN}/api/auth/google/start`, {
+        method: 'GET',
+        headers: { 'cf-connecting-ip': '203.0.113.10' }
+      }),
+      env
+    );
+    assert.equal(webStartRes.status, 302);
+    const webGoogleUrl = new URL(webStartRes.headers.get('location'));
+    assert.equal(webGoogleUrl.searchParams.get('redirect_uri'), `${WEB_ORIGIN}/api/auth/google/callback`);
+    const webState = webGoogleUrl.searchParams.get('state');
+
+    const webCbRes = await worker.fetch(
+      new Request(`${WEB_ORIGIN}/api/auth/google/callback?code=g_web_ok&state=${encodeURIComponent(webState)}`, {
+        method: 'GET',
+        headers: { 'cf-connecting-ip': '203.0.113.10', cookie: `oauth_state=${webState}` }
+      }),
+      env
+    );
+    assert.equal(webCbRes.status, 302);
+    assert.ok((webCbRes.headers.get('location') || '').startsWith(`${WEB_ORIGIN}/#login_token=`));
+    assert.equal(tokenRedirects[0], `${WEB_ORIGIN}/api/auth/google/callback`);
+
+    // Web OAuth cancellation redirects to WEB_APP_URL/?auth_error=denied (never APP_URL)
+    const webErrStart = await worker.fetch(
+      new Request(`${WEB_ORIGIN}/api/auth/google/start`, {
+        method: 'GET',
+        headers: { 'cf-connecting-ip': '203.0.113.11' }
+      }),
+      env
+    );
+    const webErrState = new URL(webErrStart.headers.get('location')).searchParams.get('state');
+    const webErrCb = await worker.fetch(
+      new Request(`${WEB_ORIGIN}/api/auth/google/callback?error=access_denied&state=${encodeURIComponent(webErrState)}`, {
+        method: 'GET',
+        headers: { 'cf-connecting-ip': '203.0.113.11', cookie: `oauth_state=${webErrState}` }
+      }),
+      env
+    );
+    assert.equal(webErrCb.status, 302);
+    assert.equal(webErrCb.headers.get('location'), `${WEB_ORIGIN}/?auth_error=denied`);
+
+    // 2. Android Google OAuth preserves APP_URL (darayi.clearworks.workers.dev) for redirect_uri, /auth/app-callback, intent://, and assetlinks.json
+    const andStartRes = await worker.fetch(
+      new Request(`${ANDROID_ORIGIN}/api/auth/google/start?app=android`, {
+        method: 'GET',
+        headers: { 'cf-connecting-ip': '203.0.113.12' }
+      }),
+      env
+    );
+    assert.equal(andStartRes.status, 302);
+    const andGoogleUrl = new URL(andStartRes.headers.get('location'));
+    assert.equal(andGoogleUrl.searchParams.get('redirect_uri'), `${ANDROID_ORIGIN}/api/auth/google/callback`);
+    const andState = andGoogleUrl.searchParams.get('state');
+
+    const andCbRes = await worker.fetch(
+      new Request(`${ANDROID_ORIGIN}/api/auth/google/callback?code=g_and_ok&state=${encodeURIComponent(andState)}`, {
+        method: 'GET',
+        headers: { 'cf-connecting-ip': '203.0.113.12', cookie: `oauth_state=${andState}` }
+      }),
+      env
+    );
+    assert.equal(andCbRes.status, 302);
+    const andIntent = andCbRes.headers.get('location') || '';
+    assert.ok(andIntent.startsWith(`intent://darayi.clearworks.workers.dev/auth/app-callback?code=`));
+    assert.ok(andIntent.includes(encodeURIComponent(`${ANDROID_ORIGIN}/auth/app-callback?code=`)));
+    assert.equal(tokenRedirects[1], `${ANDROID_ORIGIN}/api/auth/google/callback`);
+
+    // 3. CORS & CSRF verifyCsrf accept https://malet.ir cleanly
+    const corsRes = await worker.fetch(
+      new Request(`${ANDROID_ORIGIN}/api/prices`, {
+        method: 'GET',
+        headers: { origin: WEB_ORIGIN }
+      }),
+      env
+    );
+    assert.equal(corsRes.headers.get('access-control-allow-origin'), WEB_ORIGIN);
+    assert.doesNotThrow(() => verifyCsrf(new Request(`${WEB_ORIGIN}/api/me/data`, {
+      method: 'PUT',
+      headers: { origin: WEB_ORIGIN, 'content-type': 'application/json' }
+    }), env, new URL(`${ANDROID_ORIGIN}/api/me/data`)));
+
+    // 4. Web alert email CTA links to WEB_APP_URL (https://malet.ir), never APP_URL
+    const nowSec = Math.floor(Date.now() / 1000);
+    db.prepare('INSERT INTO users(id, email, name, created_at) VALUES (?, ?, ?, ?)').run('u_alert_web', 'alert-web-user@malet.ir', 'Web User', nowSec);
+    db.prepare('INSERT INTO alerts(id, user_id, asset_id, direction, price, created_at) VALUES (?, ?, ?, ?, ?, ?)').run('al_web_1', 'u_alert_web', 'usd', 'above', 90000, nowSec - 60);
+    await checkAlerts(env, {
+      usd: { price: 91500, unit: 'IRT', kind: 'domestic', src: 'bonbast', t: nowSec, sourceTimestamp: nowSec, receivedAt: nowSec }
+    });
+    assert.ok(sentMailPayload?.html?.includes(`href="${WEB_ORIGIN}"`), 'Alert email button must link to WEB_APP_URL https://malet.ir');
+    assert.equal(sentMailPayload?.html?.includes('darayi.clearworks.workers.dev'), false, 'Alert email must never leak APP_URL');
+
+    // 5. Worker static manifest & HTML shell never leak darayi.clearworks.workers.dev
+    assert.equal(JSON.stringify(MANIFEST).includes('darayi.clearworks.workers.dev'), false);
+    assert.ok(JSON.stringify(MANIFEST).includes('malet.ir'));
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('worker-modules: domestic D1 history stays intact across API provider switches while preserving src tags in D1', async () => {
+  __resetWorkerStateForTests();
+  const schemaSql = fs.readFileSync(path.join(rootDir, 'schema.sql'), 'utf8');
+  const DB = createSqliteD1(schemaSql);
+  const dbRaw = DB.raw;
+
+  const now = Math.floor(Date.UTC(2026, 11, 16, 12, 0, 0) / 1000);
+  const baseDay = Math.floor(now / 86400) * 86400;
+
+  // Older days & hours recorded under 'nerkhara'; recent 2 days & live recorded under 'bonbast'
+  const insDaily = dbRaw.prepare(
+    'INSERT INTO price_history_daily (asset_id, day_ts, price, open_price, high_price, low_price, samples, src, updated_at, open_ts, close_ts) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+  );
+  for (let d = 25; d >= 3; d--) {
+    const dTs = baseDay - d * 86400;
+    const p = 86000 + (25 - d) * 150;
+    insDaily.run('usd', dTs, p, p - 40, p + 40, p - 40, 6, 'nerkhara', now, dTs + 3600, dTs + 72000);
+  }
+  const insHourly = dbRaw.prepare(
+    'INSERT INTO price_history_hourly (asset_id, bucket_ts, price, open_price, high_price, low_price, samples, src, updated_at, open_ts, close_ts) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+  );
+  for (let h = 48; h >= 12; h--) {
+    const bTs = now - h * 3600;
+    const p = 89300 + (48 - h) * 8;
+    insHourly.run('usd', bTs, p, p - 5, p + 10, p - 5, 2, 'nerkhara', now, bTs + 60, bTs + 1800);
+  }
+  for (let h = 11; h >= 2; h--) {
+    const bTs = now - h * 3600;
+    const p = 89600 + (11 - h) * 10;
+    insHourly.run('usd', bTs, p, p - 5, p + 10, p - 5, 2, 'bonbast', now, bTs + 60, bTs + 1800);
+  }
+  const insRaw = dbRaw.prepare('INSERT INTO price_history_v2 (asset_id, t, price, src) VALUES (?, ?, ?, ?)');
+  insRaw.run('usd', now - 5400, 89680, 'nerkhara');
+  insRaw.run('usd', now - 3600, 89700, 'bonbast');
+  insRaw.run('usd', now - 1800, 89720, 'bonbast');
+
+  const kvStore = new Map([[
+    'prices:v1:snapshot',
+    JSON.stringify({
+      version: 1,
+      snapshotId: 'snap-multi-src-1',
+      snapshotSeq: 1,
+      updatedAt: now,
+      checkedAt: now,
+      items: { usd: { price: 89750, change: 0.2, unit: 'IRT', kind: 'domestic', src: 'bonbast', t: now - 60, receivedAt: now, sourceTimestamp: now - 60 } },
+      feeds: {}
+    })
+  ]]);
+  const env = {
+    DB,
+    PRICES_KV: {
+      async get(k, o) { const v = kvStore.get(k); return v && o?.type === 'json' ? JSON.parse(v) : v; },
+      async put(k, v) { kvStore.set(k, typeof v === 'string' ? v : JSON.stringify(v)); }
+    }
+  };
+
+  // Verify D1 retains explicit src names
+  const srcCounts = dbRaw.prepare("SELECT src, COUNT(*) AS c FROM price_history_hourly WHERE asset_id='usd' GROUP BY src ORDER BY src").all();
+  assert.deepEqual(srcCounts.map((r) => r.src), ['bonbast', 'nerkhara']);
+
+  const origFetch = globalThis.fetch;
+  const origDateNow = Date.now;
+  Date.now = () => now * 1000;
+  globalThis.fetch = async () => new Response('{}', { status: 503 });
+  try {
+    const body1D = await (await history(env, new URL('https://malet.ir/api/history?id=usd&range=1D'))).json();
+    assert.ok(body1D.points.some((p) => p[1] === 89680), '1D must keep prior nerkhara intraday ticks');
+    assert.ok(body1D.points.some((p) => p[1] >= 89720), '1D must keep newer bonbast ticks');
+
+    const body3D = await (await history(env, new URL('https://malet.ir/api/history?id=usd&range=3D'))).json();
+    assert.ok(body3D.points[0][1] <= 89400, '3D must preserve older nerkhara hourly points after API switches to bonbast');
+    assert.ok(body3D.points.at(-1)[1] >= 89720);
+
+    const body1M = await (await history(env, new URL('https://malet.ir/api/history?id=usd&range=1M'))).json();
+    assert.equal(body1M.points[0][1], 86000, '1M must preserve 25-day-old nerkhara daily history when active API is bonbast');
+    assert.ok(body1M.points.at(-1)[1] >= 89720);
+  } finally {
+    globalThis.fetch = origFetch;
+    Date.now = origDateNow;
+  }
+});
+
+
 
 

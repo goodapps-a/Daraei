@@ -960,7 +960,48 @@ test('client-modules: Maallet rebrand, Dashboard header title, PWA manifest name
   assert.ok(modalsCss.includes('.detail-actions .detail-icon-btn'));
   assert.ok(darkCss.includes('#buyAssetSheet .asset-option[aria-checked=true]'));
   assert.equal(darkCss.includes(':root[data-theme=dark] #buySubmit,'), false);
+
+  assert.ok(htmlSrc.includes('<link rel="canonical" href="https://malet.ir/">'));
+  assert.ok(htmlSrc.includes('<meta property="og:url" content="https://malet.ir/">'));
+  assert.ok(htmlSrc.includes('<meta name="twitter:url" content="https://malet.ir/">'));
+  assert.equal(htmlSrc.includes('darayi.clearworks.workers.dev'), false);
+  assert.equal(htmlSrc.includes('Maallet.ir'), false);
 });
+
+test('client-modules: withCurrent appends continuous domestic live price across API switch while blocking crypto exchange mix', async () => {
+  const vm = await import('node:vm');
+  const engineSrc = fs.readFileSync(path.join(ROOT_DIR, 'src/client/charts/engine.js'), 'utf8');
+  const historySrc = fs.readFileSync(path.join(ROOT_DIR, 'src/client/charts/history.js'), 'utf8');
+  const nowSec = Math.floor(Date.now() / 1000);
+  const ctx = {
+    asset: (id) => (id === 'usd'
+      ? { id: 'usd', cat: 'currency', unit: 'IRT', price: 91550, source: 'bonbast', sourceTimestamp: nowSec - 30 }
+      : { id: 'btc', cat: 'crypto', crypto: 1, unit: 'USDT', price: 95200, source: 'kucoin', sourceTimestamp: nowSec - 30 }),
+    isClientTehranMarketOpen: () => true,
+    isStale: () => false,
+    window: { addEventListener() {} },
+    document: { querySelectorAll: () => [] },
+    Map, Set, Math, Date, Number, String, Boolean, Object, Array
+  };
+  vm.createContext(ctx);
+  vm.runInContext(`${engineSrc}\n${historySrc}`, ctx);
+
+  const domPts = [
+    [nowSec - 1800, 91300],
+    [nowSec - 900, 91450]
+  ];
+  const mergedDom = ctx.withCurrent(domPts, ctx.asset('usd'), '1D', { isDomestic: true, chartSource: 'nerkhara', source: 'd1_intraday' });
+  assert.equal(mergedDom.length, 3, 'Domestic chart from nerkhara must append continuous live bonbast point');
+  assert.equal(mergedDom[2][1], 91550);
+
+  const btcPts = [
+    [nowSec - 1800, 95000],
+    [nowSec - 900, 95100]
+  ];
+  const isolatedBtc = ctx.withCurrent(btcPts, ctx.asset('btc'), '1D', { isDomestic: false, chartSource: 'okx', source: 'okx' });
+  assert.equal(isolatedBtc.length, 2, 'Crypto chart from okx must NOT append live kucoin price');
+});
+
 
 
 

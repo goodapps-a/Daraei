@@ -394,12 +394,15 @@ export function aggregateRowsToCanonicalStepBuckets(rows, stepSec) {
   for (const list of candidatesByBucket.values()) {
     if (list.length === 1) {
       const only = list[0];
-      const domSrc = dominantSrcByAsset.get(only.assetId)?.src || '';
+      const domStat = dominantSrcByAsset.get(only.assetId);
+      const domSrc = domStat?.src || '';
       if (!domSrc || !only.src || only.src === domSrc) {
         out.push(only);
       } else {
         const refP = findNearestRefPrice(only.assetId, only.bucketTs);
-        if (!(refP > 0) || Math.abs(only.closePrice - refP) / refP <= 0.08) {
+        const srcTotalSamples = assetSrcStats.get(`${only.assetId}\u0000${only.src}`)?.samples || only.samples;
+        const maxDiff = srcTotalSamples >= 4 ? 0.25 : 0.08;
+        if (!(refP > 0) || Math.abs(only.closePrice - refP) / refP <= maxDiff) {
           out.push(only);
         }
       }
@@ -408,16 +411,16 @@ export function aggregateRowsToCanonicalStepBuckets(rows, stepSec) {
     const assetId = list[0].assetId;
     const domSrc = dominantSrcByAsset.get(assetId)?.src || '';
     const domHit = domSrc ? list.find((a) => a.src === domSrc) : null;
-    if (domHit) {
-      out.push(domHit);
-      continue;
-    }
-    list.sort((a, b) => b.samples - a.samples || b.closeTs - a.closeTs);
-    const refP = findNearestRefPrice(assetId, list[0].bucketTs);
-    const compatible = refP > 0
+    const refP = domHit?.closePrice || findNearestRefPrice(assetId, list[0].bucketTs);
+    list.sort((a, b) => b.closeTs - a.closeTs || b.samples - a.samples);
+    const newerValid = refP > 0
       ? list.find((a) => Math.abs(a.closePrice - refP) / refP <= 0.08)
       : list[0];
-    if (compatible) out.push(compatible);
+    if (newerValid) {
+      out.push(newerValid);
+    } else if (domHit) {
+      out.push(domHit);
+    }
   }
 
   out.sort((a, b) => a.bucketTs - b.bucketTs || a.assetId.localeCompare(b.assetId));
@@ -472,7 +475,7 @@ async function upsertCanonicalStepBuckets(db, tableName, aggregates, stepSec, up
     const prev = existingMap.get(makeAssetBucketKey(agg.assetId, agg.bucketTs));
     if (prev && prev.src && agg.src && prev.src !== agg.src && prev.closePrice > 0) {
       const diffRatio = Math.abs(agg.closePrice - prev.closePrice) / prev.closePrice;
-      if (diffRatio > 0.08 && opts.verifiedFullRecompute !== true) {
+      if (diffRatio > 0.12 && opts.verifiedFullRecompute !== true) {
         continue;
       }
     }

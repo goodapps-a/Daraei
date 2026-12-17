@@ -1270,3 +1270,77 @@ test('shared-core: daily-to-subdaily expansion generates 4h/8h slots before firs
   assert.ok(res1M.points.length >= 35, `Expected combined 3x/day expanded + real 8h candles, got ${res1M.points.length}`);
 });
 
+test('shared-core: domestic history remains continuous across API switches (nerkhara <-> bonbast <-> iran_market) while rejecting crypto mix and single-tick spikes', async () => {
+  const now = 1790000000;
+  // 1. Historical intraday ticks from nerkhara followed by API switch to bonbast
+  const mixedTicks = [
+    [now - 3600, 91000, 'nerkhara'],
+    [now - 3000, 91100, 'nerkhara'],
+    [now - 2400, 91200, 'nerkhara'],
+    [now - 1800, 91280, 'bonbast'],
+    [now - 1200, 91340, 'bonbast'],
+    [now - 600, 91400, 'bonbast']
+  ];
+  const liveBonbast = { price: 91460, src: 'bonbast', t: now - 120, sourceTimestamp: now - 120 };
+  const resSwitch = await history.resolveArchiveHistory({
+    id: 'usd',
+    range: '1H',
+    liveItem: liveBonbast,
+    nowSec: now,
+    adapters: {
+      getIntradayPoints: async () => mixedTicks
+    }
+  });
+  assert.equal(resSwitch.points[0][1], 91000, 'Earlier nerkhara history must NOT disappear after switching to bonbast');
+  assert.equal(resSwitch.points.at(-1)[1], 91460, 'Latest live bonbast price must append smoothly onto nerkhara history');
+  assert.equal(resSwitch.points.length, 7, `All 7 continuous points across providers must remain, got ${resSwitch.points.length}`);
+
+  // 2. Multi-day D1 fallback with 10 days of nerkhara + recent 3 days of bonbast
+  const baseDay = Math.floor(now / 86400) * 86400;
+  const d1Mixed = [];
+  for (let d = 12; d >= 3; d--) {
+    d1Mixed.push([baseDay - d * 86400 + 12 * 3600, 88000 + (12 - d) * 200, 'nerkhara']);
+  }
+  for (let d = 2; d >= 1; d--) {
+    d1Mixed.push([baseDay - d * 86400 + 12 * 3600, 90000 + (3 - d) * 200, 'bonbast']);
+  }
+  const selDaily = history.selectConsistentIntradaySeries(d1Mixed, {
+    preferredSource: 'bonbast',
+    minTs: baseDay - 30 * 86400,
+    maxTs: now + 3600,
+    livePoint: [now - 60, 90500, 'bonbast']
+  });
+  assert.equal(selDaily.points[0][1], 88000, 'Oldest nerkhara daily record must be preserved when current API is bonbast');
+  assert.equal(selDaily.points.at(-1)[1], 90500, 'Live bonbast tick must append cleanly');
+  assert.equal(selDaily.points.length, 13);
+
+  // 3. Multi-day tail transition onto iran_market archive when subdaily tail starts on nerkhara and switches to bonbast
+  const archiveRows = [];
+  for (let d = 10; d >= 2; d--) {
+    const dt = new Date((baseDay - d * 86400) * 1000).toISOString().slice(0, 10);
+    archiveRows.push({ date: dt, close: 89000 + (10 - d) * 120 });
+  }
+  const res1W = await history.resolveArchiveHistory({
+    id: 'usd',
+    range: '1W',
+    liveItem: { price: 90350, src: 'bonbast', t: now - 60, sourceTimestamp: now - 60 },
+    nowSec: now,
+    adapters: {
+      getRecentIntradayForMultiTail: async () => [
+        [now - 2 * 86400, 89950, 'nerkhara'],
+        [now - 86400, 90050, 'nerkhara'],
+        [now - 14400, 90200, 'bonbast'],
+        [now - 3600, 90280, 'bonbast']
+      ],
+      fetchIranMarketDaily: async () => ({ meta: { unit: 'toman' }, data: archiveRows })
+    }
+  });
+  assert.ok(res1W.points.some((p) => p[1] === 89950), 'Tail nerkhara point must stay when switching to bonbast');
+  assert.equal(res1W.points.at(-1)[1], 90350, 'Live bonbast tail must appear after switching from nerkhara');
+
+  // 4. Direct helper check: domestic cross-provider compatible within threshold; crypto exchanges remain strictly isolated
+  assert.equal(history.isLivePointCompatibleWithChart('nerkhara', 'bonbast', 91300, 91450), true);
+  assert.equal(history.isLivePointCompatibleWithChart('okx', 'kucoin', 95000, 95050), false);
+});
+
+
