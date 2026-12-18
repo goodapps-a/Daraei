@@ -87,9 +87,15 @@ export async function checkAlerts(env, items) {
     const name = items[a.asset_id]?.name || CORE_ASSETS[a.asset_id] || a.asset_id.toUpperCase();
     const fa = (n) => Number(n).toLocaleString('fa-IR', { maximumSignificantDigits: 8 });
     const dir = a.direction === 'above' ? 'بالاتر از' : 'پایین‌تر از';
-    const webAppUrl = env && typeof env.WEB_APP_URL === 'string' && env.WEB_APP_URL.trim()
-      ? env.WEB_APP_URL.trim().replace(/\/+$/, '')
-      : 'https://malet.ir';
+    let webAppUrl = 'https://malet.ir';
+    if (env && typeof env.WEB_APP_URL === 'string' && env.WEB_APP_URL.trim()) {
+      try {
+        const parsedWebUrl = new URL(env.WEB_APP_URL.trim());
+        if (parsedWebUrl.protocol === 'https:' || parsedWebUrl.protocol === 'http:') {
+          webAppUrl = `${parsedWebUrl.origin}${parsedWebUrl.pathname.replace(/\/+$/, '')}`;
+        }
+      } catch {}
+    }
     try {
       await sendMail(env, {
         deliveryId: 'alert-' + (await sha256(a.id + ':' + a.price + ':' + a.direction + ':' + a.currency + ':' + a.version)),

@@ -2,6 +2,7 @@
 import {
   CHART_RANGES,
   CHART_KLINE_CONFIG,
+  D1_HISTORY_ASSET_IDS,
   DOMESTIC_META,
   NERKH,
   DOMESTIC_EXTRA,
@@ -733,6 +734,11 @@ export const PRECOMPUTED_HISTORY_ASSET_IDS = [
   'gold18', 'coin', 'halfcoin', 'quartercoin', 'gram',
   'btc', 'eth', 'sol', 'bnb', 'xrp', 'ton'
 ];
+// فهرست کامل ویترین: ۱۵ دارایی پرمخاطب + تمام ارزهای فیات، طلا، سکه و تتر داخلی برای پیش‌ساخت بدون کوئری DB سمت کاربر
+export const SHOWCASE_HISTORY_ASSET_IDS = Array.from(new Set([
+  ...PRECOMPUTED_HISTORY_ASSET_IDS,
+  ...D1_HISTORY_ASSET_IDS
+]));
 export const PRECOMPUTED_HISTORY_RANGES = ['1H', '1D', '3D', '1W', '1M', '1Y', '3Y'];
 export const STOREFRONT_HISTORY_TTL_SEC = {
   '1H': 300,

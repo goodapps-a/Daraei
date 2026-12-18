@@ -12,6 +12,7 @@ import { fetchWallexHistory } from '../../shared/providers/index.js';
 import {
   HISTORY_BUNDLE_KEY,
   PRECOMPUTED_HISTORY_ASSET_IDS,
+  SHOWCASE_HISTORY_ASSET_IDS,
   PRECOMPUTED_HISTORY_RANGES,
   emptyHistoryBundle,
   normalizeHistoryBundleMeta,
@@ -758,7 +759,7 @@ export async function loadUsdtHistoryCache(env, cacheKey) {
       if (saved && Array.isArray(saved.points)) return saved;
     } catch {}
   }
-  if (env && env.DB) {
+  if (!hasPricesKv(env) && env && env.DB) {
     try {
       const row = await kvGet(env, cacheKey);
       if (row && row.v) {
@@ -1269,15 +1270,20 @@ export async function buildAndPersistServerHistoryBundle(env, pricesSnap, nowSec
   }
 
   // ۳. مرتب‌سازی دارایی‌های اولویت‌دار اضافه (فقط دارایی‌های فعال در اسنپ‌شات فعلی یا باندل قبلی) با اولویت کسری بازه و قدیمی‌ترین کش
-  const activeCoreIds = PRECOMPUTED_HISTORY_ASSET_IDS.filter(
+  const priorityPrecomputedSet = new Set(PRECOMPUTED_HISTORY_ASSET_IDS);
+  const activeCoreIds = SHOWCASE_HISTORY_ASSET_IDS.filter(
     (aid) => CORE_PRECOMPUTED_IDS.has(aid) && (Number(items[aid]?.price) > 0 || Boolean(prevAssets[aid]))
   );
-  const activeExtraIds = PRECOMPUTED_HISTORY_ASSET_IDS.filter(
+  const activeExtraIds = SHOWCASE_HISTORY_ASSET_IDS.filter(
     (aid) => !CORE_PRECOMPUTED_IDS.has(aid) && (Number(items[aid]?.price) > 0 || Boolean(prevAssets[aid]))
   ).sort((a, b) => {
     const aMissing = PRECOMPUTED_HISTORY_RANGES.filter((r) => !(prevAssets[a]?.[r]?.data?.points?.length >= 2)).length;
     const bMissing = PRECOMPUTED_HISTORY_RANGES.filter((r) => !(prevAssets[b]?.[r]?.data?.points?.length >= 2)).length;
+    const aPrio = priorityPrecomputedSet.has(a) ? 0 : 1;
+    const bPrio = priorityPrecomputedSet.has(b) ? 0 : 1;
+    if (aMissing > 0 && bMissing > 0 && aPrio !== bPrio) return aPrio - bPrio;
     if (aMissing !== bMissing) return bMissing - aMissing;
+    if (aPrio !== bPrio) return aPrio - bPrio;
     const aOldest = Math.min(...PRECOMPUTED_HISTORY_RANGES.map((r) => Number(prevAssets[a]?.[r]?.cachedAt || 0)));
     const bOldest = Math.min(...PRECOMPUTED_HISTORY_RANGES.map((r) => Number(prevAssets[b]?.[r]?.cachedAt || 0)));
     return aOldest - bOldest;
@@ -1638,7 +1644,8 @@ export async function history(env, url, ctx = null) {
 
   const cacheKey = `${id}:${range}`;
   const t = nowS();
-  const isPrecomputed = PRECOMPUTED_HISTORY_ASSET_IDS.includes(id);
+  const isPrecomputed = SHOWCASE_HISTORY_ASSET_IDS.includes(id);
+  const showcaseBundleMode = isPrecomputed && hasPricesKv(env);
   const ttlSec = getStorefrontHistoryTtlSec(range);
   const bundleReadTtlSec = isPrecomputed
     ? Math.max(
@@ -1651,14 +1658,15 @@ export async function history(env, url, ctx = null) {
   const readFreshLimitSec = isPrecomputed ? bundleReadTtlSec : ttlSec;
 
   const cacheVer = await readCacheVersion(env);
-  const makeCacheHeaders = (payload, ageBaseTs = t) => {
+  const makeCacheHeaders = (payload, ageBaseTs = t, swrOverrideSec = null) => {
     const isStaleFallback = Boolean(payload?.stale);
+    const maxAgeSec = swrOverrideSec != null ? Math.max(15, Math.min(ttlSec, swrOverrideSec)) : ttlSec;
     const swrSec = Math.min(ttlSec, 600);
     return {
       'access-control-allow-origin': '*',
       'cache-control': isStaleFallback
         ? 'public, max-age=15'
-        : `public, max-age=${ttlSec}, s-maxage=${ttlSec}, stale-while-revalidate=${swrSec}`,
+        : `public, max-age=${maxAgeSec}, s-maxage=${maxAgeSec}, stale-while-revalidate=${swrSec}`,
       'x-darayi-cached-at': String(ageBaseTs),
       'x-darayi-cache-ver': String(cacheVer),
       ...(payload?.resolution ? { 'x-darayi-res': String(payload.resolution) } : {})
@@ -1666,9 +1674,20 @@ export async function history(env, url, ctx = null) {
   };
 
   let staleFallbackCandidate = null;
-  const recordStaleCandidate = (payload) => {
+  let staleFallbackAt = 0;
+  let bundleFallbackCandidate = null;
+  let bundleFallbackAt = 0;
+  const recordStaleCandidate = (payload, atTs = 0, fromBundle = false) => {
     if (payload && Array.isArray(payload.points) && payload.points.length >= 2 && isPayloadResolutionCurrent(id, range, payload)) {
-      staleFallbackCandidate = payload;
+      const ts = Number(atTs || 0);
+      if (!staleFallbackCandidate || ts >= staleFallbackAt) {
+        staleFallbackCandidate = payload;
+        staleFallbackAt = ts;
+      }
+      if (fromBundle && (!bundleFallbackCandidate || ts >= bundleFallbackAt)) {
+        bundleFallbackCandidate = payload;
+        bundleFallbackAt = ts;
+      }
     }
   };
 
@@ -1708,7 +1727,7 @@ export async function history(env, url, ctx = null) {
   // ۱. بررسی کش حافظه Isolate (شامل باندل آماده سرور و کش هر نمودار)
   const mem = historyMemCache.get(cacheKey);
   if (mem && mem.data?.points?.length >= 2 && Number(mem.cacheVersion || 0) === cacheVer && isPayloadResolutionCurrent(id, range, mem.data)) {
-    recordStaleCandidate(mem.data);
+    recordStaleCandidate(mem.data, mem.at);
     if (!mem.data.stale && t - mem.at < readFreshLimitSec) {
       return json(mem.data, 200, makeCacheHeaders(mem.data, mem.at));
     }
@@ -1722,7 +1741,7 @@ export async function history(env, url, ctx = null) {
   ) {
     const bundleEntry = inMemoryHistoryBundle.assets[id][range];
     const entryAt = Number(bundleEntry.cachedAt || inMemoryHistoryBundle.checkedAt || 0);
-    recordStaleCandidate(bundleEntry.data);
+    recordStaleCandidate(bundleEntry.data, entryAt, true);
     if (!bundleEntry.data.stale && entryAt > 0 && t - entryAt < bundleReadTtlSec) {
       setBoundedMapEntry(historyMemCache, cacheKey, { at: entryAt, cacheVersion: cacheVer, data: bundleEntry.data }, 400);
       return json(bundleEntry.data, 200, makeCacheHeaders(bundleEntry.data, entryAt));
@@ -1770,8 +1789,8 @@ export async function history(env, url, ctx = null) {
       if (kvEntry?.data?.points?.length >= 2 && isPayloadResolutionCurrent(id, range, kvEntry.data)) {
         inMemoryHistoryBundle = { ...kvBundle, cacheVersion: cacheVer };
         inMemoryBundleLoadedAt = t;
-        recordStaleCandidate(kvEntry.data);
         const entryAt = Number(kvEntry.cachedAt || kvBundle.checkedAt || 0);
+        recordStaleCandidate(kvEntry.data, entryAt, true);
         if (!kvEntry.data.stale && entryAt > 0 && t - entryAt < bundleReadTtlSec) {
           warmIsolateAndEdge(kvEntry.data, entryAt);
           return json(kvEntry.data, 200, makeCacheHeaders(kvEntry.data, entryAt));
@@ -1783,7 +1802,7 @@ export async function history(env, url, ctx = null) {
   try {
     const sharedKvHit = await getSharedHistoryCacheKv(env, id, range, cacheVer);
     if (sharedKvHit?.payload?.points?.length >= 2 && isPayloadResolutionCurrent(id, range, sharedKvHit.payload)) {
-      recordStaleCandidate(sharedKvHit.payload);
+      recordStaleCandidate(sharedKvHit.payload, sharedKvHit.at);
       if (!sharedKvHit.payload.stale && sharedKvHit.at > 0 && t - sharedKvHit.at < ttlSec) {
         warmIsolateAndEdge(sharedKvHit.payload, sharedKvHit.at);
         return json(sharedKvHit.payload, 200, makeCacheHeaders(sharedKvHit.payload, sharedKvHit.at));
@@ -1810,8 +1829,8 @@ export async function history(env, url, ctx = null) {
         if (doEntry?.data?.points?.length >= 2 && isPayloadResolutionCurrent(id, range, doEntry.data)) {
           inMemoryHistoryBundle = { ...doBundle, cacheVersion: getIsolateCacheVersion() };
           inMemoryBundleLoadedAt = t;
-          recordStaleCandidate(doEntry.data);
           const entryAt = Number(doEntry.cachedAt || doBundle.checkedAt || 0);
+          recordStaleCandidate(doEntry.data, entryAt, true);
           if (!doEntry.data.stale && entryAt > 0 && t - entryAt < bundleReadTtlSec) {
             warmIsolateAndEdge(doEntry.data, entryAt);
             return json(doEntry.data, 200, makeCacheHeaders(doEntry.data, entryAt));
@@ -1819,6 +1838,18 @@ export async function history(env, url, ctx = null) {
         }
       }
     } catch {}
+  }
+
+  // حالت ویترینی واقعی: اگر نمودار آماده در باندل Cron سرور (charts:bundle:v1) موجود است ولی صرفاً منتظر به‌روزرسانی بعدی Cron است،
+  // بدون ارسال هیچ کوئری دیتابیس D1 یا درخواست خارجی در مسیر کاربر، بلافاصله همان نسخه معتبر باندل را برمی‌گردانیم.
+  if (
+    showcaseBundleMode &&
+    bundleFallbackCandidate?.points?.length >= 2 &&
+    !bundleFallbackCandidate.stale &&
+    hasSufficientRangeCoverage(bundleFallbackCandidate.points, range)
+  ) {
+    const serveAt = bundleFallbackAt > 0 ? bundleFallbackAt : t;
+    return json(bundleFallbackCandidate, 200, makeCacheHeaders(bundleFallbackCandidate, serveAt, 60));
   }
 
   // ۴. ادغام درخواست‌های هم‌زمان داخل Isolate (In-Flight Coalescing)

@@ -61,20 +61,25 @@ export function getAppOriginBaseUrl(env, url) {
     : url.origin;
 }
 
+function parseHttpBaseUrl(rawValue, { originOnly = false } = {}) {
+  if (typeof rawValue !== 'string' || !rawValue.trim()) return '';
+  try {
+    const parsed = new URL(rawValue.trim());
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return '';
+    if (originOnly) return parsed.origin;
+    const cleanPath = parsed.pathname.replace(/\/+$/, '');
+    return `${parsed.origin}${cleanPath}`;
+  } catch {
+    return '';
+  }
+}
+
 export function hasExplicitWebAppUrl(env) {
-  return Boolean(env && typeof env.WEB_APP_URL === 'string' && env.WEB_APP_URL.trim());
+  return Boolean(parseHttpBaseUrl(env?.WEB_APP_URL, { originOnly: true }));
 }
 
 export function getWebOriginBaseUrl(env, url) {
-  if (hasExplicitWebAppUrl(env)) {
-    const raw = env.WEB_APP_URL.trim();
-    try {
-      return new URL(raw).origin;
-    } catch {
-      return raw.replace(/\/+$/, '');
-    }
-  }
-  return url.origin;
+  return parseHttpBaseUrl(env?.WEB_APP_URL, { originOnly: true }) || url.origin;
 }
 
 export function buildWebRedirectUrl(env, url, pathAndQuery) {
@@ -164,6 +169,19 @@ export async function googleStart(env, url, req) {
     });
   }
   const flow = rawApp === 'android' ? 'android' : 'web';
+  if (flow === 'web' && hasExplicitWebAppUrl(env)) {
+    const webBase = getWebOriginBaseUrl(env, url);
+    if (url.origin !== webBase) {
+      return new Response(null, {
+        status: 302,
+        headers: {
+          location: `${webBase}/api/auth/google/start`,
+          'cache-control': 'no-store, no-cache, private, must-revalidate',
+          'referrer-policy': 'no-referrer'
+        }
+      });
+    }
+  }
   if (!env.GOOGLE_CLIENT_ID || !env.GOOGLE_CLIENT_SECRET || !env.DB) {
     const loc =
       flow === 'android'

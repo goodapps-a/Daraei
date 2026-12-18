@@ -1343,4 +1343,80 @@ test('shared-core: domestic history remains continuous across API switches (nerk
   assert.equal(history.isLivePointCompatibleWithChart('okx', 'kucoin', 95000, 95050), false);
 });
 
+test('shared-core: partial 14d D1 fiat slice triggers archive backfill on 1M and fuller 3Y archive beats shorter live-source archive', async () => {
+  const now = 1790000000;
+  const baseDay = Math.floor(now / 86400) * 86400;
+
+  // 1. SHOWCASE_HISTORY_ASSET_IDS includes all fiat/gold/coin currencies while PRECOMPUTED_HISTORY_ASSET_IDS remains 15
+  assert.equal(history.PRECOMPUTED_HISTORY_ASSET_IDS.length, 15);
+  assert.ok(history.SHOWCASE_HISTORY_ASSET_IDS.includes('try'));
+  assert.ok(history.SHOWCASE_HISTORY_ASSET_IDS.includes('gbp'));
+  assert.ok(history.SHOWCASE_HISTORY_ASSET_IDS.includes('btc'));
+
+  // 2. 14-day bonbast D1 slice MUST NOT satisfy 1M coverage
+  const d1FourteenDays = [];
+  for (let d = 14; d >= 0; d--) {
+    d1FourteenDays.push([baseDay - d * 86400 + 8 * 3600, 5600 + (14 - d) * 3, 'bonbast']);
+    d1FourteenDays.push([baseDay - d * 86400 + 16 * 3600, 5605 + (14 - d) * 3, 'bonbast']);
+  }
+  assert.equal(
+    history.hasSufficientD1MultiDayCoverage(d1FourteenDays, '1M', now),
+    false,
+    '14 days of D1 data must NOT short-circuit 1M external archive backfill'
+  );
+
+  // Build 35 days of iran_market data for TRY
+  const imRows35d = [];
+  for (let d = 35; d >= 1; d--) {
+    const dt = new Date((baseDay - d * 86400) * 1000).toISOString().slice(0, 10);
+    imRows35d.push({ date: dt, close: 5550 + (35 - d) * 3 });
+  }
+  let imCalled = false;
+  const resTry1M = await history.resolveArchiveHistory({
+    id: 'try',
+    range: '1M',
+    liveItem: { price: 5650, src: 'bonbast', t: now - 60, sourceTimestamp: now - 60 },
+    nowSec: now,
+    adapters: {
+      getMultiDayFallbackPoints: async () => ({ points: d1FourteenDays, source: 'd1_hourly' }),
+      getRecentIntradayForMultiTail: async () => d1FourteenDays.slice(-10),
+      fetchIranMarketDaily: async () => {
+        imCalled = true;
+        return { meta: { unit: 'toman' }, data: imRows35d };
+      }
+    }
+  });
+  assert.equal(imCalled, true, 'TRY 1M with only 14d in D1 must fetch external archive');
+  assert.ok(
+    resTry1M.points[0][0] <= now - 25 * 86400,
+    `TRY 1M must cover at least 25 days instead of half-month gap; first=${resTry1M.points[0][0]}, now-25d=${now - 25 * 86400}`
+  );
+
+  // 3. TRY 3Y: nerkhara only has 117 days, iran_market has 1100 days; even with liveSrc === 'nerkhara', pick iran_market
+  const naShort = [];
+  for (let d = 117; d >= 1; d--) {
+    const dt = new Date((baseDay - d * 86400) * 1000).toISOString().slice(0, 10);
+    naShort.push([dt, 5400 + (117 - d) * 2]);
+  }
+  const imFull = [];
+  for (let d = 1100; d >= 1; d -= 2) {
+    const dt = new Date((baseDay - d * 86400) * 1000).toISOString().slice(0, 10);
+    imFull.push({ date: dt, close: 3000 + Math.round((1100 - d) * 2.4) });
+  }
+  const resTry3Y = await history.resolveArchiveHistory({
+    id: 'try',
+    range: '3Y',
+    liveItem: { price: 5650, src: 'nerkhara', t: now - 60, sourceTimestamp: now - 60 },
+    nowSec: now,
+    adapters: {
+      fetchNerkharaDaily: async () => ({ points: naShort }),
+      fetchIranMarketDaily: async () => ({ meta: { unit: 'toman' }, data: imFull })
+    }
+  });
+  assert.equal(resTry3Y.source, 'iran_market', '3Y must pick full iran_market archive over 117-day nerkhara archive');
+  assert.ok(
+    resTry3Y.points[0][0] <= now - 950 * 86400,
+    `TRY 3Y must span ~3 years; got ${Math.round((now - resTry3Y.points[0][0]) / 86400)} days`
+  );
+});
 

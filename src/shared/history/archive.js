@@ -195,7 +195,7 @@ export function expandDailyArchiveToSubdailySlots(
     ? Math.floor(Number(minTs) / stepSec) * stepSec
     : 0;
 
-  const byDay = new Map();
+  const byDayAndSrc = new Map();
   for (let i = 0; i < dailyPts.length; i++) {
     const pt = dailyPts[i];
     if (!Array.isArray(pt) || pt.length < 2) continue;
@@ -206,14 +206,15 @@ export function expandDailyArchiveToSubdailySlots(
     if (coveredSet && coveredSet.has(dayStart)) continue;
     if (hasSubdailyCutoff && dayStart >= firstSubdailyDayStart) continue;
     const src = typeof pt[2] === 'string' && pt[2] ? pt[2] : undefined;
-    const prev = byDay.get(dayStart);
+    const dayKey = `${dayStart}\u0000${src || ''}`;
+    const prev = byDayAndSrc.get(dayKey);
     if (!prev || rawTs >= prev.rawTs) {
-      byDay.set(dayStart, { rawTs, dayStart, price, src });
+      byDayAndSrc.set(dayKey, { rawTs, dayStart, price, src });
     }
   }
 
-  if (!byDay.size) return [];
-  const days = [...byDay.values()].sort((a, b) => a.dayStart - b.dayStart);
+  if (!byDayAndSrc.size) return [];
+  const days = [...byDayAndSrc.values()].sort((a, b) => a.dayStart - b.dayStart || a.rawTs - b.rawTs);
   const expanded = [];
   for (const d of days) {
     const dayEnd = d.dayStart + 86400;
@@ -500,24 +501,88 @@ export async function resolveArchiveHistory({
   };
 
   const multiOrder = liveSrc === 'nerkhara' ? [tryNaMulti, tryImMulti] : [tryImMulti, tryNaMulti];
+  const primaryCandidates = [];
   for (const fn of multiOrder) {
     const hit = fn();
-    if (hit) return hit;
+    if (hit) primaryCandidates.push(hit);
   }
 
-  // منبع سوم تاریخچه روزانه (پشتیبان): آرشیو نرخ‌سنج (rates.json)
-  const key = (NERKH[id] || [])[0] || (DOMESTIC_EXTRA[id] || [])[0];
-  if (key) {
-    try {
-      const text = await fetchRatesText();
-      if (text) {
-        const rawOut = extractNerkhsanjMultiDay(text, key, { minTs, nowSec, maxSlice });
-        if (rawOut.length >= 2 || (rawOut.length >= 1 && (recentIntradayForTail.length || curPrice > 0))) {
-          const merged = mergeMultiArchiveWithRecentTail(rawOut, 'nerkhsanj');
-          if (merged.length >= 2) return { points: finalizeMultiDaySeries(merged), source: 'nerkhsanj', chartSource: 'nerkhsanj' };
-        }
+  const getCandidateCoverage = (cand) => {
+    const pts = cand?.points;
+    if (!Array.isArray(pts) || pts.length < 2) {
+      return { spanSec: 0, coversFull: false, firstTs: Infinity, lastTs: 0, len: 0 };
+    }
+    const firstTs = Number(pts[0]?.[0] || 0);
+    const lastTs = Number(pts[pts.length - 1]?.[0] || 0);
+    const spanSec = Math.max(0, lastTs - firstTs);
+    // Tolerance allows weekends/holidays or 2-day archive lag without rejecting a full-range archive
+    const fullStartGrace = range === '3D'
+      ? 12 * 3600
+      : range === '1W'
+        ? 36 * 3600
+        : range === '1M'
+          ? 5 * 86400
+          : range === '1Y'
+            ? 45 * 86400
+            : 120 * 86400;
+    const coversFull = firstTs > 1500000000 && firstTs <= minTs + fullStartGrace;
+    return { spanSec, coversFull, firstTs, lastTs, len: pts.length };
+  };
+
+  const pickBetterCandidate = (candidates) => {
+    if (!candidates.length) return null;
+    let best = candidates[0];
+    let bestCov = getCandidateCoverage(best);
+    // Minimum meaningful advantage to override live-source preference
+    const minBetterSpanSec = Math.max(2 * 86400, Math.floor(span * 0.12));
+    for (let i = 1; i < candidates.length; i++) {
+      const cand = candidates[i];
+      const cov = getCandidateCoverage(cand);
+      if (cov.coversFull && !bestCov.coversFull) {
+        best = cand;
+        bestCov = cov;
+      } else if (cov.coversFull === bestCov.coversFull && cov.spanSec > bestCov.spanSec + minBetterSpanSec) {
+        best = cand;
+        bestCov = cov;
       }
-    } catch {}
+    }
+    return best;
+  };
+
+  let bestExternal = pickBetterCandidate(primaryCandidates);
+  const bestExternalCov = getCandidateCoverage(bestExternal);
+
+  // منبع سوم تاریخچه روزانه (پشتیبان): آرشیو نرخ‌سنج (rates.json) در صورت نبود پوشش کامل از منابع اصلی
+  if (!bestExternal || !bestExternalCov.coversFull) {
+    const key = (NERKH[id] || [])[0] || (DOMESTIC_EXTRA[id] || [])[0];
+    if (key) {
+      try {
+        const text = await fetchRatesText();
+        if (text) {
+          const rawOut = extractNerkhsanjMultiDay(text, key, { minTs, nowSec, maxSlice });
+          if (rawOut.length >= 2 || (rawOut.length >= 1 && (recentIntradayForTail.length || curPrice > 0))) {
+            const merged = mergeMultiArchiveWithRecentTail(rawOut, 'nerkhsanj');
+            if (merged.length >= 2) {
+              const nsCand = { points: finalizeMultiDaySeries(merged), source: 'nerkhsanj', chartSource: 'nerkhsanj' };
+              bestExternal = pickBetterCandidate(bestExternal ? [bestExternal, nsCand] : [nsCand]);
+            }
+          }
+        }
+      } catch {}
+    }
+  }
+
+  if (bestExternal) {
+    // If D1 fallback actually covers strictly more history than the best available external archive, keep D1
+    if (preloadedD1Fallback) {
+      const extCov = getCandidateCoverage(bestExternal);
+      const d1Cov = getCandidateCoverage(preloadedD1Fallback);
+      const d1LeadMargin = Math.max(2 * 86400, Math.floor(span * 0.12));
+      if (d1Cov.spanSec > extCov.spanSec + d1LeadMargin && d1Cov.firstTs < extCov.firstTs - d1LeadMargin) {
+        return preloadedD1Fallback;
+      }
+    }
+    return bestExternal;
   }
 
   // بازگشت به تاریخچه D1 مرحله ۳ در صورت نبود یا خطای آرشیوهای خارجی
@@ -532,9 +597,10 @@ export function hasSufficientD1MultiDayCoverage(points, range, nowSec = Math.flo
   const firstTs = Number(points[0]?.[0] || 0);
   const lastTs = Number(points[points.length - 1]?.[0] || 0);
   if (!(firstTs > 1500000000) || !(lastTs > firstTs)) return false;
-  if (range === '3D') return points.length >= 4 && firstTs <= nowSec - 18 * 3600;
-  if (range === '1W') return points.length >= 6 && firstTs <= nowSec - 2 * 86400;
-  if (range === '1M') return points.length >= 10 && firstTs <= nowSec - 7 * 86400;
-  if (range === '1Y' || range === '3Y') return points.length >= 15 && firstTs <= nowSec - 60 * 86400;
+  if (range === '3D') return points.length >= 6 && firstTs <= nowSec - 60 * 3600;
+  if (range === '1W') return points.length >= 10 && firstTs <= nowSec - 5.5 * 86400;
+  if (range === '1M') return points.length >= 15 && firstTs <= nowSec - 25 * 86400;
+  if (range === '1Y') return points.length >= 15 && firstTs <= nowSec - 300 * 86400;
+  if (range === '3Y') return points.length >= 15 && firstTs <= nowSec - 400 * 86400;
   return false;
 }

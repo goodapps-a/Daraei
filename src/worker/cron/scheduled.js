@@ -1,6 +1,6 @@
 // Cloudflare Cron scheduled jobs: periodic market refresh, sparkline persistence, alerts, and daily cleanup
 import { KV_SNAPSHOT_KEY } from '../../shared/market/index.js';
-import { PRECOMPUTED_HISTORY_ASSET_IDS } from '../../shared/history/index.js';
+import { SHOWCASE_HISTORY_ASSET_IDS } from '../../shared/history/index.js';
 import { nowS } from '../http.js';
 import { isSchemaMigrationsEnsured, ensureDatabaseMigrations, ensureTableColumns } from '../db/migrations.js';
 import { kvPut, hasPricesKv } from '../services/settings.js';
@@ -61,7 +61,7 @@ export async function runCron(env, opts = {}) {
     try {
       sparksSnap = await buildAndPersistServerSparks(env, currentPrices, t, {
         ...opts,
-        deferDirtyClearForIds: PRECOMPUTED_HISTORY_ASSET_IDS,
+        deferDirtyClearForIds: SHOWCASE_HISTORY_ASSET_IDS,
         onBuildStats: (stats) => {
           sparksBackfillAttempted = Number(stats?.attempted || 0);
         },

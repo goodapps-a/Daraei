@@ -2364,8 +2364,8 @@ test('worker-modules (Stage 4 Part A): Cron precomputes USD (3-tier D1) & USDT b
   const now = Math.floor(Date.now() / 1000);
   const baseDay = Math.floor(now / 86400) * 86400;
 
-  // Seed rich 3-tier USD history in D1 spanning >400d so all multi-day ranges (including 3Y) satisfy coverage with 0 external archive fetches
-  for (let d = 450; d >= 2; d -= 15) {
+  // Seed rich 3-tier USD history in D1 spanning >400d so all multi-day ranges (including 1M and 3Y) satisfy coverage with 0 external archive fetches
+  for (let d = 450; d >= 2; d -= 5) {
     dbRaw.prepare(
       'INSERT INTO price_history_daily (asset_id, day_ts, price, open_price, high_price, low_price, samples, src, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
     ).run('usd', baseDay - d * 86400, 78000 + (450 - d) * 30, 77900, 78200, 77800, 6, 'nerkhara', now);
@@ -6136,6 +6136,18 @@ test('worker-modules: WEB_APP_URL routes Web OAuth, CORS/CSRF, alerts email, and
 
   try {
     // 1. Web Google OAuth uses WEB_APP_URL for redirect_uri and final Web redirects
+    // Cross-host Web OAuth request (e.g. old workers.dev or www without ?app=android) redirects to WEB_APP_URL first so oauth_state cookie matches callback origin
+    const offHostWebStart = await worker.fetch(
+      new Request(`${ANDROID_ORIGIN}/api/auth/google/start`, {
+        method: 'GET',
+        headers: { 'cf-connecting-ip': '203.0.113.10' }
+      }),
+      env
+    );
+    assert.equal(offHostWebStart.status, 302);
+    assert.equal(offHostWebStart.headers.get('location'), `${WEB_ORIGIN}/api/auth/google/start`);
+    assert.equal(offHostWebStart.headers.get('set-cookie'), null, 'Off-host web OAuth redirect must not plant oauth_state cookie on wrong domain');
+
     const webStartRes = await worker.fetch(
       new Request(`${WEB_ORIGIN}/api/auth/google/start`, {
         method: 'GET',
@@ -6312,6 +6324,92 @@ test('worker-modules: domestic D1 history stays intact across API provider switc
     const body1M = await (await history(env, new URL('https://malet.ir/api/history?id=usd&range=1M'))).json();
     assert.equal(body1M.points[0][1], 86000, '1M must preserve 25-day-old nerkhara daily history when active API is bonbast');
     assert.ok(body1M.points.at(-1)[1] >= 89720);
+
+    // Same-day dual-src row (e.g., an outage spike day under another provider) must not erase the continuous provider day in 1W/1M expansion
+    const pivotDayTs = baseDay - 5 * 86400;
+    insDaily.run('usd', pivotDayTs, 98500, 98000, 99000, 98000, 1, 'iran_market', now, pivotDayTs + 75600, pivotDayTs + 79200);
+    __resetWorkerStateForTests();
+    const body1MAfterDualDay = await (await history(env, new URL('https://malet.ir/api/history?id=usd&range=1M'))).json();
+    assert.ok(
+      body1MAfterDualDay.points.some((p) => p[0] >= pivotDayTs && p[0] < pivotDayTs + 86400 && p[1] === 89000),
+      'Same-day dual-src daily entry must preserve continuous nerkhara bar rather than letting isolated iran_market entry overwrite it'
+    );
+  } finally {
+    globalThis.fetch = origFetch;
+    Date.now = origDateNow;
+  }
+});
+
+test('worker-modules (showcase): TRY 1M serves from KV bundle with 0 D1 SELECT queries and 0 upstream fetches even when aged', async () => {
+  __resetWorkerStateForTests();
+  const schemaSql = fs.readFileSync(path.join(rootDir, 'schema.sql'), 'utf8');
+  const { DB, metrics } = createInstrumentedD1(schemaSql);
+  const now = 1790000000;
+  const baseDay = Math.floor(now / 86400) * 86400;
+  const pts = [];
+  for (let d = 29; d >= 0; d--) {
+    pts.push([baseDay - d * 86400 + 8 * 3600, 5580 + (29 - d) * 2]);
+    pts.push([baseDay - d * 86400 + 16 * 3600, 5582 + (29 - d) * 2]);
+  }
+  const agedTs = now - 20000; // older than 2h TTL to confirm showcase serves ready bundle without D1 hit
+  const kvStore = new Map([
+    [
+      'charts:bundle:v1',
+      JSON.stringify({
+        version: 1,
+        bundleId: 'hbundle_showcase_1',
+        bundleSeq: 1,
+        updatedAt: agedTs,
+        checkedAt: agedTs,
+        cacheVersion: 0,
+        sig: 'sig-try-showcase',
+        assets: {
+          try: {
+            '1M': {
+              cachedAt: agedTs,
+              data: {
+                id: 'try',
+                range: '1M',
+                currency: 'IRT',
+                source: 'iran_market',
+                chartSource: 'iran_market',
+                resolution: '8h',
+                dataStatus: 'archived',
+                isDomestic: true,
+                lastDataAt: pts.at(-1)[0],
+                points: pts
+              }
+            }
+          }
+        }
+      })
+    ]
+  ]);
+  const env = {
+    DB,
+    PRICES_KV: {
+      async get(k, o) { const v = kvStore.get(k); return v && o?.type === 'json' ? JSON.parse(v) : v; },
+      async put(k, v) { kvStore.set(k, typeof v === 'string' ? v : JSON.stringify(v)); }
+    }
+  };
+  let fetchCalls = 0;
+  const origFetch = globalThis.fetch;
+  const origDateNow = Date.now;
+  Date.now = () => now * 1000;
+  globalThis.fetch = async () => {
+    fetchCalls++;
+    return new Response('{}', { status: 500 });
+  };
+  try {
+    metrics.reset();
+    const res = await history(env, new URL('https://malet.ir/api/history?id=try&range=1M'));
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.id, 'try');
+    assert.equal(body.range, '1M');
+    assert.equal(body.points.length, pts.length);
+    assert.equal(fetchCalls, 0, 'Showcase bundle hit must make 0 external fetch calls');
+    assert.equal(metrics.historySelects.length, 0, 'Showcase bundle hit must execute 0 D1 price_history SELECT queries');
   } finally {
     globalThis.fetch = origFetch;
     Date.now = origDateNow;
