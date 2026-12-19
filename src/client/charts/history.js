@@ -533,10 +533,10 @@ function assetIconUrl(a) {
   if (!a) return '';
   const id = String(a.id || '').toLowerCase().trim();
   const sym = String(a.symbol || '').toLowerCase().trim();
-  if (a.cat === 'gold' || id.includes('gold') || id.includes('coin')) return '';
+  if (a.cat === 'gold' || a.cat === 'gold_coin' || id.includes('gold') || id.includes('coin')) return '';
   const flagUrl = getCountryFlag(id) || getCountryFlag(sym);
   if (flagUrl) return flagUrl;
-  if (a.cat === 'crypto') return getCryptoIcon(a);
+  if (a.cat === 'crypto' || id === 'usdt') return getCryptoIcon(a);
   return '';
 }
 function enqueuePreloadIcon(url) {

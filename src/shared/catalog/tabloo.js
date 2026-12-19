@@ -6,6 +6,8 @@ import {
   TABLOO_MIRROR_BASE_URL,
   TABLOO_SOURCE_ID,
   TABLOO_HISTORY_SOURCE_TAG,
+  CANONICAL_TABLOO_TO_INTERNAL_ID,
+  makeTablooInternalId,
   normalizeAssetCurrencyAndUnit,
   parseTablooPriceRecord as rawParseTablooPriceRecord,
   validateTablooOhlcCandle
@@ -18,28 +20,11 @@ export {
   TABLOO_MIRROR_BASE_URL,
   TABLOO_SOURCE_ID,
   TABLOO_HISTORY_SOURCE_TAG,
+  CANONICAL_TABLOO_TO_INTERNAL_ID,
+  makeTablooInternalId,
   normalizeAssetCurrencyAndUnit,
   validateTablooOhlcCandle
 };
-
-// نگاشت معکوس نماد رسمی TGJU/Tabloo به شناسه داخلی ثابت دارایی‌های فعلی مالِت (جلوگیری از ساخت دارایی تکراری)
-export const CANONICAL_TABLOO_TO_INTERNAL_ID = Object.freeze(
-  Object.fromEntries(
-    Object.entries(IRAN_MARKET_MAP)
-      .filter(([internalId]) => internalId !== 'usdt') // تتر هرگز نباید از Tabloo دریافت شود
-      .map(([internalId, meta]) => [String(meta[0]).toUpperCase(), internalId])
-  )
-);
-
-export function makeTablooInternalId(externalSymbol) {
-  const upper = String(externalSymbol || '').trim().toUpperCase();
-  if (!upper) return '';
-  if (CANONICAL_TABLOO_TO_INTERNAL_ID[upper]) {
-    return CANONICAL_TABLOO_TO_INTERNAL_ID[upper];
-  }
-  const slug = upper.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
-  return slug ? `tb_${slug}` : '';
-}
 
 export function parseTablooPriceRecord(item, opts = {}) {
   return rawParseTablooPriceRecord(item, {
@@ -52,10 +37,10 @@ export function parseTablooPriceRecord(item, opts = {}) {
 export function buildExistingDomesticCatalogSeeds(nowSec = Math.floor(Date.now() / 1000)) {
   const out = [];
 
-  // تتر: دسته ارز، منبع مستقل Wallex REST (هرگز از Tabloo دریافت نمی‌شود)
+  // تتر: دسته ارز، منبع اصلی اولیه WebSocket داخلی نوبیتکس (با پشتیبان‌های قابل تغییر توسط مدیر)
   out.push({
     id: 'usdt',
-    externalId: 'USDT_TMN',
+    externalId: 'USDT_IRT',
     symbol: 'USDT',
     nameFa: 'تتر',
     nameEn: 'Tether USD',
@@ -70,15 +55,16 @@ export function buildExistingDomesticCatalogSeeds(nowSec = Math.floor(Date.now()
     isPublic: true,
     icon: 'usdt',
     needsReview: false,
-    primarySourceId: 'f_wallex',
+    primarySourceId: 'f_nobitex_ws',
     meta: { independentTether: true, excludeFromTabloo: true },
     mappings: [
-      { apiSourceId: 'f_wallex', externalSymbol: 'USDTTMN', priority: 1, isPrimary: true, isEnabled: true, unit: 'toman', currency: 'IRT', unitSize: 1 },
-      { apiSourceId: 'f_nerkhara', externalSymbol: 'usdt', priority: 2, isPrimary: false, isEnabled: true, unit: 'toman', currency: 'IRT', unitSize: 1 },
-      { apiSourceId: 'f_nerkh', externalSymbol: 'USDT_IRR', priority: 3, isPrimary: false, isEnabled: true, unit: 'toman', currency: 'IRT', unitSize: 1 },
-      { apiSourceId: 'f_tetherland', externalSymbol: 'USDT', priority: 4, isPrimary: false, isEnabled: true, unit: 'toman', currency: 'IRT', unitSize: 1 },
-      { apiSourceId: 'f_bitpin', externalSymbol: 'USDT_IRT', priority: 5, isPrimary: false, isEnabled: true, unit: 'toman', currency: 'IRT', unitSize: 1 },
-      { apiSourceId: 'f_wallex_depth', externalSymbol: 'USDTTMN', priority: 6, isPrimary: false, isEnabled: true, unit: 'toman', currency: 'IRT', unitSize: 1 }
+      { apiSourceId: 'f_nobitex_ws', externalSymbol: 'USDTIRT', priority: 1, isPrimary: true, isEnabled: true, unit: 'toman', currency: 'IRT', unitSize: 1 },
+      { apiSourceId: 'f_wallex', externalSymbol: 'USDTTMN', priority: 2, isPrimary: false, isEnabled: true, unit: 'toman', currency: 'IRT', unitSize: 1 },
+      { apiSourceId: 'f_nerkhara', externalSymbol: 'usdt', priority: 3, isPrimary: false, isEnabled: true, unit: 'toman', currency: 'IRT', unitSize: 1 },
+      { apiSourceId: 'f_nerkh', externalSymbol: 'USDT_IRR', priority: 4, isPrimary: false, isEnabled: true, unit: 'toman', currency: 'IRT', unitSize: 1 },
+      { apiSourceId: 'f_tetherland', externalSymbol: 'USDT', priority: 5, isPrimary: false, isEnabled: true, unit: 'toman', currency: 'IRT', unitSize: 1 },
+      { apiSourceId: 'f_bitpin', externalSymbol: 'USDT_IRT', priority: 6, isPrimary: false, isEnabled: true, unit: 'toman', currency: 'IRT', unitSize: 1 },
+      { apiSourceId: 'f_wallex_depth', externalSymbol: 'USDTTMN', priority: 7, isPrimary: false, isEnabled: true, unit: 'toman', currency: 'IRT', unitSize: 1 }
     ],
     createdAt: nowSec,
     updatedAt: nowSec
@@ -89,18 +75,19 @@ export function buildExistingDomesticCatalogSeeds(nowSec = Math.floor(Date.now()
     const imEntry = IRAN_MARKET_MAP[id];
     const externalId = imEntry ? imEntry[0] : id.toUpperCase();
     const categoryId = mapLegacyCategoryToMalet(meta.cat, id);
-    const mappings = [
-      { apiSourceId: 'f_nerkhara', externalSymbol: id, priority: 1, isPrimary: true, isEnabled: true, unit: 'toman', currency: 'IRT', unitSize: 1 },
-      { apiSourceId: 'f_bonbast', externalSymbol: id, priority: 2, isPrimary: false, isEnabled: true, unit: 'toman', currency: 'IRT', unitSize: 1 },
-      { apiSourceId: 'f_nerkh', externalSymbol: externalId, priority: 3, isPrimary: false, isEnabled: true, unit: 'toman', currency: 'IRT', unitSize: 1 }
-    ];
-    if (imEntry) {
-      mappings.push({ apiSourceId: 'f_tabloo', externalSymbol: externalId, priority: 4, isPrimary: false, isEnabled: true, unit: 'toman', currency: 'IRT', unitSize: 1 });
+    const hasTabloo = Boolean(imEntry);
+    const mappings = [];
+    let prio = 1;
+    if (hasTabloo) {
+      mappings.push({ apiSourceId: 'f_tabloo', externalSymbol: externalId, priority: prio++, isPrimary: true, isEnabled: true, unit: 'toman', currency: 'IRT', unitSize: 1 });
     }
+    mappings.push({ apiSourceId: 'f_nerkhara', externalSymbol: id, priority: prio++, isPrimary: !hasTabloo, isEnabled: true, unit: 'toman', currency: 'IRT', unitSize: 1 });
+    mappings.push({ apiSourceId: 'f_bonbast', externalSymbol: id, priority: prio++, isPrimary: false, isEnabled: true, unit: 'toman', currency: 'IRT', unitSize: 1 });
+    mappings.push({ apiSourceId: 'f_nerkh', externalSymbol: externalId, priority: prio++, isPrimary: false, isEnabled: true, unit: 'toman', currency: 'IRT', unitSize: 1 });
     if (id === 'gold18' || id === 'usd') {
-      mappings.push({ apiSourceId: 'f_persiantoolbox', externalSymbol: id, priority: 5, isPrimary: false, isEnabled: true, unit: 'toman', currency: 'IRT', unitSize: 1 });
+      mappings.push({ apiSourceId: 'f_persiantoolbox', externalSymbol: id, priority: prio++, isPrimary: false, isEnabled: true, unit: 'toman', currency: 'IRT', unitSize: 1 });
     }
-    mappings.push({ apiSourceId: 'f_nerkhsanj', externalSymbol: id, priority: 6, isPrimary: false, isEnabled: true, unit: 'toman', currency: 'IRT', unitSize: 1 });
+    mappings.push({ apiSourceId: 'f_nerkhsanj', externalSymbol: id, priority: prio++, isPrimary: false, isEnabled: true, unit: 'toman', currency: 'IRT', unitSize: 1 });
 
     out.push({
       id,
@@ -119,7 +106,7 @@ export function buildExistingDomesticCatalogSeeds(nowSec = Math.floor(Date.now()
       isPublic: true,
       icon: id,
       needsReview: false,
-      primarySourceId: 'f_nerkhara',
+      primarySourceId: hasTabloo ? 'f_tabloo' : 'f_nerkhara',
       meta: { existingDomestic: true, reclassifiedFromGold: id === 'silver999' },
       mappings,
       createdAt: nowSec,

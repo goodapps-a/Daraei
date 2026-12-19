@@ -44,7 +44,14 @@ function formatEnPrice(n, maxDec) {
 }
 
 function quoteUnit(a) {
-  return a.currency === 'USDT' ? 'USDT' : a.currency === 'USD' ? 'USD' : rialOn() ? 'ریال' : 'تومان';
+  const cur = String(a?.currency || '').toUpperCase();
+  if (cur === 'IRT') return rialOn() ? 'ریال' : 'تومان';
+  if (a?.displayUnit) return String(a.displayUnit);
+  if (cur === 'USDT') return 'USDT';
+  if (cur === 'USD') return 'USD';
+  if (cur === 'POINTS') return 'واحد';
+  if (cur && cur !== 'UNKNOWN') return cur;
+  return 'نامشخص';
 }
 
 function quote(a, n = a.price, maxDec = undefined) {
@@ -80,8 +87,11 @@ function moneyText(n, maxDec = 0) {
 function quoteToman(a) {
   if (!Number.isFinite(a.price)) return 0;
   if (a.currency === 'IRT') return a.price;
-  const fx = asset('usdt');
-  return fx.price > 0 ? a.price * fx.price : 0;
+  if (a.currency === 'USD' || a.currency === 'USDT') {
+    const fx = asset('usdt');
+    return fx.price > 0 ? a.price * fx.price : 0;
+  }
+  return 0;
 }
 function alertQuote(al){const a=asset(al.assetId);return quote({...a,currency:al.currency||'IRT'},al.price)}
 function isClientTehranMarketOpen(nowMs = Date.now()) {
@@ -131,6 +141,7 @@ const API_SOURCE_LABELS = {
   wallex: 'Wallex',
   wallex_depth_mid: 'Wallex Depth',
   nobitex: 'Nobitex',
+  nobitex_ws: 'Nobitex WS',
   tetherland: 'TetherLand',
   bitpin: 'Bitpin',
   binance: 'Binance REST',

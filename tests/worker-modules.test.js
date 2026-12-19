@@ -2831,57 +2831,26 @@ test('worker-modules (Stage 5): admin overview/feeds honestly report f_nobitex_w
     'content-type': 'application/json'
   };
 
-  // 1. Overview & Feeds list normalize persisted D1 f_nobitex_ws into honest inactive/unsupported state
+  // 1. Overview & Feeds list expose f_nobitex_ws as supported domestic USDT WebSocket
   const ovRes = await worker.fetch(new Request('https://darayi.example/api/admin/overview', { headers: authHeaders }), env, { waitUntil() {} });
   assert.equal(ovRes.status, 200);
   const ovJson = await ovRes.json();
   const ovWs = ovJson.feeds.find((f) => f.id === 'f_nobitex_ws');
   assert.ok(ovWs);
-  assert.equal(ovWs.active, false);
-  assert.equal(ovWs.status, 'inactive');
-  assert.equal(ovWs.supported, false);
-  assert.equal(ovWs.pingMs, null);
-  assert.equal(ovWs.reliability, 'غیرفعال');
-  assert.equal(ovWs.protocol, 'websocket');
+  assert.equal(ovWs.active, true);
+  assert.equal(ovWs.status, 'active');
+  assert.equal(ovWs.supported, true);
+  assert.equal(ovWs.protocol, 'wss');
 
   const feedsRes = await worker.fetch(new Request('https://darayi.example/api/admin/feeds', { headers: authHeaders }), env, { waitUntil() {} });
   assert.equal(feedsRes.status, 200);
   const feedsJson = await feedsRes.json();
   const listWs = feedsJson.feeds.find((f) => f.id === 'f_nobitex_ws');
-  assert.equal(listWs.active, false);
-  assert.equal(listWs.supported, false);
-  assert.equal(listWs.pingMs, null);
+  assert.equal(listWs.active, true);
+  assert.equal(listWs.supported, true);
 
-  // 2. /test on f_nobitex_ws must NOT fake-probe https://ws.nobitex.ir/
-  let fetchCalled = 0;
-  const origFetch = globalThis.fetch;
-  globalThis.fetch = async () => {
-    fetchCalled++;
-    return new Response('ok', { status: 200 });
-  };
-  try {
-    const pingWsRes = await worker.fetch(
-      new Request('https://darayi.example/api/admin/feeds/f_nobitex_ws/test', {
-        method: 'POST',
-        headers: authHeaders,
-        body: '{}'
-      }),
-      env,
-      { waitUntil() {} }
-    );
-    assert.equal(pingWsRes.status, 200);
-    const pingWsJson = await pingWsRes.json();
-    assert.equal(fetchCalled, 0, 'Testing unsupported WS feed must trigger zero external HTTP requests');
-    assert.equal(pingWsJson.ok, false);
-    assert.equal(pingWsJson.unsupported, true);
-    assert.equal(pingWsJson.pingMs, null);
-    assert.equal(pingWsJson.httpStatus, 0);
-  } finally {
-    globalThis.fetch = origFetch;
-  }
-
-  // 3. Toggle and adding new WebSocket feed are rejected honestly
-  const toggleWsRes = await worker.fetch(
+  // 2. Toggle on f_nobitex_ws succeeds cleanly (OFF then back ON)
+  const toggleWsOffRes = await worker.fetch(
     new Request('https://darayi.example/api/admin/feeds/f_nobitex_ws/toggle', {
       method: 'POST',
       headers: authHeaders,
@@ -2890,8 +2859,24 @@ test('worker-modules (Stage 5): admin overview/feeds honestly report f_nobitex_w
     env,
     { waitUntil() {} }
   );
-  assert.equal(toggleWsRes.status, 400);
+  assert.equal(toggleWsOffRes.status, 200);
+  const offJson = await toggleWsOffRes.json();
+  assert.equal(offJson.feeds.find((f) => f.id === 'f_nobitex_ws').active, false);
 
+  const toggleWsOnRes = await worker.fetch(
+    new Request('https://darayi.example/api/admin/feeds/f_nobitex_ws/toggle', {
+      method: 'POST',
+      headers: authHeaders,
+      body: '{}'
+    }),
+    env,
+    { waitUntil() {} }
+  );
+  assert.equal(toggleWsOnRes.status, 200);
+  const onJson = await toggleWsOnRes.json();
+  assert.equal(onJson.feeds.find((f) => f.id === 'f_nobitex_ws').active, true);
+
+  // 3. Adding arbitrary unsupported WebSocket feed is still rejected honestly
   const addWsRes = await worker.fetch(
     new Request('https://darayi.example/api/admin/feeds/add', {
       method: 'POST',

@@ -3,7 +3,8 @@ import { preservePricePrecision } from '../../shared/market/index.js';
 import {
   normalizeHistorySourceTag,
   selectConsistentIntradaySeries,
-  upsertDomesticIntradayTick
+  upsertDomesticIntradayTick,
+  mergeUnifiedDailyHistory
 } from '../../shared/history/index.js';
 import { hasPriceHistorySrcColumn } from '../db/migrations.js';
 
@@ -285,15 +286,19 @@ export async function queryD1HourlyHistoryRaw(env, id, sinceTs, limit = 2000) {
   }
 }
 
-export async function queryD1DailyHistoryRaw(env, id, sinceTs, limit = 1500) {
+export async function queryD1DailyHistoryRaw(env, id, sinceTs, limit = 1500, expectedCurrency = 'IRT') {
   if (!env || !env.DB || !id) return [];
   const cap = Math.max(10, Math.min(5000, Math.floor(Number(limit) || 1500)));
+  const floorTs = Math.floor(sinceTs);
+  let legacyRows = [];
+  let sourceRows = [];
+
   try {
     const res = await env.DB
       .prepare('SELECT day_ts, price, src FROM price_history_daily WHERE asset_id = ? AND day_ts >= ? ORDER BY day_ts DESC LIMIT ?')
-      .bind(id, Math.floor(sinceTs), cap)
+      .bind(id, floorTs, cap)
       .all();
-    return (res?.results || [])
+    legacyRows = (res?.results || [])
       .filter((r) => Number(r.day_ts) > 1500000000 && Number(r.price) > 0)
       .map((r) => {
         const s = normalizeHistorySourceTag(r.src);
@@ -302,9 +307,31 @@ export async function queryD1DailyHistoryRaw(env, id, sinceTs, limit = 1500) {
           : [Math.floor(Number(r.day_ts)), preservePricePrecision(r.price)];
       })
       .reverse();
-  } catch {
-    return [];
+  } catch {}
+
+  try {
+    const sRes = await env.DB
+      .prepare('SELECT day_ts, close_price, source, currency FROM source_history_daily WHERE asset_id = ? AND day_ts >= ? ORDER BY day_ts DESC LIMIT ?')
+      .bind(id, floorTs, cap)
+      .all();
+    sourceRows = sRes?.results || [];
+  } catch {}
+
+  if (!sourceRows.length) return legacyRows;
+  if (!legacyRows.length) {
+    return mergeUnifiedDailyHistory({
+      legacyDailyRows: [],
+      sourceDailyRows: sourceRows,
+      expectedCurrency,
+      minTs: Math.max(1262304000, floorTs)
+    }).slice(-cap);
   }
+  return mergeUnifiedDailyHistory({
+    legacyDailyRows: legacyRows,
+    sourceDailyRows: sourceRows,
+    expectedCurrency,
+    minTs: Math.max(1262304000, floorTs)
+  }).slice(-cap);
 }
 
 const BUCKET_QUERY_TABLES = new Set(['price_history_4h', 'price_history_8h', 'price_history_3d']);

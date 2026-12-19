@@ -1,8 +1,10 @@
 // سرویس مرکزی مدیریت کاتالوگ دارایی‌ها، ۷ دسته‌بندی مالِت، منابع API، همگام‌سازی ۳۰ دقیقه‌ای Tabloo و ایمپورت قابل ادامه تاریخچه
 // کاملاً منطبق با ستون‌های مهاجرت افزایشی 010_asset_catalog_and_sources.sql
 import { isSafePublicUrl } from '../security/index.js';
-import { isWebSocketFeed, UNSUPPORTED_WS_STATUS_REASON, DEFAULT_SYSTEM_FEEDS } from '../market/index.js';
-import { MALET_CATEGORIES } from './categories.js';
+import { isWebSocketFeed, isSupportedWebSocketFeed, UNSUPPORTED_WS_STATUS_REASON, DEFAULT_SYSTEM_FEEDS } from '../market/index.js';
+import { fetchNobitexWsSnapshot, NOBITEX_WS_SOURCE_ID } from '../providers/nobitex-ws.js';
+import { TABLOO_FALLBACK_AFTER_SEC, getSourcePool } from './source-policy.js';
+import { MALET_CATEGORIES, normalizeCategoryFilter } from './categories.js';
 import {
   DEFAULT_API_SOURCES,
   ADAPTER_REGISTRY,
@@ -324,17 +326,19 @@ export async function syncApiSourcesToLegacyFeeds(env) {
     const feeds = [];
     for (const r of rows) {
       if (!legacyIds.has(r.id)) continue;
-      const unsupported = !Number(r.supported) || isWebSocketFeed({ id: r.id, url: r.base_url, type: r.source_type });
+      const supportedWs = isSupportedWebSocketFeed({ id: r.id, adapterKey: r.adapter_key });
+      const unsupported = !supportedWs && (!Number(r.supported) || isWebSocketFeed({ id: r.id, url: r.base_url, type: r.source_type, adapterKey: r.adapter_key }));
       feeds.push({
         id: r.id,
         name: r.name,
         url: r.base_url || '',
-        type: unsupported ? 'websocket' : (LEGACY_TO_SOURCE_TYPE.has(r.source_type) ? r.source_type : 'domestic'),
+        type: unsupported ? 'websocket' : (LEGACY_TO_SOURCE_TYPE.has(r.source_type) ? r.source_type : (supportedWs ? 'tether' : 'domestic')),
         status: unsupported ? 'inactive' : (Number(r.is_enabled) ? 'active' : 'inactive'),
         pingMs: unsupported ? null : (r.last_ping_ms !== null && r.last_ping_ms !== undefined ? Number(r.last_ping_ms) : null),
         reliability: unsupported ? 'غیرفعال' : '100%',
         priority: Number(r.priority) || 99,
         supported: !unsupported,
+        ...(supportedWs ? { adapterKey: 'nobitex_ws', protocol: 'wss' } : {}),
         statusReason: unsupported ? (r.status_reason || UNSUPPORTED_WS_STATUS_REASON) : null
       });
     }
@@ -439,10 +443,9 @@ export async function updateApiSource(env, id, patch) {
     isEnabled: patch.isEnabled !== undefined ? Boolean(patch.isEnabled) : (patch.isActive !== undefined ? Boolean(patch.isActive) : existing.isEnabled)
   };
 
-  if (existing.id === 'f_nobitex_ws') {
-    merged.adapterKey = 'websocket_unsupported';
-    merged.sourceType = 'websocket';
-    merged.isEnabled = false;
+  if (existing.id === NOBITEX_WS_SOURCE_ID) {
+    merged.adapterKey = 'nobitex_ws';
+    merged.sourceType = 'tether';
   }
 
   const check = validateSourceInput(merged);
@@ -487,11 +490,13 @@ export async function updateApiSource(env, id, patch) {
 export async function toggleApiSource(env, id) {
   const existing = await getApiSourceRaw(env, id);
   if (!existing) throw new HttpError(404, 'منبع API یافت نشد.');
-  if (!existing.supported || isWebSocketFeed({ id: existing.id, url: existing.baseUrl, type: existing.sourceType })) {
+  const supportedWs = isSupportedWebSocketFeed({ id: existing.id, adapterKey: existing.adapterKey });
+  if (!supportedWs && (!existing.supported || isWebSocketFeed({ id: existing.id, url: existing.baseUrl, type: existing.sourceType, adapterKey: existing.adapterKey }))) {
     throw new HttpError(400, UNSUPPORTED_WS_STATUS_REASON);
   }
   const nextEnabled = existing.isEnabled ? 0 : 1;
-  await getDb(env).prepare('UPDATE api_sources SET is_enabled = ?, updated_at = ? WHERE id = ?').bind(nextEnabled, nowS(), id).run();
+  await getDb(env).prepare('UPDATE api_sources SET is_enabled = ?, supported = ?, updated_at = ? WHERE id = ?')
+    .bind(nextEnabled, supportedWs ? 1 : (existing.supported ? 1 : 0), nowS(), id).run();
   await syncApiSourcesToLegacyFeeds(env);
   const updated = await getApiSourceRaw(env, id);
   const cntRow = await getDb(env).prepare('SELECT COUNT(DISTINCT asset_id) AS cnt FROM asset_api_mappings WHERE api_source_id = ? AND is_enabled = 1').bind(id).first();
@@ -557,7 +562,34 @@ export async function testApiSourceConnection(env, id, { fetchImpl = null } = {}
   if (!src) throw new HttpError(404, 'منبع API یافت نشد.');
   const t = nowS();
 
-  if (!src.supported || isWebSocketFeed({ id: src.id, url: src.baseUrl, type: src.sourceType })) {
+  const supportedWs = isSupportedWebSocketFeed({ id: src.id, adapterKey: src.adapterKey });
+  if (supportedWs) {
+    const started = typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now();
+    const wsRes = await fetchNobitexWsSnapshot({ wsUrl: src.baseUrl || undefined, timeoutMs: 4500 });
+    const ended = typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now();
+    const pingMs = Math.max(1, Math.round(ended - started));
+    if (wsRes.ok) {
+      await getDb(env).prepare(`
+        UPDATE api_sources SET supported = 1, last_request_at = ?, last_success_at = ?, last_error = '', last_ping_ms = ?, status_reason = '', updated_at = ?
+        WHERE id = ?
+      `).bind(t, t, pingMs, t, id).run();
+      return {
+        ok: true,
+        protocol: 'wss',
+        httpStatus: 101,
+        pingMs,
+        sample: { price: wsRes.price, currency: 'IRT', channel: wsRes.channel, mode: wsRes.mode }
+      };
+    }
+    const errMsg = `خطای اتصال WebSocket نوبیتکس: ${wsRes.error || 'ws_unavailable'}`;
+    await getDb(env).prepare(`
+      UPDATE api_sources SET supported = 1, last_request_at = ?, last_error = ?, last_error_at = ?, last_ping_ms = ?, updated_at = ?
+      WHERE id = ?
+    `).bind(t, errMsg, t, pingMs, t, id).run();
+    return { ok: false, protocol: 'wss', httpStatus: 0, pingMs, error: errMsg };
+  }
+
+  if (!src.supported || isWebSocketFeed({ id: src.id, url: src.baseUrl, type: src.sourceType, adapterKey: src.adapterKey })) {
     await getDb(env).prepare(`
       UPDATE api_sources SET is_enabled = 0, supported = 0, last_request_at = ?, last_error = ?, last_error_at = ?, status_reason = ?, updated_at = ?
       WHERE id = ?
@@ -729,7 +761,7 @@ export async function listCatalogAssets(env, query = {}) {
 
   if (query.categoryId && query.categoryId !== 'all') {
     where.push('a.category_id = ?');
-    binds.push(String(query.categoryId));
+    binds.push(normalizeCategoryFilter(String(query.categoryId)));
   }
   const search = String(query.search || '').trim();
   if (search) {
@@ -743,6 +775,14 @@ export async function listCatalogAssets(env, query = {}) {
   else if (status === 'no_history') where.push("a.history_status = 'no_history'");
   else if (status === 'has_history') where.push("a.history_status IN ('active', 'partial')");
   else if (status === 'needs_review') where.push('a.needs_review = 1');
+  else if (status === 'public') where.push('a.is_public = 1');
+  else if (status === 'hidden') where.push('a.is_public = 0');
+
+  if (query.isPublic === true || query.isPublic === '1' || query.isPublic === 'true') {
+    where.push('a.is_public = 1');
+  } else if (query.isPublic === false || query.isPublic === '0' || query.isPublic === 'false') {
+    where.push('a.is_public = 0');
+  }
 
   if (query.needsReview === true || query.needsReview === '1' || query.needsReview === 'true') {
     where.push('a.needs_review = 1');
@@ -966,7 +1006,8 @@ export async function getCatalogSummary(env) {
         SUM(CASE WHEN price_status NOT IN ('active', 'priced') AND (last_price IS NULL OR last_price <= 0) THEN 1 ELSE 0 END) AS no_price,
         SUM(CASE WHEN history_status IN ('active', 'partial') THEN 1 ELSE 0 END) AS with_history,
         SUM(CASE WHEN history_status = 'no_history' THEN 1 ELSE 0 END) AS no_history,
-        SUM(CASE WHEN needs_review = 1 THEN 1 ELSE 0 END) AS needs_review
+        SUM(CASE WHEN needs_review = 1 THEN 1 ELSE 0 END) AS needs_review,
+        SUM(CASE WHEN is_public = 1 THEN 1 ELSE 0 END) AS published
       FROM assets
     `).first(),
     db.prepare('SELECT COUNT(*) AS cnt FROM source_history_daily').first(),
@@ -1009,7 +1050,13 @@ export async function getCatalogSummary(env) {
       withHistory: Number(assetRow?.with_history) || 0,
       withImportedHistory: Number(withHistAssets?.cnt) || 0,
       noHistory: Number(assetRow?.no_history) || 0,
-      needsReview: Number(assetRow?.needs_review) || 0
+      needsReview: Number(assetRow?.needs_review) || 0,
+      published: Number(assetRow?.published) || 0
+    },
+    tablooPolicy: {
+      primarySourceId: TABLOO_SOURCE_ID,
+      fallbackAfterSec: TABLOO_FALLBACK_AFTER_SEC,
+      fallbackAfterHours: Math.round(TABLOO_FALLBACK_AFTER_SEC / 3600)
     },
     sourceHistoryRows: Number(histRows?.cnt) || 0,
     syncStatus,
@@ -1304,4 +1351,109 @@ export async function getActiveSourceHistoryDaily(env, assetId, sinceTs = 0, sou
   } catch {
     return [];
   }
+}
+
+export async function getActiveSourceHistoryDailyDetailed(env, assetId, sinceTs = 0, source = null) {
+  const db = getDb(env);
+  if (!db || !assetId) return [];
+  try {
+    const ts = Math.max(0, Math.floor(Number(sinceTs) || 0));
+    const sql = source
+      ? `SELECT day_ts, close_price, source, currency, unit FROM source_history_daily WHERE asset_id = ? AND source = ? AND day_ts >= ? ORDER BY day_ts ASC`
+      : `SELECT day_ts, close_price, source, currency, unit FROM source_history_daily WHERE asset_id = ? AND day_ts >= ? ORDER BY day_ts ASC`;
+    const res = source
+      ? await db.prepare(sql).bind(String(assetId), String(source), ts).all()
+      : await db.prepare(sql).bind(String(assetId), ts).all();
+    return (res?.results || []).map((r) => ({
+      ts: Number(r.day_ts),
+      price: Number(r.close_price),
+      src: String(r.source || ''),
+      currency: String(r.currency || ''),
+      unit: String(r.unit || '')
+    }));
+  } catch {
+    return [];
+  }
+}
+
+export async function bulkSetAssetsPublic(env, { assetIds = null, categoryId = null, search = '', status = '', isPublic = true } = {}) {
+  await ensureCatalogSeeded(env, { syncLegacyFeeds: false });
+  const db = getDb(env);
+  const pubVal = isPublic ? 1 : 0;
+  const t = nowS();
+
+  if (Array.isArray(assetIds) && assetIds.length > 0) {
+    const cleanIds = assetIds.map((x) => String(x || '').trim()).filter(Boolean).slice(0, 500);
+    if (!cleanIds.length) throw new HttpError(400, 'هیچ دارایی معتبری انتخاب نشده است.');
+    const stmts = cleanIds.map((id) =>
+      db.prepare('UPDATE assets SET is_public = ?, updated_at = ? WHERE id = ?').bind(pubVal, t, id)
+    );
+    await execBatchChunked(db, stmts, 40);
+    return { ok: true, updated: cleanIds.length, isPublic: Boolean(isPublic) };
+  }
+
+  const where = [];
+  const binds = [];
+  if (categoryId && categoryId !== 'all') {
+    where.push('category_id = ?');
+    binds.push(normalizeCategoryFilter(String(categoryId)));
+  }
+  const s = String(search || '').trim();
+  if (s) {
+    const like = `%${s}%`;
+    where.push('(id LIKE ? OR symbol LIKE ? OR external_id LIKE ? OR name_fa LIKE ? OR name_en LIKE ?)');
+    binds.push(like, like, like, like, like);
+  }
+  const st = String(status || '').trim();
+  if (st === 'priced') where.push("(price_status IN ('active', 'priced') OR last_price > 0)");
+  else if (st === 'no_price') where.push("(price_status NOT IN ('active', 'priced') AND (last_price IS NULL OR last_price <= 0))");
+  else if (st === 'needs_review') where.push('needs_review = 1');
+
+  if (!where.length && pubVal === 1) {
+    // Safety: avoid accidentally publishing unpriced rows when applying across everything without filter
+    where.push("(price_status IN ('active', 'priced') OR last_price > 0)");
+  }
+
+  const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
+  const info = await db.prepare(`UPDATE assets SET is_public = ?, updated_at = ? ${whereSql}`).bind(pubVal, t, ...binds).run();
+  return { ok: true, updated: Number(info?.meta?.changes || 0), isPublic: Boolean(isPublic) };
+}
+
+export async function listPublicPricedCatalogAssets(env) {
+  const db = getDb(env);
+  if (!db) return [];
+  try {
+    const res = await db.prepare(`
+      SELECT id, external_id, symbol, name_fa, name_en, category_id, base_currency,
+             unit, unit_size, last_price, last_price_at, primary_source_id, icon, meta_json
+      FROM assets
+      WHERE is_public = 1 AND is_active = 1 AND last_price > 0 AND category_id != 'crypto'
+      ORDER BY category_id ASC, name_fa ASC
+      LIMIT 400
+    `).all();
+    return (res?.results || []).map((r) => ({
+      id: r.id,
+      symbol: r.symbol || r.external_id || r.id.toUpperCase(),
+      nameFa: r.name_fa || r.id,
+      nameEn: r.name_en || '',
+      categoryId: normalizeCategoryFilter(r.category_id || 'other'),
+      currency: String(r.base_currency || 'UNKNOWN').toUpperCase(),
+      displayUnit: String(r.unit || ''),
+      unitSize: Number(r.unit_size) || 1,
+      price: Number(r.last_price),
+      priceTimestamp: Number(r.last_price_at) || null,
+      primarySourceId: r.primary_source_id || 'tabloo',
+      icon: r.icon || '',
+      meta: safeJsonParse(r.meta_json, {})
+    }));
+  } catch {
+    return [];
+  }
+}
+
+export function annotateSourcesWithPool(sources = []) {
+  return (Array.isArray(sources) ? sources : []).map((s) => ({
+    ...s,
+    pool: getSourcePool(s)
+  }));
 }

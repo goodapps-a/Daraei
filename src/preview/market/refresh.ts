@@ -7,14 +7,33 @@ import {
 import {
   fetchBonbastData as sharedFetchBonbastData,
   fetchCryptoTickersWithFallback,
-  fetchDomesticAndTetherBatch
+  fetchDomesticAndTetherBatch,
+  createTetherWsMonitor
 } from '../../shared/providers/index.js';
 import { upsertDomesticIntradayTick } from '../../shared/history/index.js';
+import { listPublicPricedCatalogAssets } from '../../shared/catalog/service.js';
 import { savePricesCacheToDisk, flushIntradayHistoryToDisk } from '../storage/local-store.ts';
 import { evaluateAllStoredAlerts } from '../services/alerts.ts';
+import { getPreviewCatalogEnv } from '../services/catalog-store.ts';
 import { getDomesticPrevCloses } from './history.ts';
 import { updateServerSparks, scheduleRemainingServerSparksWarmup } from './sparks.ts';
 import type { PreviewContext } from '../types.ts';
+
+function ensureTetherWsMonitor(ctx: PreviewContext) {
+  if (!ctx.tetherWsMonitor) {
+    ctx.tetherWsMonitor = createTetherWsMonitor({});
+  }
+  const wsFeed = (ctx.systemFeeds || []).find((f) => f.id === 'f_nobitex_ws');
+  const shouldRun = Boolean(wsFeed && wsFeed.status === 'active');
+  if (shouldRun) {
+    if (!ctx.tetherWsMonitor.getStatus?.().running) {
+      ctx.tetherWsMonitor.start?.();
+    }
+  } else if (ctx.tetherWsMonitor.getStatus?.().running) {
+    ctx.tetherWsMonitor.stop?.();
+  }
+  return { monitor: ctx.tetherWsMonitor, shouldRun };
+}
 
 export function recordDomesticTick(
   ctx: PreviewContext,
@@ -73,17 +92,28 @@ export async function updateAllPrices(ctx: PreviewContext, _force = false) {
       return true;
     };
 
-    // 1. Independent Tether & Per-Asset Domestic Rates (NerkhAra -> Bonbast -> IranMarket -> Nerkhsanj -> PersianToolbox)
+    // 1. Independent Tether (Nobitex WS primary -> REST fallbacks) & Per-Asset Domestic Rates (Tabloo 6h primary -> backups)
     const domesticTask = async () => {
-      const { tetherResult, domesticRecords, resolvedDomesticIds, sourcesSummary } =
-        await fetchDomesticAndTetherBatch({
-          fetchJson: ctx.fetchJSON,
-          fetchBonbast: (nowSec: number) => fetchBonbastData(nowSec),
-          getPrevCloses: () => getDomesticPrevCloses(ctx),
-          systemFeeds: ctx.systemFeeds,
-          prevItems: ctx.cachedPrices.items,
-          nowSec: now
-        });
+      const { monitor, shouldRun } = ensureTetherWsMonitor(ctx);
+      const tetherWsTick = shouldRun ? monitor.getFreshTick?.(now) || null : null;
+
+      const {
+        tetherResult,
+        domesticRecords,
+        resolvedDomesticIds,
+        sourcesSummary,
+        fallbackReasons,
+        tablooLatestCount,
+        tablooPublishedTs
+      } = await fetchDomesticAndTetherBatch({
+        fetchJson: ctx.fetchJSON,
+        fetchBonbast: (nowSec: number) => fetchBonbastData(nowSec),
+        getPrevCloses: () => getDomesticPrevCloses(ctx),
+        systemFeeds: ctx.systemFeeds,
+        prevItems: ctx.cachedPrices.items,
+        nowSec: now,
+        tetherWsTick
+      });
 
       let usdtResolved = false;
       let usdtSourceUsed: string | null = null;
@@ -94,7 +124,23 @@ export async function updateAllPrices(ctx: PreviewContext, _force = false) {
           usdtSourceUsed = tetherResult.source;
         }
       }
-      feeds.tether = { ok: usdtResolved, checkedAt: now, source: usdtSourceUsed || feeds.tether?.source || null };
+      monitor.setFallbackInfo?.({
+        effectiveSource: usdtSourceUsed || feeds.tether?.source || null,
+        usedFallback: Boolean(tetherResult.usedFallback),
+        fallbackReason: tetherResult.fallbackReason || null
+      });
+      const wsStatus = monitor.getStatus?.(now) || null;
+      feeds.tether = {
+        ok: usdtResolved,
+        checkedAt: now,
+        source: usdtSourceUsed || feeds.tether?.source || null,
+        usedFallback: Boolean(tetherResult.usedFallback),
+        fallbackReason: tetherResult.fallbackReason || null,
+        transport: ('transport' in tetherResult && tetherResult.transport) ? tetherResult.transport : (usdtSourceUsed === 'nobitex_ws' ? 'wss' : 'rest')
+      };
+      if (wsStatus) {
+        feeds.tetherWs = wsStatus;
+      }
 
       const persistedDomesticIds = new Set<string>();
       for (const rec of domesticRecords) {
@@ -111,16 +157,47 @@ export async function updateAllPrices(ctx: PreviewContext, _force = false) {
           checkedAt: now,
           count: persistedDomesticIds.size,
           source: primarySrc,
-          sources: sourcesSummary
+          sources: sourcesSummary,
+          fallbackReasons: fallbackReasons || {},
+          tablooLatestCount: Number(tablooLatestCount || 0),
+          tablooPublishedTs: tablooPublishedTs || null
         };
       } else {
         feeds.domestic = {
           ok: false,
           checkedAt: now,
           error: 'no_fresh_domestic_source',
-          fallback: 'cached_values_preserved'
+          fallback: 'cached_values_preserved',
+          tablooLatestCount: Number(tablooLatestCount || 0)
         };
       }
+
+      // Bake public non-crypto catalog assets directly into storefront snapshot (zero per-user DB reads)
+      try {
+        const catalogEnv = await getPreviewCatalogEnv(ctx);
+        const pubAssets = await listPublicPricedCatalogAssets(catalogEnv);
+        for (const pa of pubAssets) {
+          if (!pa || !(pa.price > 0) || pa.categoryId === 'crypto') continue;
+          // Preserve fresher live domestic/tether entry if already resolved in this pass
+          if (persistedDomesticIds.has(pa.id) || (pa.id === 'usdt' && usdtResolved)) {
+            if (items[pa.id]) {
+              items[pa.id].cat = pa.categoryId;
+              if (pa.displayUnit) items[pa.id].displayUnit = pa.displayUnit;
+              if (pa.unitSize && pa.unitSize !== 1) items[pa.id].unitSize = pa.unitSize;
+            }
+            continue;
+          }
+          put(pa.id, pa.price, null, pa.primarySourceId || 'tabloo', pa.priceTimestamp || null, pa.currency || 'UNKNOWN', {
+            kind: 'domestic',
+            name: pa.nameFa,
+            sym: pa.symbol,
+            cat: pa.categoryId,
+            displayUnit: pa.displayUnit,
+            unitSize: pa.unitSize,
+            icon: pa.icon || undefined
+          });
+        }
+      } catch {}
     };
 
     // 2. Crypto Rates according to active feeds and prioritized order

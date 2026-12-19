@@ -14,6 +14,9 @@ import {
 } from '../market/index.js';
 import { fetchBonbastData } from './bonbast.js';
 import { createFetchJson } from './http.js';
+import { fetchTablooLatestPrices, makeTablooInternalId } from './tabloo.js';
+import { fetchNobitexWsSnapshot } from './nobitex-ws.js';
+import { selectEffectiveNonCryptoSource, TABLOO_FALLBACK_AFTER_SEC } from '../market/source-policy.js';
 
 export function parseNerkharaLatest(naData, nowSec = Math.floor(Date.now() / 1000)) {
   const naDict = {};
@@ -52,6 +55,25 @@ export function parseIranMarketLatest(imData, nowSec = Math.floor(Date.now() / 1
   return imDict;
 }
 
+export function parseTablooDomesticLatest(tablooRes, nowSec = Math.floor(Date.now() / 1000)) {
+  const dict = {};
+  const map = tablooRes?.pricesBySymbol;
+  if (!(map instanceof Map)) return dict;
+  for (const [extSym, rec] of map.entries()) {
+    if (!rec || !rec.valid || !(Number(rec.price) > 0)) continue;
+    const internalId = makeTablooInternalId(extSym);
+    if (!internalId || internalId === 'usdt') continue;
+    const ts = Number(rec.sourceTimestamp || tablooRes?.publishedTs || 0);
+    if (ts > 1500000000 && ts > nowSec + 1800) continue;
+    dict[internalId] = {
+      ...rec,
+      internalId,
+      srcTs: ts > 1500000000 ? Math.floor(ts) : null
+    };
+  }
+  return dict;
+}
+
 export function resolveDomesticFeedOrder(systemFeeds = []) {
   const list = Array.isArray(systemFeeds) ? systemFeeds : [];
   const feedActiveMap = new Map(list.map((f) => [f.id, f.status === 'active']));
@@ -60,175 +82,270 @@ export function resolveDomesticFeedOrder(systemFeeds = []) {
   const feedPrio = (id, fallbackPrio) => (feedPriorityMap.has(id) ? feedPriorityMap.get(id) : fallbackPrio);
 
   const domesticFeedOrder = [
-    { key: 'nerkhara', id: 'f_nerkhara', prio: feedPrio('f_nerkhara', 5) },
-    { key: 'bonbast', id: 'f_bonbast', prio: feedPrio('f_bonbast', 6) },
-    { key: 'iran_market', id: 'f_nerkh', prio: feedPrio('f_nerkh', 7) }
+    { key: 'tabloo', id: 'f_tabloo', prio: feedPrio('f_tabloo', 5) },
+    { key: 'nerkhara', id: 'f_nerkhara', prio: feedPrio('f_nerkhara', 6) },
+    { key: 'bonbast', id: 'f_bonbast', prio: feedPrio('f_bonbast', 7) },
+    { key: 'iran_market', id: 'f_nerkh', prio: feedPrio('f_nerkh', 8) }
   ]
     .filter((x) => isFeedOn(x.id))
     .sort((a, b) => a.prio - b.prio)
     .map((x) => x.key);
 
-  return { domesticFeedOrder, isFeedOn };
+  const tetherFeedOrder = [
+    { key: 'nobitex_ws', id: 'f_nobitex_ws', prio: feedPrio('f_nobitex_ws', 9) },
+    { key: 'wallex', id: 'f_wallex', prio: feedPrio('f_wallex', 10) },
+    { key: 'nerkhara', id: 'f_nerkhara', prio: feedPrio('f_nerkhara', 11) },
+    { key: 'nobitex', id: 'f_nerkh', prio: feedPrio('f_nerkh', 12) },
+    { key: 'tetherland', id: 'f_tetherland', prio: feedPrio('f_tetherland', 13) },
+    { key: 'bitpin', id: 'f_bitpin', prio: feedPrio('f_bitpin', 14) },
+    { key: 'wallex_depth_mid', id: 'f_wallex_depth', prio: feedPrio('f_wallex_depth', 15) }
+  ]
+    .filter((x) => isFeedOn(x.id))
+    .sort((a, b) => a.prio - b.prio)
+    .map((x) => x.key);
+
+  return { domesticFeedOrder, tetherFeedOrder, isFeedOn };
 }
 
-export async function fetchTetherRate({ fetchJson = null, naDict = {}, imDict = {} } = {}) {
+export async function fetchTetherRate({
+  fetchJson = null,
+  naDict = {},
+  imDict = {},
+  systemFeeds = [],
+  tetherWsTick = null,
+  fetchTetherWs = null,
+  wsSnapshotTimeoutMs = 3500
+} = {}) {
   const fetcher = typeof fetchJson === 'function' ? fetchJson : createFetchJson();
+  const { tetherFeedOrder } = resolveDomesticFeedOrder(systemFeeds);
+  const order = tetherFeedOrder.length ? tetherFeedOrder : ['nobitex_ws', 'wallex', 'nerkhara', 'nobitex', 'tetherland', 'bitpin', 'wallex_depth_mid'];
+  let fallbackReason = null;
 
-  // اولویت ۱: والکس (آخرین معامله واقعی بازار USDTTMN)
-  try {
-    const wx = await fetcher('https://api.wallex.ir/v1/markets', 4);
-    const u = wx?.result?.symbols?.USDTTMN;
-    const lastP = Number(u?.stats?.lastPrice);
-    if (lastP > 10000) {
-      const chg = Number.isFinite(Number(u?.stats?.['24h_ch'])) ? Number(u?.stats?.['24h_ch']) : null;
-      return {
-        ok: true,
-        source: 'wallex',
-        record: {
-          id: 'usdt',
-          price: Math.round(lastP),
-          change: chg,
-          src: 'wallex',
-          sourceTimestamp: null,
-          unit: 'IRT',
-          extra: { kind: 'crypto', name: 'تتر', symbol: 'USDT', priceType: 'last' }
+  const formatUsdtPrice = (v) => {
+    const p = preservePricePrecision(v);
+    return p >= 1000 ? Math.round(p * 100) / 100 : p;
+  };
+
+  for (let i = 0; i < order.length; i++) {
+    const key = order[i];
+    const isFallback = i > 0;
+    try {
+      if (key === 'nobitex_ws') {
+        const wsTick = tetherWsTick && tetherWsTick.ok && Number(tetherWsTick.price) > 10000
+          ? tetherWsTick
+          : (typeof fetchTetherWs === 'function'
+            ? await fetchTetherWs()
+            : await fetchNobitexWsSnapshot({ timeoutMs: wsSnapshotTimeoutMs }));
+        if (wsTick && wsTick.ok && Number(wsTick.price) > 10000) {
+          const p = formatUsdtPrice(wsTick.price);
+          return {
+            ok: true,
+            source: 'nobitex_ws',
+            usedFallback: isFallback,
+            fallbackReason: isFallback ? fallbackReason : null,
+            record: {
+              id: 'usdt',
+              price: p,
+              change: Number.isFinite(Number(wsTick.change)) ? Number(wsTick.change) : null,
+              src: 'nobitex_ws',
+              sourceTimestamp: wsTick.sourceTimestamp || null,
+              unit: 'IRT',
+              extra: {
+                kind: 'crypto',
+                name: 'تتر',
+                symbol: 'USDT',
+                priceType: wsTick.priceType || 'last',
+                transport: wsTick.mode === 'persistent' ? 'ws_persistent' : 'ws_snapshot',
+                fallbackReason: null
+              }
+            }
+          };
         }
-      };
-    }
-  } catch {}
+        if (i === 0) fallbackReason = wsTick?.error || 'ws_unavailable';
+        continue;
+      }
 
-  // اولویت ۲: نرخ‌آرا (Volume-Weighted از صرافی‌های داخلی با زمان انتشار دقیق)
-  if (naDict.usdt) {
-    const nu = naDict.usdt;
-    return {
-      ok: true,
-      source: 'nerkhara',
-      record: {
-        id: 'usdt',
-        price: Math.round(Number(nu.price)),
-        change: Number.isFinite(Number(nu.change_pct)) ? Number(nu.change_pct) : null,
-        src: 'nerkhara',
-        sourceTimestamp: nu.srcTs,
-        unit: 'IRT',
-        extra: {
-          kind: 'crypto',
-          name: 'تتر',
-          symbol: 'USDT',
-          priceType: nu.method || 'volume-weighted',
-          method: nu.method || 'volume-weighted',
-          sourcesCount: Number(nu.sources) || undefined,
-          spreadPct: Number.isFinite(Number(nu.spread_pct)) ? Number(nu.spread_pct) : undefined
+      if (key === 'wallex') {
+        const wx = await fetcher('https://api.wallex.ir/v1/markets', 4);
+        const u = wx?.result?.symbols?.USDTTMN;
+        const lastP = Number(u?.stats?.lastPrice);
+        if (lastP > 10000) {
+          const chg = Number.isFinite(Number(u?.stats?.['24h_ch'])) ? Number(u?.stats?.['24h_ch']) : null;
+          return {
+            ok: true,
+            source: 'wallex',
+            usedFallback: isFallback,
+            fallbackReason: isFallback ? fallbackReason : null,
+            record: {
+              id: 'usdt',
+              price: formatUsdtPrice(lastP),
+              change: chg,
+              src: 'wallex',
+              sourceTimestamp: null,
+              unit: 'IRT',
+              extra: { kind: 'crypto', name: 'تتر', symbol: 'USDT', priceType: 'last', fallbackReason: isFallback ? fallbackReason : null }
+            }
+          };
         }
       }
-    };
-  }
 
-  // اولویت ۳: ایران‌مارکت (نوبیتکس USDT_IRR)
-  if (imDict.USDT_IRR) {
-    const iu = imDict.USDT_IRR;
-    return {
-      ok: true,
-      source: 'nobitex',
-      record: {
-        id: 'usdt',
-        price: Math.round(Number(iu.price)),
-        change: Number.isFinite(Number(iu.change_pct)) ? Number(iu.change_pct) : null,
-        src: 'nobitex',
-        sourceTimestamp: iu.srcTs,
-        unit: 'IRT',
-        extra: { kind: 'crypto', name: 'تتر', symbol: 'USDT', priceType: 'last' }
+      if (key === 'nerkhara' && naDict.usdt) {
+        const nu = naDict.usdt;
+        return {
+          ok: true,
+          source: 'nerkhara',
+          usedFallback: isFallback,
+          fallbackReason: isFallback ? fallbackReason : null,
+          record: {
+            id: 'usdt',
+            price: formatUsdtPrice(nu.price),
+            change: Number.isFinite(Number(nu.change_pct)) ? Number(nu.change_pct) : null,
+            src: 'nerkhara',
+            sourceTimestamp: nu.srcTs,
+            unit: 'IRT',
+            extra: {
+              kind: 'crypto',
+              name: 'تتر',
+              symbol: 'USDT',
+              priceType: nu.method || 'volume-weighted',
+              method: nu.method || 'volume-weighted',
+              sourcesCount: Number(nu.sources) || undefined,
+              spreadPct: Number.isFinite(Number(nu.spread_pct)) ? Number(nu.spread_pct) : undefined,
+              fallbackReason: isFallback ? fallbackReason : null
+            }
+          }
+        };
       }
-    };
+
+      if (key === 'nobitex' && imDict.USDT_IRR) {
+        const iu = imDict.USDT_IRR;
+        return {
+          ok: true,
+          source: 'nobitex',
+          usedFallback: isFallback,
+          fallbackReason: isFallback ? fallbackReason : null,
+          record: {
+            id: 'usdt',
+            price: formatUsdtPrice(iu.price),
+            change: Number.isFinite(Number(iu.change_pct)) ? Number(iu.change_pct) : null,
+            src: 'nobitex',
+            sourceTimestamp: iu.srcTs,
+            unit: 'IRT',
+            extra: { kind: 'crypto', name: 'تتر', symbol: 'USDT', priceType: 'last', fallbackReason: isFallback ? fallbackReason : null }
+          }
+        };
+      }
+
+      if (key === 'tetherland') {
+        const tl = await fetcher('https://api.tetherland.com/currencies', 4);
+        const u = tl?.data?.currencies?.USDT;
+        if (u && Number(u.price) > 10000) {
+          const chg = Number.isFinite(Number(u.diff24d)) ? Number(u.diff24d) : null;
+          return {
+            ok: true,
+            source: 'tetherland',
+            usedFallback: isFallback,
+            fallbackReason: isFallback ? fallbackReason : null,
+            record: {
+              id: 'usdt',
+              price: formatUsdtPrice(u.price),
+              change: chg,
+              src: 'tetherland',
+              sourceTimestamp: null,
+              unit: 'IRT',
+              extra: { kind: 'crypto', name: 'تتر', symbol: 'USDT', priceType: 'last', fallbackReason: isFallback ? fallbackReason : null }
+            }
+          };
+        }
+      }
+
+      if (key === 'bitpin') {
+        const bp = await fetcher('https://api.bitpin.ir/v1/mkt/markets/', 4);
+        const m = (bp?.results || []).find((x) => x.code === 'USDT_IRT');
+        if (m && Number(m.price) > 10000) {
+          const chg = Number.isFinite(Number(m.price_info?.change)) ? Number(m.price_info?.change) : null;
+          return {
+            ok: true,
+            source: 'bitpin',
+            usedFallback: isFallback,
+            fallbackReason: isFallback ? fallbackReason : null,
+            record: {
+              id: 'usdt',
+              price: formatUsdtPrice(m.price),
+              change: chg,
+              src: 'bitpin',
+              sourceTimestamp: null,
+              unit: 'IRT',
+              extra: { kind: 'crypto', name: 'تتر', symbol: 'USDT', priceType: 'last', fallbackReason: isFallback ? fallbackReason : null }
+            }
+          };
+        }
+      }
+
+      if (key === 'wallex_depth_mid') {
+        const wd = await fetcher('https://api.wallex.ir/v1/depth?symbol=USDTTMN', 3);
+        const bestBid = Number(wd?.result?.bid?.[0]?.price);
+        const bestAsk = Number(wd?.result?.ask?.[0]?.price);
+        const mid = bestBid > 0 && bestAsk > 0 ? formatUsdtPrice((bestBid + bestAsk) / 2) : formatUsdtPrice(bestBid || bestAsk);
+        if (mid > 10000) {
+          return {
+            ok: true,
+            source: 'wallex_depth_mid',
+            usedFallback: isFallback,
+            fallbackReason: isFallback ? fallbackReason : null,
+            record: {
+              id: 'usdt',
+              price: mid,
+              change: null,
+              src: 'wallex_depth_mid',
+              sourceTimestamp: null,
+              unit: 'IRT',
+              extra: { kind: 'crypto', name: 'تتر', symbol: 'USDT', priceType: 'mid', method: 'orderbook_mid', fallbackReason: isFallback ? fallbackReason : null }
+            }
+          };
+        }
+      }
+    } catch (err) {
+      if (i === 0 && !fallbackReason) fallbackReason = err?.message || `${key}_error`;
+    }
   }
 
-  // اولویت ۴: تترلند
-  try {
-    const tl = await fetcher('https://api.tetherland.com/currencies', 4);
-    const u = tl?.data?.currencies?.USDT;
-    if (u && Number(u.price) > 10000) {
-      const chg = Number.isFinite(Number(u.diff24d)) ? Number(u.diff24d) : null;
-      return {
-        ok: true,
-        source: 'tetherland',
-        record: {
-          id: 'usdt',
-          price: Math.round(Number(u.price)),
-          change: chg,
-          src: 'tetherland',
-          sourceTimestamp: null,
-          unit: 'IRT',
-          extra: { kind: 'crypto', name: 'تتر', symbol: 'USDT', priceType: 'last' }
-        }
-      };
-    }
-  } catch {}
-
-  // اولویت ۵: بیت‌پین
-  try {
-    const bp = await fetcher('https://api.bitpin.ir/v1/mkt/markets/', 4);
-    const m = (bp?.results || []).find((x) => x.code === 'USDT_IRT');
-    if (m && Number(m.price) > 10000) {
-      const chg = Number.isFinite(Number(m.price_info?.change)) ? Number(m.price_info?.change) : null;
-      return {
-        ok: true,
-        source: 'bitpin',
-        record: {
-          id: 'usdt',
-          price: Math.round(Number(m.price)),
-          change: chg,
-          src: 'bitpin',
-          sourceTimestamp: null,
-          unit: 'IRT',
-          extra: { kind: 'crypto', name: 'تتر', symbol: 'USDT', priceType: 'last' }
-        }
-      };
-    }
-  } catch {}
-
-  // اولویت ۶: میانگین اردربوک والکس (با برچسب صریح priceType: 'mid')
-  try {
-    const wd = await fetcher('https://api.wallex.ir/v1/depth?symbol=USDTTMN', 3);
-    const bestBid = Number(wd?.result?.bid?.[0]?.price);
-    const bestAsk = Number(wd?.result?.ask?.[0]?.price);
-    const mid = bestBid > 0 && bestAsk > 0 ? Math.round((bestBid + bestAsk) / 2) : (bestBid || bestAsk);
-    if (mid > 10000) {
-      return {
-        ok: true,
-        source: 'wallex_depth_mid',
-        record: {
-          id: 'usdt',
-          price: mid,
-          change: null,
-          src: 'wallex_depth_mid',
-          sourceTimestamp: null,
-          unit: 'IRT',
-          extra: { kind: 'crypto', name: 'تتر', symbol: 'USDT', priceType: 'mid', method: 'orderbook_mid' }
-        }
-      };
-    }
-  } catch {}
-
-  return { ok: false, source: null, record: null };
+  return { ok: false, source: null, usedFallback: false, fallbackReason, record: null };
 }
 
 export function resolvePrimaryDomesticAssets({
+  tablooDict = {},
   naDict = {},
   bbDict = {},
   imDict = {},
-  domesticFeedOrder = ['nerkhara', 'bonbast', 'iran_market'],
+  domesticFeedOrder = ['tabloo', 'nerkhara', 'bonbast', 'iran_market'],
   prevClosesMap = {},
-  prevItems = {}
+  prevItems = {},
+  nowSec = Math.floor(Date.now() / 1000),
+  tablooFallbackAfterSec = TABLOO_FALLBACK_AFTER_SEC,
+  tablooEnabled = true
 }) {
   const records = [];
   const resolvedIds = new Set();
   const sourcesSummary = {};
-  const nerkharaHasUsdEur = Boolean(naDict.usd && naDict.eur);
-  const bonbastHasUsdEur = Boolean(bbDict.usd && bbDict.eur);
-  const iranMarketHasUsdEur = Boolean(imDict.USD_IRR_FREE && imDict.EUR_IRR_FREE);
+  const fallbackReasons = {};
   const effectiveOrder = Array.isArray(domesticFeedOrder) && domesticFeedOrder.length
     ? domesticFeedOrder
-    : ['nerkhara', 'bonbast', 'iran_market'];
+    : ['tabloo', 'nerkhara', 'bonbast', 'iran_market'];
 
+  const buildTabloo = (item) => ({
+    src: 'tabloo',
+    price: preservePricePrecision(item.price),
+    rawChg: item.changePct,
+    ts: item.srcTs,
+    currency: item.currency || 'IRT',
+    stale: Boolean(item.stale),
+    extra: {
+      priceType: 'published',
+      displayUnit: item.unit || 'toman',
+      unitSize: Number(item.unitSize) > 0 ? Number(item.unitSize) : 1
+    }
+  });
   const buildNerkhara = (item) => ({
     src: 'nerkhara',
     price: preservePricePrecision(item.price),
@@ -256,52 +373,60 @@ export function resolvePrimaryDomesticAssets({
     extra: { priceType: 'last' }
   });
 
-  const usdEurReady = {
-    nerkhara: nerkharaHasUsdEur,
-    bonbast: bonbastHasUsdEur,
-    iran_market: iranMarketHasUsdEur
+  const hasCandFor = (srcKey, id) => {
+    if (srcKey === 'tabloo') return Boolean(tablooEnabled && tablooDict[id]?.price > 0 && !tablooDict[id]?.stale);
+    if (srcKey === 'nerkhara') return Boolean(NERKHARA_MAP[id] && naDict[NERKHARA_MAP[id]]?.price > 0);
+    if (srcKey === 'bonbast') return Boolean(BONBAST_MAP[id] && bbDict[id]?.price > 0);
+    if (srcKey === 'iran_market') {
+      const sym = (IRAN_MARKET_MAP[id] || [])[0];
+      return Boolean(sym && imDict[sym]?.price > 0);
+    }
+    return false;
   };
+  const pairedUsdEurSrc = effectiveOrder.find((s) => hasCandFor(s, 'usd') && hasCandFor(s, 'eur')) || null;
 
   for (const id of ALL_DOMESTIC_IDS) {
     const meta = DOMESTIC_META[id];
     const imSym = (IRAN_MARKET_MAP[id] || [])[0];
     const naKey = NERKHARA_MAP[id];
+    const tbItem = tablooDict[id] || null;
     const imItem = imSym ? imDict[imSym] : null;
     const naItem = naKey ? naDict[naKey] : null;
     const bbItem = BONBAST_MAP[id] ? bbDict[id] : null;
 
-    const builders = {
-      nerkhara: naItem ? () => buildNerkhara(naItem) : null,
-      bonbast: bbItem ? () => buildBonbast(bbItem) : null,
-      iran_market: imItem ? () => buildIranMarket(imItem) : null
-    };
+    const hasValidTablooUsd = Boolean(tablooEnabled && tablooDict.usd?.price > 0 && !tablooDict.usd?.stale);
+    const hasValidTablooEur = Boolean(tablooEnabled && tablooDict.eur?.price > 0 && !tablooDict.eur?.stale);
+    const usePairedOverride = (id === 'usd' || id === 'eur') && pairedUsdEurSrc && (
+      effectiveOrder[0] !== 'tabloo' || (!hasValidTablooUsd && !hasValidTablooEur)
+    );
+    const itemOrder = usePairedOverride
+      ? [pairedUsdEurSrc, ...effectiveOrder.filter((s) => s !== pairedUsdEurSrc)]
+      : effectiveOrder;
 
-    let chosen = null;
-    if (id === 'usd' || id === 'eur') {
-      for (const srcKey of effectiveOrder) {
-        if (usdEurReady[srcKey] && builders[srcKey]) {
-          chosen = builders[srcKey]();
-          break;
-        }
-      }
-      if (!chosen) {
-        for (const srcKey of effectiveOrder) {
-          if (builders[srcKey]) {
-            chosen = builders[srcKey]();
-            break;
-          }
-        }
-      }
-    } else {
-      for (const srcKey of effectiveOrder) {
-        if (builders[srcKey]) {
-          chosen = builders[srcKey]();
-          break;
-        }
-      }
+    const decision = selectEffectiveNonCryptoSource({
+      assetId: id,
+      feedOrder: itemOrder,
+      candidates: {
+        tabloo: tbItem ? () => buildTabloo(tbItem) : null,
+        nerkhara: naItem ? () => buildNerkhara(naItem) : null,
+        bonbast: bbItem ? () => buildBonbast(bbItem) : null,
+        iran_market: imItem ? () => buildIranMarket(imItem) : null
+      },
+      prevItem: prevItems?.[id] || null,
+      nowSec,
+      fallbackAfterSec: tablooFallbackAfterSec,
+      tablooEnabled
+    });
+
+    const chosen = decision.chosen;
+    if (decision.usedFallback && decision.fallbackReason) {
+      fallbackReasons[id] = decision.fallbackReason;
     }
 
     if (chosen && chosen.price > 0) {
+      const normalizedCat = meta.cat === 'gold' && id === 'silver999'
+        ? 'metal'
+        : (meta.cat === 'gold' ? 'gold_coin' : meta.cat);
       const chg = resolveDomesticChange(id, chosen.price, chosen.rawChg, prevClosesMap, prevItems?.[id]);
       records.push({
         id,
@@ -309,15 +434,15 @@ export function resolvePrimaryDomesticAssets({
         change: chg,
         src: chosen.src,
         sourceTimestamp: chosen.ts,
-        unit: 'IRT',
-        extra: { kind: 'domestic', name: meta.name, sym: meta.sym, cat: meta.cat, ...chosen.extra }
+        unit: chosen.currency || 'IRT',
+        extra: { kind: 'domestic', name: meta.name, sym: meta.sym, cat: normalizedCat, ...chosen.extra }
       });
       resolvedIds.add(id);
       sourcesSummary[chosen.src] = (sourcesSummary[chosen.src] || 0) + 1;
     }
   }
 
-  return { records, resolvedIds, sourcesSummary };
+  return { records, resolvedIds, sourcesSummary, fallbackReasons };
 }
 
 export async function fetchDomesticFallbackAssets({
@@ -415,6 +540,9 @@ export async function fetchDomesticFallbackAssets({
 export async function fetchDomesticAndTetherBatch({
   fetchJson = null,
   fetchBonbast = null,
+  fetchTabloo = null,
+  tetherWsTick = null,
+  fetchTetherWs = null,
   getPrevCloses = async () => ({}),
   systemFeeds = [],
   prevItems = {},
@@ -426,30 +554,47 @@ export async function fetchDomesticAndTetherBatch({
     : (t) => fetchBonbastData({ nowSec: t });
 
   const { domesticFeedOrder, isFeedOn } = resolveDomesticFeedOrder(systemFeeds);
+  const tablooEnabled = isFeedOn('f_tabloo');
+  const tablooFn = typeof fetchTabloo === 'function'
+    ? fetchTabloo
+    : () => fetchTablooLatestPrices({ fetchJson: fetcher, resolveAssetId: makeTablooInternalId, timeoutSec: 6 });
 
-  const [imResult, naResult, bbResult] = await Promise.allSettled([
+  const [tbResult, imResult, naResult, bbResult] = await Promise.allSettled([
+    tablooEnabled ? tablooFn() : Promise.resolve(null),
     isFeedOn('f_nerkh') ? fetcher('https://iran-market.github.io/data/latest-toman.json', 5) : Promise.resolve(null),
     isFeedOn('f_nerkhara') ? fetcher('https://nerkhara.com/api/v1/latest.json', 5) : Promise.resolve(null),
     isFeedOn('f_bonbast') ? bonbastFn(nowSec) : Promise.resolve({ dict: {}, ts: null })
   ]);
 
+  const tbData = tbResult.status === 'fulfilled' ? tbResult.value : null;
   const imData = imResult.status === 'fulfilled' ? imResult.value : null;
   const naData = naResult.status === 'fulfilled' ? naResult.value : null;
   const bbDict = (bbResult.status === 'fulfilled' && bbResult.value && bbResult.value.dict) ? bbResult.value.dict : {};
 
+  const tablooDict = parseTablooDomesticLatest(tbData, nowSec);
   const naDict = parseNerkharaLatest(naData, nowSec);
   const imDict = parseIranMarketLatest(imData, nowSec);
 
-  const tetherResult = await fetchTetherRate({ fetchJson: fetcher, naDict, imDict });
+  const tetherResult = await fetchTetherRate({
+    fetchJson: fetcher,
+    naDict,
+    imDict,
+    systemFeeds,
+    tetherWsTick,
+    fetchTetherWs
+  });
   const prevClosesMap = await getPrevCloses();
 
   const primary = resolvePrimaryDomesticAssets({
+    tablooDict,
     naDict,
     bbDict,
     imDict,
     domesticFeedOrder,
     prevClosesMap,
-    prevItems
+    prevItems,
+    nowSec,
+    tablooEnabled
   });
 
   const fallback = await fetchDomesticFallbackAssets({
@@ -469,6 +614,9 @@ export async function fetchDomesticAndTetherBatch({
     tetherResult,
     domesticRecords: [...primary.records, ...fallback.records],
     resolvedDomesticIds: primary.resolvedIds,
-    sourcesSummary
+    sourcesSummary,
+    fallbackReasons: primary.fallbackReasons,
+    tablooLatestCount: Object.keys(tablooDict).length,
+    tablooPublishedTs: Number(tbData?.publishedTs || 0) || null
   };
 }

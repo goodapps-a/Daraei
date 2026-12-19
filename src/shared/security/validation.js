@@ -209,7 +209,7 @@ const PORTFOLIO_UNIT_IDS_ALLOWLIST = ['toman', 'rial', 'usd', 'eur', 'gbp', 'aed
 
 export function cleanData(b) {
   const raw = b && typeof b === 'object' ? b : {};
-  const known = (id) => typeof id === 'string' && /^[a-z0-9]{1,20}$/.test(id);
+  const known = (id) => typeof id === 'string' && /^[a-z0-9_]{1,64}$/.test(id);
   const holdings = (Array.isArray(raw.holdings) ? raw.holdings : [])
     .slice(0, 500)
     .map((h) => {

@@ -73,10 +73,17 @@ export function registerPublicRoutes(app: express.Express, ctx: PreviewContext) 
         checkedAt: Number(item.checkedAt) > 0 ? Number(item.checkedAt) : rawCheckedAt,
         stale: isPriceItemStale(item, id, t),
         estimated: false,
-        currency: item.unit || 'IRT',
+        currency: item.unit || 'UNKNOWN',
+        ...(item.displayUnit ? { displayUnit: item.displayUnit } : {}),
+        ...(Number.isFinite(item.unitSize) && item.unitSize !== 1 ? { unitSize: item.unitSize } : {}),
+        ...(item.icon ? { icon: item.icon } : {}),
         source: item.src || item.source || null,
         priceType: item.priceType || 'last',
         ...(item.method ? { method: item.method } : {}),
+        ...(item.fallbackReason ? { fallbackReason: item.fallbackReason } : {}),
+        ...(Number.isFinite(item.lastValidTablooAt) && item.lastValidTablooAt > 0 ? { lastValidTablooAt: item.lastValidTablooAt } : {}),
+        ...(Number.isFinite(item.lastSwitchAt) && item.lastSwitchAt > 0 ? { lastSwitchAt: item.lastSwitchAt } : {}),
+        ...(item.switchReason ? { switchReason: item.switchReason } : {}),
         ...(Number.isFinite(item.spreadPct) ? { spreadPct: item.spreadPct } : {}),
         ...(Number.isFinite(item.sourcesCount) ? { sourcesCount: item.sourcesCount } : {}),
         ...(item.crypto
@@ -222,7 +229,7 @@ export function registerPublicRoutes(app: express.Express, ctx: PreviewContext) 
     }
     const id = String(req.query.id || '');
     const range = String(req.query.range || '1D');
-    if (!/^[a-z0-9]{1,20}$/.test(id) || !Object.prototype.hasOwnProperty.call(RANGES_MAP, range)) {
+    if (!/^[a-z0-9_]{1,64}$/.test(id) || !Object.prototype.hasOwnProperty.call(RANGES_MAP, range)) {
       return res.status(400).json({ error: 'پارامتر نامعتبر است.' });
     }
     const cacheKey = `${id}:${range}`;

@@ -1083,7 +1083,7 @@ export class PriceCoordinator {
       } catch {}
       const id = String(body?.id || '');
       const range = String(body?.range || '1D');
-      if (!/^[a-z0-9]{1,20}$/.test(id) || !Object.hasOwn(RANGES, range)) {
+      if (!/^[a-z0-9_]{1,64}$/.test(id) || !Object.hasOwn(RANGES, range)) {
         return json({ ok: false, error: 'invalid_params' }, 400);
       }
       const out = await this._resolveHistoryInDo({

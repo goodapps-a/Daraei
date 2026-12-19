@@ -10,7 +10,7 @@ export function cleanUserData(raw: any, prevAlerts: any[] = []) {
         .filter(
           (x: any) =>
             x &&
-            /^[a-z0-9]{1,20}$/.test(String(x.assetId || '')) &&
+            /^[a-z0-9_]{1,64}$/.test(String(x.assetId || '')) &&
             Number(x.qty) > 0 &&
             Number.isFinite(Number(x.qty)) &&
             Number(x.buyPrice) >= 0 &&
@@ -35,13 +35,13 @@ export function cleanUserData(raw: any, prevAlerts: any[] = []) {
         })
     : [];
   const watch = Array.isArray(raw?.watch)
-    ? [...new Set(raw.watch.map((x: any) => String(x)).filter((x: string) => /^[a-z0-9]{1,20}$/.test(x)))].slice(
+    ? [...new Set(raw.watch.map((x: any) => String(x)).filter((x: string) => /^[a-z0-9_]{1,64}$/.test(x)))].slice(
         0,
         200
       )
     : [];
   const featured = Array.isArray(raw?.featured)
-    ? [...new Set(raw.featured.map((x: any) => String(x)).filter((x: string) => /^[a-z0-9]{1,20}$/.test(x)))].slice(
+    ? [...new Set(raw.featured.map((x: any) => String(x)).filter((x: string) => /^[a-z0-9_]{1,64}$/.test(x)))].slice(
         0,
         24
       )
@@ -51,7 +51,7 @@ export function cleanUserData(raw: any, prevAlerts: any[] = []) {
         .filter(
           (x: any) =>
             x &&
-            /^[a-z0-9]{1,20}$/.test(String(x.assetId || '')) &&
+            /^[a-z0-9_]{1,64}$/.test(String(x.assetId || '')) &&
             (x.direction === 'above' || x.direction === 'below') &&
             Number(x.price) > 0 &&
             Number.isFinite(Number(x.price))
@@ -78,16 +78,19 @@ export function cleanUserData(raw: any, prevAlerts: any[] = []) {
         })
     : [];
   const s = raw?.settings || {};
+  const rawFilter = s.filter === 'gold' ? 'gold_coin' : s.filter === 'global' ? 'index' : s.filter;
   const settings: Record<string, any> = {
     theme: s.theme === 'dark' ? 'dark' : 'light',
     unit: s.unit === 'rial' ? 'rial' : 'toman',
     privacy: Boolean(s.privacy),
-    filter: ['all', 'gold', 'currency', 'crypto', 'global'].includes(s.filter) ? s.filter : 'all'
+    filter: ['all', 'currency', 'crypto', 'gold_coin', 'metal', 'energy', 'index', 'other', 'watch'].includes(rawFilter)
+      ? rawFilter
+      : 'all'
   };
   if (s.homeView === 'grid' || s.homeView === 'list') {
     settings.homeView = s.homeView;
   }
-  if (typeof s.portfolioUnit === 'string' && /^[a-z0-9]{1,20}$/.test(s.portfolioUnit)) {
+  if (typeof s.portfolioUnit === 'string' && /^[a-z0-9_]{1,64}$/.test(s.portfolioUnit)) {
     settings.portfolioUnit = s.portfolioUnit;
   }
   return { holdings, watch, featured, alerts, settings };

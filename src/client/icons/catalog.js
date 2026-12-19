@@ -600,7 +600,7 @@ function assetIcon(a, opts = {}) {
   const loading = opts && opts.loading === 'eager' ? 'eager' : 'lazy';
 
   // 1. Gold Bars & Gold Coins
-  if (a.cat === 'gold' || id.includes('gold') || id.includes('coin') || id === 'gram' || id.includes('silver') || id === 'bahar' || id === 'quarter' || id === 'quartercoin' || id === 'rob' || id === 'mesghal') {
+  if (a.cat === 'gold' || a.cat === 'gold_coin' || id.includes('gold') || id.includes('coin') || id === 'gram' || id.includes('silver') || id === 'bahar' || id === 'quarter' || id === 'quartercoin' || id === 'rob' || id === 'mesghal') {
     if (id === 'coin' || id === 'bahar') {
       return `<span class="asset-icon asset-icon-metal"><div class="asset-metal-wrap">${goldCoinSvg()}</div></span>`;
     }
@@ -626,18 +626,20 @@ function assetIcon(a, opts = {}) {
   }
 
   // 2. Circular country flags for fiat currencies (resolved strictly from local public/logos/flags/*.svg)
-  const flagCode = getFlagCountryCode(id) || getFlagCountryCode(sym);
-  const flagUrl = safeImgUrl(getCountryFlag(id) || getCountryFlag(sym));
-  if (flagUrl) {
-    const fb = escapeHtml(a.icon || a.symbol || a.id);
-    return `<span class="asset-icon asset-icon-flag"><img src="${escapeHtml(flagUrl)}" alt="${escapeHtml(a.name || a.symbol || a.id)}" width="30" height="30" class="country-flag-img" referrerpolicy="no-referrer" loading="${loading}" decoding="async" data-flag="${escapeHtml(flagCode || '')}" data-fb="${fb}"></span>`;
-  }
-  if (a.cat === 'currency' || a.cat === 'domestic') {
-    return cryptoCoinBadge(a.symbol || sym || a.id, a.name, id);
+  if (id !== 'usdt') {
+    const flagCode = getFlagCountryCode(id) || getFlagCountryCode(sym);
+    const flagUrl = safeImgUrl(getCountryFlag(id) || getCountryFlag(sym));
+    if (flagUrl) {
+      const fb = escapeHtml(a.icon || a.symbol || a.id);
+      return `<span class="asset-icon asset-icon-flag"><img src="${escapeHtml(flagUrl)}" alt="${escapeHtml(a.name || a.symbol || a.id)}" width="30" height="30" class="country-flag-img" referrerpolicy="no-referrer" loading="${loading}" decoding="async" data-flag="${escapeHtml(flagCode || '')}" data-fb="${fb}"></span>`;
+    }
+    if (a.cat === 'currency' || a.cat === 'domestic') {
+      return cryptoCoinBadge(a.symbol || sym || a.id, a.name, id);
+    }
   }
 
-  // 3. Cryptocurrencies official logos resolved by unique asset ID
-  if (a.cat === 'crypto') {
+  // 3. Cryptocurrencies official logos resolved by unique asset ID (including Tether USDT)
+  if (a.cat === 'crypto' || id === 'usdt') {
     const iconUrl = safeImgUrl(getCryptoIcon(a));
     const badgeText = (a.symbol || sym || a.name || '?').slice(0, 3).toUpperCase();
     const [c1, c2] = getBadgeColors(badgeText);

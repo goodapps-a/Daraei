@@ -76,9 +76,10 @@ function renderMarket(){
   const rawQ = state.query.trim(), q = normFa(rawQ), key = state.filter + '|' + q + '|' + marketSort + '|' + marketViewMode;
   if (key !== marketKey) { marketKey = key; marketLimit = 60; }
   
+  const activeCat = state.filter === 'all' ? 'all' : normalizeClientCategory(state.filter);
   // Market Pulse Stats for active filter/category
   const targetCategoryAssets = assets.filter(a => {
-    if (state.filter !== 'all') return a.cat === state.filter;
+    if (activeCat !== 'all') return normalizeClientCategory(a.cat) === activeCat;
     return true;
   });
   const activeWithPrices = targetCategoryAssets.filter(a => a.price > 0);
@@ -109,7 +110,7 @@ function renderMarket(){
 
   // Filter items
   let filtered = assets.filter(a => {
-    if (state.filter !== 'all' && a.cat !== state.filter) return false;
+    if (activeCat !== 'all' && normalizeClientCategory(a.cat) !== activeCat) return false;
     if (q && !normFa(a.name + ' ' + a.symbol + ' ' + (a.en || '')).includes(q)) return false;
     return true;
   });
@@ -137,16 +138,19 @@ function renderMarket(){
     const sentinelHtml = filtered.length > list.length
       ? `<div id="marketLoadSentinel" class="market-load-sentinel">در حال بارگذاری بیشتر…</div>`
       : '';
+    const emptyHtml = (!q && activeCat !== 'all' && !targetCategoryAssets.length)
+      ? `<b>دارایی فعالی در دسته «${escapeHtml(catName(activeCat))}» منتشر نشده است</b>دارایی‌های این دسته پس از فعال‌سازی در پنل مدیریت نمایش داده می‌شوند.`
+      : `<b>چیزی پیدا نشد</b>عبارت دیگه‌ای جست‌وجو کن یا فیلتر را تغییر بده.`;
     if (marketViewMode === 'list') {
       grid.className = 'market-list-mode';
       grid.innerHTML = list.length
         ? list.map((a, i) => marketListRow(a, { loading: i < 12 ? 'eager' : 'lazy' })).join('') + sentinelHtml
-        : `<div class="empty"><b>چیزی پیدا نشد</b>عبارت دیگه‌ای جست‌وجو کن یا فیلتر را تغییر بده.</div>`;
+        : `<div class="empty">${emptyHtml}</div>`;
     } else {
       grid.className = 'market-grid';
       grid.innerHTML = list.length
         ? list.map((a, i) => marketCard(a, { loading: i < 12 ? 'eager' : 'lazy' })).join('') + sentinelHtml
-        : `<div class="empty" style="grid-column:1/-1"><b>چیزی پیدا نشد</b>عبارت دیگه‌ای جست‌وجو کن یا فیلتر را تغییر بده.</div>`;
+        : `<div class="empty" style="grid-column:1/-1">${emptyHtml}</div>`;
     }
     const sentinel = $('#marketLoadSentinel');
     if (sentinel) marketSentinelObserver.observe(sentinel);

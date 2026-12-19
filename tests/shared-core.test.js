@@ -274,7 +274,7 @@ test('3. Tether 6-tier fallback order and crypto exchange priority/filtering', a
     }
   });
   assert.equal(t1.source, 'wallex');
-  assert.equal(t1.record.price, 92100);
+  assert.equal(t1.record.price, 92100.4);
 
   // Tier 2: NerkhAra when Wallex fails
   const t2 = await providers.fetchTetherRate({
@@ -899,17 +899,17 @@ test('9. Worker & Preview adapter parity under identical mocked upstream payload
   assert.deepEqual(wCry, pCry);
 });
 
-test('shared-core (Stage 5): WebSocket feed entries (f_nobitex_ws and wss://) are honestly marked unsupported and inactive without faking metrics', () => {
+test('shared-core (Stage 5): f_nobitex_ws is supported domestic USDT WebSocket while arbitrary custom wss:// feeds stay inactive/unsupported', () => {
   const nobitex = market.DEFAULT_SYSTEM_FEEDS.find((f) => f.id === 'f_nobitex_ws');
-  assert.ok(nobitex, 'f_nobitex_ws entry must remain visible with honest status');
-  assert.equal(nobitex.type, 'websocket');
-  assert.equal(nobitex.status, 'inactive');
-  assert.equal(nobitex.supported, false);
-  assert.equal(nobitex.pingMs, null);
-  assert.equal(nobitex.reliability, 'غیرفعال');
-  assert.ok(nobitex.statusReason && nobitex.statusReason.includes('WebSocket'));
+  assert.ok(nobitex, 'f_nobitex_ws entry must be present in DEFAULT_SYSTEM_FEEDS');
+  assert.equal(nobitex.type, 'tether');
+  assert.equal(nobitex.status, 'active');
+  assert.equal(nobitex.supported, true);
+  const wallex = market.DEFAULT_SYSTEM_FEEDS.find((f) => f.id === 'f_wallex');
+  assert.ok(wallex, 'f_wallex entry must remain in DEFAULT_SYSTEM_FEEDS as tether backup');
+  assert.equal(nobitex.priority, 9);
+  assert.ok(nobitex.priority < wallex.priority, 'f_nobitex_ws must be primary ahead of f_wallex');
 
-  // Persisted legacy active f_nobitex_ws + custom wss:// feeds must be coerced to inactive/unsupported on normalizeSystemFeeds()
   const normalized = market.normalizeSystemFeeds([
     {
       id: 'f_nobitex_ws',
@@ -919,7 +919,7 @@ test('shared-core (Stage 5): WebSocket feed entries (f_nobitex_ws and wss://) ar
       status: 'active',
       pingMs: 24,
       reliability: '99.9%',
-      priority: 9
+      priority: 1
     },
     {
       id: 'f_custom_ws',
@@ -944,12 +944,11 @@ test('shared-core (Stage 5): WebSocket feed entries (f_nobitex_ws and wss://) ar
   ]);
 
   const formattedNobitex = market.formatFeed(normalized.find((f) => f.id === 'f_nobitex_ws'));
-  assert.equal(formattedNobitex.active, false);
-  assert.equal(formattedNobitex.status, 'inactive');
-  assert.equal(formattedNobitex.supported, false);
-  assert.equal(formattedNobitex.pingMs, null);
-  assert.equal(formattedNobitex.reliability, 'غیرفعال');
-  assert.equal(formattedNobitex.protocol, 'websocket');
+  assert.equal(formattedNobitex.active, true);
+  assert.equal(formattedNobitex.status, 'active');
+  assert.equal(formattedNobitex.supported, true);
+  assert.equal(formattedNobitex.protocol, 'wss');
+  assert.equal(market.isSupportedWebSocketFeed(formattedNobitex), true);
 
   const formattedCustomWs = market.formatFeed(normalized.find((f) => f.id === 'f_custom_ws'));
   assert.equal(formattedCustomWs.active, false);
@@ -961,7 +960,8 @@ test('shared-core (Stage 5): WebSocket feed entries (f_nobitex_ws and wss://) ar
   assert.equal(formattedKucoin.supported, true);
   assert.equal(formattedKucoin.pingMs, 48);
   assert.equal(market.isWebSocketFeed(formattedKucoin), false);
-  assert.equal(market.isWebSocketFeed(formattedNobitex), true);
+  assert.equal(market.isWebSocketFeed(formattedNobitex), false);
+  assert.equal(market.isWebSocketFeed(formattedCustomWs), true);
 });
 
 test('shared-core (Storefront Parity): extrema-preserving 48-pt sparklines, 5m crypto / 1h domestic 1D config, and storefront TTLs', () => {

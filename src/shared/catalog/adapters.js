@@ -138,6 +138,15 @@ export const ADAPTER_REGISTRY = {
     managesCryptoEngine: false,
     description: 'آداپتور عمومی REST با نگاشت امن مسیرهای JSON (بدون اجرای کد دلخواه)'
   },
+  nobitex_ws: {
+    key: 'nobitex_ws',
+    label: 'Nobitex USDT/IRT WebSocket',
+    sourceType: 'tether',
+    protocol: 'wss',
+    supported: true,
+    managesCryptoEngine: false,
+    description: 'اتصال واقعی WebSocket داخلی نوبیتکس برای نرخ زنده تتر به تومان (با تبدیل ریال به تومان و پشتیبان REST)'
+  },
   websocket_unsupported: {
     key: 'websocket_unsupported',
     label: 'WebSocket (پشتیبانی‌نشده)',
@@ -232,6 +241,31 @@ export const DEFAULT_API_SOURCES = [
     isCustom: false
   },
   {
+    id: 'f_tabloo',
+    name: 'Tabloo Official TGJU Feed',
+    sourceType: 'tabloo',
+    adapterKey: 'tabloo_tgju',
+    baseUrl: 'https://raw.githubusercontent.com/hidevs/tabloo/main/data',
+    endpoint: '/latest-toman.json',
+    httpMethod: 'GET',
+    authType: 'none',
+    authSecretName: '',
+    config: {
+      upstream: 'TGJU',
+      mirrorBaseUrl: 'https://cdn.jsdelivr.net/gh/hidevs/tabloo@main/data',
+      syncIntervalSec: 1800,
+      fallbackAfterSec: 21600,
+      excludeCrypto: true,
+      files: ['symbols.json', 'latest-toman.json', 'latest.json', 'manifest.json', 'history/index.json']
+    },
+    rateLimitRpm: 10,
+    priority: 5,
+    isEnabled: true,
+    supported: true,
+    statusReason: '',
+    isCustom: false
+  },
+  {
     id: 'f_nerkhara',
     name: 'NerkhAra Validated Feed',
     sourceType: 'domestic',
@@ -243,7 +277,7 @@ export const DEFAULT_API_SOURCES = [
     authSecretName: '',
     config: { historyTemplate: '/api/v1/history/{id}.json', unit: 'IRT' },
     rateLimitRpm: 30,
-    priority: 5,
+    priority: 6,
     isEnabled: true,
     supported: true,
     statusReason: '',
@@ -261,7 +295,7 @@ export const DEFAULT_API_SOURCES = [
     authSecretName: '',
     config: { htmlBootstrap: true, unit: 'IRT' },
     rateLimitRpm: 20,
-    priority: 6,
+    priority: 7,
     isEnabled: true,
     supported: true,
     statusReason: '',
@@ -279,30 +313,6 @@ export const DEFAULT_API_SOURCES = [
     authSecretName: '',
     config: { upstream: 'TGJU', historyTemplate: '/data/history/{symbol}.json' },
     rateLimitRpm: 20,
-    priority: 7,
-    isEnabled: true,
-    supported: true,
-    statusReason: '',
-    isCustom: false
-  },
-  {
-    id: 'f_tabloo',
-    name: 'Tabloo Official TGJU Feed',
-    sourceType: 'tabloo',
-    adapterKey: 'tabloo_tgju',
-    baseUrl: 'https://raw.githubusercontent.com/hidevs/tabloo/main/data',
-    endpoint: '/latest-toman.json',
-    httpMethod: 'GET',
-    authType: 'none',
-    authSecretName: '',
-    config: {
-      upstream: 'TGJU',
-      mirrorBaseUrl: 'https://cdn.jsdelivr.net/gh/hidevs/tabloo@main/data',
-      syncIntervalSec: 1800,
-      excludeCrypto: true,
-      files: ['symbols.json', 'latest-toman.json', 'latest.json', 'manifest.json', 'history/index.json']
-    },
-    rateLimitRpm: 10,
     priority: 8,
     isEnabled: true,
     supported: true,
@@ -319,9 +329,9 @@ export const DEFAULT_API_SOURCES = [
     httpMethod: 'GET',
     authType: 'none',
     authSecretName: '',
-    config: { role: 'usdt_primary', symbol: 'USDTTMN', unit: 'IRT' },
+    config: { role: 'usdt_fallback', symbol: 'USDTTMN', unit: 'IRT' },
     rateLimitRpm: 30,
-    priority: 9,
+    priority: 10,
     isEnabled: true,
     supported: true,
     statusReason: '',
@@ -420,19 +430,19 @@ export const DEFAULT_API_SOURCES = [
   {
     id: 'f_nobitex_ws',
     name: 'Nobitex USDT/IRT WebSocket',
-    sourceType: 'websocket',
-    adapterKey: 'websocket_unsupported',
+    sourceType: 'tether',
+    adapterKey: 'nobitex_ws',
     baseUrl: 'wss://ws.nobitex.ir',
     endpoint: '/connection/websocket',
     httpMethod: 'GET',
     authType: 'none',
     authSecretName: '',
-    config: {},
+    config: { role: 'usdt_primary', symbol: 'USDTIRT', unit: 'IRT' },
     rateLimitRpm: 0,
-    priority: 15,
-    isEnabled: false,
-    supported: false,
-    statusReason: UNSUPPORTED_WS_STATUS_REASON,
+    priority: 9,
+    isEnabled: true,
+    supported: true,
+    statusReason: '',
     isCustom: false
   }
 ];
@@ -514,13 +524,14 @@ export function validateSourceInput(input = {}, { isEdit = false } = {}) {
     return { ok: false, error: 'آدرس پایه یا Endpoint الزامی است.' };
   }
   if (fullUrl) {
-    if (isWebSocketFeed({ url: fullUrl, type: sourceType })) {
+    const isNobitexOfficialWs = adapter.key === 'nobitex_ws' && /^wss:\/\/ws\.nobitex\.ir(\/|$)/i.test(fullUrl);
+    if (!isNobitexOfficialWs && isWebSocketFeed({ url: fullUrl, type: sourceType, adapterKey: adapter.key })) {
       return {
         ok: false,
         error: UNSUPPORTED_WS_STATUS_REASON
       };
     }
-    if (!fullUrl.startsWith('https://') || !isSafePublicUrl(fullUrl)) {
+    if (!isNobitexOfficialWs && (!fullUrl.startsWith('https://') || !isSafePublicUrl(fullUrl))) {
       return { ok: false, error: 'فقط آدرس‌های عمومی و امن (https:// روی پورت استاندارد) مجاز هستند؛ localhost و IP داخلی رد می‌شوند.' };
     }
   }

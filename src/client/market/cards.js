@@ -39,7 +39,7 @@ function renderFeaturedPickerRow(a,isChecked){
 }
 function featuredPicker(){
   const MAX=24;
-  const okId=id=>typeof id==='string'&&/^[a-z0-9]{1,20}$/.test(id);
+  const okId=id=>typeof id==='string'&&/^[a-z0-9_]{1,64}$/.test(id);
   let sel=[...new Set((Array.isArray(state.featured)?state.featured:DEFAULT_FEATURED).filter(okId))].slice(0,MAX);
   let selView=state.homeView==='list'?'list':'grid';
   const sorted=sortAssetsStandard(assets);

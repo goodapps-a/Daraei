@@ -13,48 +13,60 @@ function applyPrices(items){let n=0,added=0,sig=0;const now=Math.floor(Date.now(
   const incomingEntries = Object.entries(incomingObj);
   const incomingCryptoCount = incomingEntries.filter(([, v]) => v && v.kind === 'crypto').length;
   for(const [id,i] of incomingEntries){
-    if(!/^[a-z0-9]{1,20}$/.test(id)||!(i.price>0))continue;
+    if(!/^[a-z0-9_]{1,64}$/.test(id)||!(i.price>0))continue;
     const itemTs = Number(i.sourceTimestamp || i.updatedAt || i.receivedAt || 0);
     sig+=i.price+(itemTs||0);
     let a=assets.find(x=>x.id===id);
-    if(!a&&(i.kind==='crypto'||i.kind==='domestic')){
-      const sy=String(i.symbol||id),dom=i.kind==='domestic';
+    const normCat = i.cat ? normalizeClientCategory(i.cat) : (i.kind === 'domestic' ? 'currency' : 'crypto');
+    const isDom = i.kind === 'domestic' || (i.kind !== 'crypto' && id !== 'usdt' && normCat !== 'crypto');
+    if(!a&&(i.kind==='crypto'||i.kind==='domestic'||normCat)){
+      const sy=String(i.symbol||id),dom=isDom;
       const rawN=String(i.name||'').trim();
       const cleanN=cleanDisplayName(sy, rawN);
+      const defIcon = normCat === 'gold_coin' || normCat === 'metal' ? '✦' : normCat === 'energy' ? '⛽' : normCat === 'index' ? '◈' : normCat === 'other' ? '•' : dom ? '¤' : sy[0];
       a={
         id,
         name:String(dom?(i.name||sy):(cleanN||sy)).slice(0,80),
         en:String(cleanN||sy).slice(0,80),
         symbol:String(sy).slice(0,24),
-        cat:dom?(i.cat==='gold'?'gold':'currency'):'crypto',
-        icon:dom?(i.cat==='gold'?'✦':'¤'):sy[0],
+        cat:dom?normCat:'crypto',
+        icon:String(i.icon||defIcon).slice(0,12),
         color:'#7357ff'
       };
       assets.push(a);
       added++;
     }
     if(a){
-      if ((a.cat === 'currency' || a.cat === 'gold') && (i.currency === 'USDT' || i.kind === 'crypto')) continue;
-      if (a.cat === 'crypto') {
+      const assetCat = normalizeClientCategory(a.cat);
+      if (assetCat !== 'crypto' && a.id !== 'usdt' && (i.currency === 'USDT' || i.kind === 'crypto')) continue;
+      if (assetCat === 'crypto') {
         const sy = String(a.symbol || a.id || id);
         a.name = cleanDisplayName(sy, a.name);
         a.en = cleanDisplayName(sy, a.en);
+      } else if (i.cat) {
+        a.cat = normCat;
       }
       const existingTs = a.sourceTimestamp || a.updatedAt || 0;
-      if(a.cat==='crypto'&&a.id!=='usdt'&&(i.currency||'IRT')==='USDT'&&existingTs>itemTs&&itemTs>0)continue;
+      if(assetCat==='crypto'&&a.id!=='usdt'&&(i.currency||'IRT')==='USDT'&&existingTs>itemTs&&itemTs>0)continue;
       const nextChange = (Number.isFinite(i.change) && (i.change !== 0 || a.price !== i.price || !Number.isFinite(a.change)))
         ? i.change
         : (Number.isFinite(a.change) ? a.change : i.change);
       Object.assign(a,{
         price:i.price,
         change:nextChange,
-        currency:i.currency||'IRT',
+        currency:i.currency || a.currency || 'UNKNOWN',
+        displayUnit:i.displayUnit || a.displayUnit || null,
+        unitSize:i.unitSize || a.unitSize || null,
         updatedAt:itemTs,
         sourceTimestamp:Number(i.sourceTimestamp)>0?Number(i.sourceTimestamp):null,
         receivedAt:Number(i.receivedAt)>0?Number(i.receivedAt):null,
         checkedAt:Number(i.checkedAt)>0?Number(i.checkedAt):now,
         priceType:i.priceType||'quoted',
         method:i.method||null,
+        fallbackReason:i.fallbackReason||null,
+        lastValidTablooAt:Number(i.lastValidTablooAt)>0?Number(i.lastValidTablooAt):null,
+        lastSwitchAt:Number(i.lastSwitchAt)>0?Number(i.lastSwitchAt):null,
+        switchReason:i.switchReason||null,
         stale:!!i.stale,
         vol:i.volume||0,
         pair:i.pair,

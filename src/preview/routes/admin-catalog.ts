@@ -15,6 +15,8 @@ import {
   upsertAssetMapping,
   removeAssetMapping,
   bulkAssignAssetSource,
+  bulkSetAssetsPublic,
+  annotateSourcesWithPool,
   getCatalogSummary,
   syncTablooCatalogAndPrices,
   getImportStatusSummary,
@@ -24,6 +26,37 @@ import {
 } from '../../shared/catalog/service.js';
 import { getPreviewCatalogEnv } from '../services/catalog-store.ts';
 import type { PreviewContext } from '../types.ts';
+
+function buildLiveEngineStatus(ctx: PreviewContext) {
+  const feeds = ctx.cachedPrices?.feeds || {};
+  const tetherWs = ctx.tetherWsMonitor?.getStatus?.() || feeds.tetherWs || null;
+  const tetherFeed = feeds.tether || null;
+  const domesticFeed = feeds.domestic || null;
+  const cryptoFeed = feeds.crypto || null;
+  return {
+    tetherWs: tetherWs || {
+      mode: 'persistent_monitor',
+      state: 'idle',
+      connected: false,
+      lastPrice: null,
+      lastTickAt: null,
+      reconnectCount: 0,
+      effectiveSource: tetherFeed?.source || null,
+      usedFallback: Boolean(tetherFeed?.usedFallback),
+      fallbackReason: tetherFeed?.fallbackReason || null
+    },
+    tether: tetherFeed,
+    domestic: domesticFeed,
+    cryptoEngine: {
+      ok: Boolean(cryptoFeed?.ok),
+      source: cryptoFeed?.source || null,
+      count: Number(cryptoFeed?.count || 0),
+      checkedAt: Number(cryptoFeed?.checkedAt || 0),
+      error: cryptoFeed?.error || null,
+      independentFromTabloo: true
+    }
+  };
+}
 
 function sendError(res: express.Response, err: unknown) {
   if (err instanceof HttpError) {
@@ -39,7 +72,7 @@ export function registerAdminCatalogRoutes(app: express.Express, ctx: PreviewCon
     try {
       const env = await getPreviewCatalogEnv(ctx);
       const summary = await getCatalogSummary(env);
-      res.json({ ok: true, localPreview: true, ...summary });
+      res.json({ ok: true, localPreview: true, ...summary, liveStatus: buildLiveEngineStatus(ctx) });
     } catch (err) {
       sendError(res, err);
     }
@@ -59,7 +92,13 @@ export function registerAdminCatalogRoutes(app: express.Express, ctx: PreviewCon
     try {
       const env = await getPreviewCatalogEnv(ctx);
       const [sources, summary] = await Promise.all([listApiSources(env), getCatalogSummary(env)]);
-      res.json({ ok: true, sources, adapters: summary.adapters, summary });
+      res.json({
+        ok: true,
+        sources: annotateSourcesWithPool(sources),
+        adapters: summary.adapters,
+        summary,
+        liveStatus: buildLiveEngineStatus(ctx)
+      });
     } catch (err) {
       sendError(res, err);
     }
@@ -150,9 +189,28 @@ export function registerAdminCatalogRoutes(app: express.Express, ctx: PreviewCon
         search: String(req.query.search || ''),
         status: String(req.query.status || ''),
         needsReview: String(req.query.needsReview || ''),
+        isPublic: req.query.isPublic !== undefined ? String(req.query.isPublic) : undefined,
         limit: req.query.limit || 50,
         offset: req.query.offset || 0
       });
+      res.json(result);
+    } catch (err) {
+      sendError(res, err);
+    }
+  });
+
+  app.post('/api/admin/catalog/assets/bulk-visibility', async (req, res) => {
+    try {
+      const env = await getPreviewCatalogEnv(ctx);
+      const result = await bulkSetAssetsPublic(env, {
+        assetIds: req.body?.assetIds,
+        categoryId: req.body?.categoryId || null,
+        search: req.body?.search || '',
+        status: req.body?.status || '',
+        isPublic: Boolean(req.body?.isPublic)
+      });
+      ctx.lastFetchTime = 0;
+      if (ctx.cachedPrices) ctx.cachedPrices.checkedAt = 0;
       res.json(result);
     } catch (err) {
       sendError(res, err);

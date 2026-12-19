@@ -279,9 +279,12 @@ describe('Central API Source Security & CRUD', () => {
     const initial = await listApiSources(env);
     assert.equal(initial.length, DEFAULT_API_SOURCES.length);
     const ws = initial.find((s) => s.id === 'f_nobitex_ws');
-    assert.equal(ws.supported, false);
-    assert.equal(ws.isEnabled, false);
-    await assert.rejects(() => toggleApiSource(env, 'f_nobitex_ws'));
+    assert.equal(ws.supported, true);
+    assert.equal(ws.isEnabled, true);
+    const wsToggledOff = await toggleApiSource(env, 'f_nobitex_ws');
+    assert.equal(wsToggledOff.isEnabled, false);
+    const wsToggledOn = await toggleApiSource(env, 'f_nobitex_ws');
+    assert.equal(wsToggledOn.isEnabled, true);
 
     const created = await createApiSource(env, {
       id: 'f_custom_demo',

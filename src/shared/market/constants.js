@@ -222,14 +222,28 @@ export const PRIORITY_SPARK_CRYPTO_IDS = [
   'bch', 'arb', 'op', 'apt', 'inj', 'kas', 'tia', 'fet', 'xmr', 'usdc'
 ];
 
+export const ASSET_ID_RE = /^[a-z0-9_]{1,64}$/;
+
+export function isValidAssetId(id) {
+  return typeof id === 'string' && ASSET_ID_RE.test(id);
+}
+
 export const UNSUPPORTED_WS_STATUS_REASON =
-  'اتصال زنده WebSocket در معماری فعلی پیاده‌سازی نشده است (نرخ تتر از طریق REST دریافت می‌شود).';
+  'اتصال WebSocket فقط برای منبع رسمی تتر نوبیتکس (f_nobitex_ws) پشتیبانی می‌شود.';
+
+export function isSupportedWebSocketFeed(feed) {
+  if (!feed || typeof feed !== 'object') return false;
+  const id = String(feed.id || '').trim().toLowerCase();
+  const adapterKey = String(feed.adapterKey || feed.adapter_key || '').trim().toLowerCase();
+  return id === 'f_nobitex_ws' || adapterKey === 'nobitex_ws';
+}
 
 export function isWebSocketFeed(feed) {
   if (!feed || typeof feed !== 'object') return false;
+  if (isSupportedWebSocketFeed(feed)) return false;
   const url = String(feed.url || '').trim().toLowerCase();
   const type = String(feed.type || feed.protocol || '').trim().toLowerCase();
-  return feed.id === 'f_nobitex_ws' || type === 'websocket' || url.startsWith('wss://') || url.startsWith('ws://');
+  return type === 'websocket' || url.startsWith('wss://') || url.startsWith('ws://');
 }
 
 export const DEFAULT_SYSTEM_FEEDS = [
@@ -237,30 +251,38 @@ export const DEFAULT_SYSTEM_FEEDS = [
   { id: 'f_kucoin', name: 'KuCoin Tickers API', url: 'https://api.kucoin.com/api/v1/market/allTickers', type: 'crypto', status: 'active', pingMs: 48, reliability: '100%', priority: 2 },
   { id: 'f_okx', name: 'OKX Market Feed', url: 'https://www.okx.com/api/v5/market/tickers?instType=SPOT', type: 'crypto', status: 'active', pingMs: 62, reliability: '99.8%', priority: 3 },
   { id: 'f_gate', name: 'Gate.io Engine', url: 'https://api.gateio.ws/api/v4/spot/tickers', type: 'crypto', status: 'active', pingMs: 55, reliability: '100%', priority: 4 },
-  { id: 'f_nerkhara', name: 'NerkhAra Validated Feed', url: 'https://nerkhara.com/api/v1/latest.json', type: 'domestic', status: 'active', pingMs: 34, reliability: '99.9%', priority: 5 },
-  { id: 'f_bonbast', name: 'Bonbast Market Rate', url: 'https://www.bonbast.com', type: 'domestic', status: 'active', pingMs: 42, reliability: '99.7%', priority: 6 },
-  { id: 'f_nerkh', name: 'TGJU / IranMarket Rate', url: 'https://iran-market.github.io/data/latest-toman.json', type: 'domestic', status: 'active', pingMs: 38, reliability: '99.6%', priority: 7 },
-  { id: 'f_wallex', name: 'Wallex USDT/TMN Bridge', url: 'https://api.wallex.ir/v1/markets', type: 'tether', status: 'active', pingMs: 30, reliability: '100%', priority: 8 },
+  { id: 'f_tabloo', name: 'Tabloo Official TGJU Feed', url: 'https://raw.githubusercontent.com/hidevs/tabloo/main/data/latest-toman.json', type: 'tabloo', status: 'active', pingMs: 95, reliability: '99.5%', priority: 5 },
+  { id: 'f_nerkhara', name: 'NerkhAra Validated Feed', url: 'https://nerkhara.com/api/v1/latest.json', type: 'domestic', status: 'active', pingMs: 34, reliability: '99.9%', priority: 6 },
+  { id: 'f_bonbast', name: 'Bonbast Market Rate', url: 'https://www.bonbast.com', type: 'domestic', status: 'active', pingMs: 42, reliability: '99.7%', priority: 7 },
+  { id: 'f_nerkh', name: 'TGJU / IranMarket Rate', url: 'https://iran-market.github.io/data/latest-toman.json', type: 'domestic', status: 'active', pingMs: 38, reliability: '99.6%', priority: 8 },
   {
     id: 'f_nobitex_ws',
     name: 'Nobitex USDT/IRT WebSocket',
     url: 'wss://ws.nobitex.ir/connection/websocket',
-    type: 'websocket',
-    status: 'inactive',
+    type: 'tether',
+    status: 'active',
     pingMs: null,
-    reliability: 'غیرفعال',
+    reliability: 'زنده',
     priority: 9,
-    supported: false,
-    statusReason: UNSUPPORTED_WS_STATUS_REASON
-  }
+    supported: true,
+    adapterKey: 'nobitex_ws',
+    statusReason: null
+  },
+  { id: 'f_wallex', name: 'Wallex USDT/TMN Bridge', url: 'https://api.wallex.ir/v1/markets', type: 'tether', status: 'active', pingMs: 30, reliability: '100%', priority: 10 }
 ];
 
 function sanitizeFeedEntry(raw) {
   const next = { ...raw };
+  if (isSupportedWebSocketFeed(next)) {
+    next.type = next.type === 'websocket' ? 'tether' : (next.type || 'tether');
+    next.supported = true;
+    next.adapterKey = 'nobitex_ws';
+    next.status = next.status === 'inactive' ? 'inactive' : 'active';
+    next.statusReason = null;
+    if (!next.reliability || next.reliability === 'غیرفعال') next.reliability = 'زنده';
+    return next;
+  }
   if (isWebSocketFeed(next)) {
-    if (next.id === 'f_nobitex_ws') {
-      next.type = 'websocket';
-    }
     next.status = 'inactive';
     next.pingMs = null;
     next.reliability = 'غیرفعال';
@@ -293,16 +315,18 @@ export function normalizeSystemFeeds(list) {
 }
 
 export function formatFeed(f) {
-  const unsupported = isWebSocketFeed(f) || f?.supported === false;
+  const supportedWs = isSupportedWebSocketFeed(f);
+  const unsupported = !supportedWs && (isWebSocketFeed(f) || f?.supported === false);
   const status = unsupported ? 'inactive' : (f?.status === 'inactive' ? 'inactive' : 'active');
   return {
     ...f,
     status,
     pingMs: unsupported ? null : (f?.pingMs ?? null),
-    reliability: unsupported ? 'غیرفعال' : (f?.reliability || '100%'),
+    reliability: unsupported ? 'غیرفعال' : (f?.reliability || (supportedWs ? 'زنده' : '100%')),
     active: !unsupported && status === 'active',
     supported: !unsupported,
     statusReason: unsupported ? (f?.statusReason || UNSUPPORTED_WS_STATUS_REASON) : (f?.statusReason || null),
-    protocol: f?.type || 'api'
+    protocol: supportedWs ? 'wss' : (f?.type || 'api')
   };
 }
+

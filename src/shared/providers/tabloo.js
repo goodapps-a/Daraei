@@ -1,5 +1,6 @@
 // اتصال واقعی به Tabloo (hidevs/tabloo) با آینه جایگزین jsDelivr، زمان‌بندی ۳۰ دقیقه‌ای و حذف قطعی رمزارزها
 import { createFetchJson } from './http.js';
+import { IRAN_MARKET_MAP } from '../market/constants.js';
 
 export const TABLOO_SYNC_INTERVAL_SEC = 1800; // بروزرسانی واقعی Tabloo تقریباً هر ۳۰ دقیقه است
 export const TABLOO_PRIMARY_BASE_URL = 'https://raw.githubusercontent.com/hidevs/tabloo/main/data';
@@ -7,7 +8,64 @@ export const TABLOO_MIRROR_BASE_URL = 'https://cdn.jsdelivr.net/gh/hidevs/tabloo
 export const TABLOO_SOURCE_ID = 'f_tabloo';
 export const TABLOO_HISTORY_SOURCE_TAG = 'tabloo';
 
-const VALID_CURRENCIES = new Set(['IRT', 'IRR', 'USD', 'EUR', 'GBP', 'POINTS', 'AED', 'TRY', 'CNY', 'UNIT', 'PERCENT', 'OZ', 'GRAM', 'TON', 'BBL']);
+export const CANONICAL_TABLOO_TO_INTERNAL_ID = Object.freeze(
+  Object.fromEntries(
+    Object.entries(IRAN_MARKET_MAP)
+      .filter(([internalId]) => internalId !== 'usdt')
+      .map(([internalId, meta]) => [String(meta[0]).toUpperCase(), internalId])
+  )
+);
+
+export function makeTablooInternalId(externalSymbol) {
+  const upper = String(externalSymbol || '').trim().toUpperCase();
+  if (!upper) return '';
+  if (CANONICAL_TABLOO_TO_INTERNAL_ID[upper]) {
+    return CANONICAL_TABLOO_TO_INTERNAL_ID[upper];
+  }
+  const slug = upper.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+  return slug ? `tb_${slug}` : '';
+}
+
+const VALID_CURRENCIES = new Set(['IRT', 'IRR', 'USD', 'EUR', 'GBP', 'POINTS', 'AED', 'TRY', 'CNY', 'UNIT', 'PERCENT', 'OZ', 'GRAM', 'TON', 'BBL', 'JPY', 'CHF', 'CAD', 'AUD', 'SAR', 'QAR', 'KWD', 'OMR', 'BHD', 'IQD', 'AFN', 'RUB', 'INR', 'KRW', 'SEK', 'NOK', 'DKK', 'AZN', 'AMD', 'GEL', 'PKR', 'THB', 'MYR', 'SGD', 'HKD', 'BRL', 'MXN', 'ZAR', 'INDEX']);
+
+export function parseLocaleNumericString(val) {
+  if (val === null || val === undefined || val === '') return NaN;
+  if (typeof val === 'number') return Number.isFinite(val) ? val : NaN;
+  const cleaned = String(val)
+    .replace(/[۰-۹]/g, (d) => String(d.charCodeAt(0) - 1776))
+    .replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 1632))
+    .replace(/[,\s٬،]/g, '')
+    .trim();
+  if (!cleaned) return NaN;
+  const n = Number(cleaned);
+  return Number.isFinite(n) ? n : NaN;
+}
+
+export function sanitizeUnitForCurrency(currency, rawUnit) {
+  const cur = String(currency || '').trim().toUpperCase();
+  const unit = String(rawUnit || '').trim().toLowerCase() || 'unit';
+  const isTomanLabel = unit === 'toman' || unit === 'tmn' || unit === 'irt' || unit === 'تومان';
+  const isRialLabel = unit === 'rial' || unit === 'irr' || unit === 'rls' || unit === 'ریال';
+  if (cur && cur !== 'IRT' && isTomanLabel) {
+    if (cur === 'POINTS' || cur === 'INDEX') return 'points';
+    if (cur === 'PERCENT') return 'percent';
+    if (cur === 'USD') return 'usd';
+    if (cur === 'EUR') return 'eur';
+    if (cur === 'GBP') return 'gbp';
+    if (cur === 'IRR') return 'rial';
+    return 'unit';
+  }
+  if (cur && cur !== 'IRR' && isRialLabel) {
+    if (cur === 'IRT') return 'toman';
+    if (cur === 'POINTS' || cur === 'INDEX') return 'points';
+    if (cur === 'PERCENT') return 'percent';
+    if (cur === 'USD') return 'usd';
+    if (cur === 'EUR') return 'eur';
+    if (cur === 'GBP') return 'gbp';
+    return 'unit';
+  }
+  return unit;
+}
 
 // نمادهای رمزارزی که ممکن است در دسته‌های دیگر (مثل other) در Tabloo دیده شوند — نباید از Tabloo دریافت شوند
 export const EXCLUDED_TABLOO_CRYPTO_SYMBOLS = new Set([
@@ -27,16 +85,18 @@ export function isExcludedTablooCrypto(symbol, category = '') {
 
 export function normalizeAssetCurrencyAndUnit(raw = {}) {
   const rawCurrency = String(raw.currency || '').trim().toUpperCase();
-  const rawUnit = String(raw.unit || '').trim().toLowerCase() || 'unit';
-  const rawUnitSize = Number(raw.unit_size ?? raw.unitSize ?? 1);
+  const rawUnitSize = parseLocaleNumericString(raw.unit_size ?? raw.unitSize ?? 1);
   const unitSize = Number.isFinite(rawUnitSize) && rawUnitSize > 0 ? rawUnitSize : 1;
 
   // اگر ارز مبنا خالی یا نامعتبر باشد، هرگز قیمت را کورکورانه تبدیل نکن
   if (!rawCurrency) {
-    return { valid: false, currency: 'UNKNOWN', unit: rawUnit, unitSize, reason: 'missing_currency' };
+    return { valid: false, currency: 'UNKNOWN', unit: sanitizeUnitForCurrency('UNKNOWN', raw.unit), unitSize, reason: 'missing_currency' };
   }
-  const currency = VALID_CURRENCIES.has(rawCurrency) ? rawCurrency : rawCurrency;
-  return { valid: true, currency, unit: rawUnit, unitSize, reason: null };
+  if (!VALID_CURRENCIES.has(rawCurrency)) {
+    return { valid: false, currency: 'UNKNOWN', unit: sanitizeUnitForCurrency('UNKNOWN', raw.unit), unitSize, reason: `unknown_currency:${rawCurrency}` };
+  }
+  const unit = sanitizeUnitForCurrency(rawCurrency, raw.unit);
+  return { valid: true, currency: rawCurrency, unit, unitSize, reason: null };
 }
 
 export function parseTablooPriceRecord(item, { sourceFile = 'latest-toman.json', fallbackTs = 0, resolveAssetId = null } = {}) {
@@ -48,7 +108,7 @@ export function parseTablooPriceRecord(item, { sourceFile = 'latest-toman.json',
     return { valid: false, reason: 'excluded_crypto' };
   }
 
-  const price = Number(item.price);
+  const price = parseLocaleNumericString(item.price);
   if (!Number.isFinite(price) || price <= 0) {
     return { valid: false, reason: 'no_price' };
   }
@@ -97,7 +157,7 @@ export function parseTablooPriceRecord(item, { sourceFile = 'latest-toman.json',
   };
 }
 
-export function validateTablooOhlcCandle(raw, { defaultCurrency = 'IRT', defaultUnit = 'unit' } = {}) {
+export function validateTablooOhlcCandle(raw, { defaultCurrency = 'UNKNOWN', defaultUnit = 'unit' } = {}) {
   if (!raw || typeof raw !== 'object') return { valid: false, reason: 'invalid_row' };
 
   let ts = 0;
@@ -120,10 +180,10 @@ export function validateTablooOhlcCandle(raw, { defaultCurrency = 'IRT', default
   }
   const dayTs = Math.floor(ts / 86400) * 86400;
 
-  const close = Number(raw.close ?? raw.c ?? raw.price);
-  const open = Number(raw.open ?? raw.o ?? close);
-  const high = Number(raw.high ?? raw.h ?? Math.max(open, close));
-  const low = Number(raw.low ?? raw.l ?? Math.min(open, close));
+  const close = parseLocaleNumericString(raw.close ?? raw.c ?? raw.price);
+  const open = parseLocaleNumericString(raw.open ?? raw.o ?? close);
+  const high = parseLocaleNumericString(raw.high ?? raw.h ?? Math.max(open, close));
+  const low = parseLocaleNumericString(raw.low ?? raw.l ?? Math.min(open, close));
 
   if (!(close > 0) || !(open > 0) || !(high > 0) || !(low > 0)) {
     return { valid: false, reason: 'non_positive_ohlc' };
@@ -131,16 +191,18 @@ export function validateTablooOhlcCandle(raw, { defaultCurrency = 'IRT', default
   if (!Number.isFinite(open) || !Number.isFinite(high) || !Number.isFinite(low) || !Number.isFinite(close)) {
     return { valid: false, reason: 'non_finite_ohlc' };
   }
-  if (high + 1e-9 < Math.max(open, close) || low - 1e-9 > Math.min(open, close) || low > high) {
+  const ohlcTol = Math.max(1e-9, Math.max(open, high, low, close) * 1e-6);
+  if (high + ohlcTol < Math.max(open, close) || low - ohlcTol > Math.min(open, close) || low > high) {
     return { valid: false, reason: 'inconsistent_ohlc' };
   }
 
-  const volume = raw.volume !== null && raw.volume !== undefined && Number.isFinite(Number(raw.volume))
-    ? Number(raw.volume)
-    : null;
-  const ticks = raw.ticks !== null && raw.ticks !== undefined && Number.isFinite(Number(raw.ticks))
-    ? Math.max(0, Math.floor(Number(raw.ticks)))
-    : null;
+  const volumeRaw = raw.volume !== null && raw.volume !== undefined ? parseLocaleNumericString(raw.volume) : NaN;
+  const volume = Number.isFinite(volumeRaw) ? volumeRaw : null;
+  const ticksRaw = raw.ticks !== null && raw.ticks !== undefined ? parseLocaleNumericString(raw.ticks) : NaN;
+  const ticks = Number.isFinite(ticksRaw) ? Math.max(0, Math.floor(ticksRaw)) : null;
+
+  const cur = String(raw.currency || defaultCurrency || 'UNKNOWN').trim().toUpperCase();
+  const unit = sanitizeUnitForCurrency(cur, raw.unit || defaultUnit);
 
   return {
     valid: true,
@@ -152,8 +214,8 @@ export function validateTablooOhlcCandle(raw, { defaultCurrency = 'IRT', default
     closePrice: close,
     volume,
     ticks,
-    currency: String(defaultCurrency || 'IRT').toUpperCase(),
-    unit: String(defaultUnit || 'unit').toLowerCase(),
+    currency: cur,
+    unit,
     quality: Array.isArray(raw.quality) ? raw.quality.filter(Boolean).join(',') : String(raw.quality || ''),
     origin: String(raw.origin || 'TGJU'),
     dateJalali: String(raw.date_jalali || '')
@@ -305,11 +367,12 @@ export async function fetchTablooHistoryIndex(opts = {}) {
       excludedCrypto += 1;
       continue;
     }
+    const entryCur = String(item.currency || 'UNKNOWN').trim().toUpperCase();
     entries.push({
       symbol,
       category: cat,
-      currency: String(item.currency || 'IRT').toUpperCase(),
-      unit: String(item.unit || 'unit').toLowerCase(),
+      currency: VALID_CURRENCIES.has(entryCur) ? entryCur : 'UNKNOWN',
+      unit: sanitizeUnitForCurrency(entryCur, item.unit),
       records: Number(item.records || item.count || 0) || 0,
       firstDate: String(item.from || item.first_date || ''),
       lastDate: String(item.to || item.last_date || ''),
@@ -346,8 +409,8 @@ export async function fetchTablooSymbolHistory(symbol, opts = {}) {
   let duplicateInSource = 0;
   let pagesFetched = 0;
   let currentFile = startFile;
-  let metaCurrency = String(opts.defaultCurrency || 'IRT').toUpperCase();
-  let metaUnit = String(opts.defaultUnit || 'unit').toLowerCase();
+  let metaCurrency = String(opts.defaultCurrency || 'UNKNOWN').trim().toUpperCase();
+  let metaUnit = sanitizeUnitForCurrency(metaCurrency, opts.defaultUnit || 'unit');
   let metaSource = 'TGJU';
   let lastUrl = '';
 
@@ -367,11 +430,9 @@ export async function fetchTablooSymbolHistory(symbol, opts = {}) {
       throw new Error('نمادهای رمزارزی از Tabloo دریافت نمی‌شوند.');
     }
 
-    if (meta.currency || raw?.currency) metaCurrency = String(meta.currency || raw.currency).toUpperCase();
-    if (meta.unit || raw?.unit) metaUnit = String(meta.unit || raw.unit).toLowerCase();
-    if (metaCurrency !== 'IRT' && metaUnit === 'toman') {
-      metaUnit = metaCurrency === 'POINTS' ? 'points' : (metaCurrency === 'USD' ? 'usd' : 'unit');
-    }
+    if (meta.currency || raw?.currency) metaCurrency = String(meta.currency || raw.currency).trim().toUpperCase();
+    if (meta.unit || raw?.unit) metaUnit = sanitizeUnitForCurrency(metaCurrency, meta.unit || raw.unit);
+    else metaUnit = sanitizeUnitForCurrency(metaCurrency, metaUnit);
     if (meta.source || raw?.source) metaSource = String(meta.source || raw.source);
 
     const rows = Array.isArray(raw)

@@ -85,6 +85,7 @@ export interface PreviewContext {
   sparksCacheEpoch: number;
   isWarmingSparks: boolean;
   sparkBackfillCooldownUntil: Map<string, number>;
+  tetherWsMonitor?: any;
 
   // Intraday & archive history caches
   domesticIntradayTicks: Map<string, DomesticTickPoint[]>;

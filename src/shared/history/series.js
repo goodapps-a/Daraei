@@ -865,4 +865,109 @@ export function normalizeHistoryBundleMeta(bundle) {
   };
 }
 
+/**
+ * یکتاسازی نقاط سری زمانی بر اساس زمان (bucket_ts / day_ts) مستقل از نام API.
+ * منبع (`src`) فقط به‌عنوان متادیتای ممیزی حفظ می‌شود و نباید تاریخچه یک دارایی را دوپاره کند.
+ */
+export function dedupeHistoryByTimestamp(rawPoints, {
+  preferredSources = ['tabloo', 'nerkhara', 'bonbast', 'iran_market'],
+  bucketSec = 0,
+  minTs = 1262304000,
+  maxTs = Number.MAX_SAFE_INTEGER,
+  maxSourceSwitchJumpPct = 0.25
+} = {}) {
+  if (!Array.isArray(rawPoints) || !rawPoints.length) return [];
+  const prioMap = new Map();
+  preferredSources.forEach((s, idx) => prioMap.set(normalizeHistorySourceTag(s), idx));
+  const rankOf = (src) => {
+    const k = normalizeHistorySourceTag(src);
+    return prioMap.has(k) ? prioMap.get(k) : 999;
+  };
 
+  const byTs = new Map();
+  for (const pt of rawPoints) {
+    if (!pt) continue;
+    let ts = Array.isArray(pt) ? Number(pt[0]) : Number(pt.ts ?? pt.dayTs ?? pt.bucket_ts ?? pt.t);
+    if (!Number.isFinite(ts)) continue;
+    if (ts > 1e11) ts = Math.floor(ts / 1000);
+    ts = Math.floor(ts);
+    if (bucketSec > 0) ts = Math.floor(ts / bucketSec) * bucketSec;
+    if (ts < minTs || ts > maxTs) continue;
+    const price = preservePricePrecision(Array.isArray(pt) ? pt[1] : (pt.price ?? pt.closePrice ?? pt.close_price));
+    if (!(price > 0)) continue;
+    const src = normalizeHistorySourceTag(Array.isArray(pt) ? pt[2] : (pt.src ?? pt.source));
+    const prev = byTs.get(ts);
+    if (!prev || rankOf(src) < rankOf(prev.src)) {
+      byTs.set(ts, { ts, price, src });
+    }
+  }
+
+  const ordered = [...byTs.values()].sort((a, b) => a.ts - b.ts);
+  if (ordered.length < 3 || !(maxSourceSwitchJumpPct > 0)) {
+    return ordered.map((x) => (x.src ? [x.ts, x.price, x.src] : [x.ts, x.price]));
+  }
+
+  // گارد پرش مصنوعی در صورت تغییر منبع در یک تک‌نقطه وسط سری
+  const cleaned = [ordered[0]];
+  for (let i = 1; i < ordered.length - 1; i++) {
+    const prev = cleaned[cleaned.length - 1];
+    const cur = ordered[i];
+    const next = ordered[i + 1];
+    const switched = cur.src && prev.src && cur.src !== prev.src;
+    if (switched) {
+      const ref = (prev.price + next.price) / 2;
+      const diffNeighbors = Math.abs(next.price - prev.price) / Math.max(prev.price, next.price, 1e-12);
+      if (diffNeighbors <= 0.08 && ref > 0 && Math.abs(cur.price - ref) / ref > maxSourceSwitchJumpPct) {
+        continue;
+      }
+    }
+    cleaned.push(cur);
+  }
+  cleaned.push(ordered[ordered.length - 1]);
+  return cleaned.map((x) => (x.src ? [x.ts, x.price, x.src] : [x.ts, x.price]));
+}
+
+/**
+ * ادغام غیرمخرب تاریخچه روزانه قدیمی (`price_history_daily`) و تاریخچه خام کاتالوگ (`source_history_daily`)
+ * با کنترل هم‌واحدبودن ارز/مقیاس و اولویت منبع اصلی (Tabloo) بدون تولید ردیف تکراری.
+ */
+export function mergeUnifiedDailyHistory({
+  legacyDailyRows = [],
+  sourceDailyRows = [],
+  expectedCurrency = 'IRT',
+  preferredSources = ['tabloo', 'nerkhara', 'bonbast', 'iran_market'],
+  minTs = 1262304000,
+  maxTs = Number.MAX_SAFE_INTEGER
+} = {}) {
+  const targetCur = String(expectedCurrency || 'IRT').trim().toUpperCase();
+  const combined = [];
+
+  for (const r of (Array.isArray(legacyDailyRows) ? legacyDailyRows : [])) {
+    if (Array.isArray(r)) {
+      combined.push({ ts: r[0], price: r[1], src: r[2] || '' });
+    } else if (r && typeof r === 'object') {
+      combined.push({ ts: r.day_ts ?? r.dayTs ?? r.t, price: r.price ?? r.close_price, src: r.src ?? r.source ?? '' });
+    }
+  }
+
+  for (const r of (Array.isArray(sourceDailyRows) ? sourceDailyRows : [])) {
+    if (!r || typeof r !== 'object') continue;
+    const rowCur = String(r.currency || '').trim().toUpperCase();
+    // جلوگیری از اختلاط واحدهای ناسازگار (مثلاً USD یا POINTS با IRT)
+    if (targetCur && targetCur !== 'UNKNOWN' && rowCur && rowCur !== 'UNKNOWN' && rowCur !== targetCur) {
+      continue;
+    }
+    combined.push({
+      ts: r.day_ts ?? r.dayTs ?? r.t,
+      price: r.close_price ?? r.closePrice ?? r.price,
+      src: r.source ?? r.src ?? 'tabloo'
+    });
+  }
+
+  return dedupeHistoryByTimestamp(combined, {
+    preferredSources,
+    bucketSec: 86400,
+    minTs,
+    maxTs
+  });
+}

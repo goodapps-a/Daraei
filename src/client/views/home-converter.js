@@ -162,7 +162,7 @@ function convAssetData(id, iconOpts = {}) {
     id,
     name: meta ? (meta.sub || meta.label) : String(id).toUpperCase(),
     symbol: meta ? meta.unit : String(id).toUpperCase(),
-    cat: meta ? (meta.cat === 'currency' ? 'currency' : meta.cat === 'gold' ? 'gold' : 'crypto') : 'crypto',
+    cat: meta ? (meta.cat === 'currency' ? 'currency' : (meta.cat === 'gold' || meta.cat === 'gold_coin') ? 'gold_coin' : 'crypto') : 'crypto',
     icon: meta ? meta.unit : String(id).toUpperCase(),
     color: '#8a8f88'
   };

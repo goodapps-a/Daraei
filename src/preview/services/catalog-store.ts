@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { ensureCatalogSeeded } from '../../shared/catalog/service.js';
+import { formatFeed } from '../../shared/market/index.js';
 import type { PreviewContext } from '../types.ts';
 
 function createD1CompatibleWrapper(sqlite: DatabaseSync) {
@@ -111,11 +112,55 @@ export async function getPreviewCatalogEnv(ctx: PreviewContext) {
   const sqlite = new DatabaseSync(dbPath);
   applyLocalSchema(sqlite, rootDir);
   const d1 = createD1CompatibleWrapper(sqlite);
+  const legacyAdapter = {
+    getSystemFeeds: async () => ctx.systemFeeds.map((f) => formatFeed(f)),
+    saveSystemFeeds: async (_env: any, nextFeeds: any[]) => {
+      if (!Array.isArray(nextFeeds) || !nextFeeds.length) return ctx.systemFeeds;
+      const byId = new Map(nextFeeds.map((f) => [String(f.id), f]));
+      const merged = ctx.systemFeeds.map((existing) => {
+        const incoming = byId.get(String(existing.id));
+        if (!incoming) return existing;
+        byId.delete(String(existing.id));
+        return {
+          ...existing,
+          name: incoming.name || existing.name,
+          url: incoming.url || existing.url,
+          type: incoming.type || existing.type,
+          status: incoming.status || existing.status,
+          pingMs: incoming.pingMs !== undefined ? incoming.pingMs : existing.pingMs,
+          reliability: incoming.reliability || existing.reliability,
+          priority: Number(incoming.priority) || existing.priority,
+          supported: incoming.supported !== undefined ? Boolean(incoming.supported) : existing.supported,
+          statusReason: incoming.statusReason !== undefined ? incoming.statusReason : existing.statusReason
+        };
+      });
+      for (const extra of byId.values()) {
+        merged.push(formatFeed(extra) as any);
+      }
+      merged.sort((a, b) => (Number(a.priority) || 99) - (Number(b.priority) || 99));
+      merged.forEach((f, idx) => { f.priority = idx + 1; });
+      ctx.systemFeeds = merged as any;
+      ctx.lastFetchTime = 0;
+      if (ctx.cachedPrices) ctx.cachedPrices.checkedAt = 0;
+      // Sync persistent WS monitor if present
+      const wsFeed = ctx.systemFeeds.find((x) => x.id === 'f_nobitex_ws');
+      if (ctx.tetherWsMonitor) {
+        if (wsFeed && wsFeed.status === 'active') {
+          ctx.tetherWsMonitor.start?.();
+        } else {
+          ctx.tetherWsMonitor.stop?.();
+        }
+      }
+      return ctx.systemFeeds;
+    }
+  };
+
   const env: Record<string, any> = {
     ...(ctx.config?.env || process.env),
     DB: d1,
     __LOCAL_PREVIEW_CATALOG: true,
-    __LOCAL_CATALOG_DB_PATH: dbPath
+    __LOCAL_CATALOG_DB_PATH: dbPath,
+    __CATALOG_LEGACY_FEEDS_ADAPTER: legacyAdapter
   };
 
   await ensureCatalogSeeded(env);

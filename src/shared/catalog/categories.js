@@ -14,6 +14,16 @@ export const MALET_CATEGORIES = [
 export const MALET_CATEGORY_IDS = new Set(MALET_CATEGORIES.map((c) => c.id));
 export const MALET_CATEGORY_MAP = Object.fromEntries(MALET_CATEGORIES.map((c) => [c.id, c]));
 
+export function normalizeCategoryFilter(cat) {
+  const c = String(cat || '').trim().toLowerCase();
+  if (!c || c === 'all') return 'all';
+  if (c === 'gold' || c === 'coin' || c === 'gold_coin') return 'gold_coin';
+  if (c === 'global') return 'index';
+  if (c === 'precious_metal') return 'metal';
+  if (MALET_CATEGORY_IDS.has(c)) return c;
+  return 'all';
+}
+
 export const ASSET_STATUSES = new Set([
   'active',
   'inactive',

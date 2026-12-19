@@ -48,9 +48,15 @@ function scheduleNextAccountPoll(delayMs=null){
   return waitMs;
 }
 function normalizeFeaturedForSig(d){
-  const raw=Array.isArray(d?.featured)?[...new Set(d.featured.filter(id=>typeof id==='string'&&/^[a-z0-9]{1,20}$/.test(id)))].slice(0,24):[];
+  const raw=Array.isArray(d?.featured)?[...new Set(d.featured.filter(id=>typeof id==='string'&&/^[a-z0-9_]{1,64}$/.test(id)))].slice(0,24):[];
   if(!raw.length)return DEFAULT_FEATURED.join(',');
   return raw.join(',');
+}
+function normalizeSyncFilter(f){
+  const k=String(f||'').trim().toLowerCase();
+  if(k==='gold')return 'gold_coin';
+  if(k==='global')return 'index';
+  return ['all','currency','crypto','gold_coin','metal','energy','index','other','watch'].includes(k)?k:'all';
 }
 function dataSig(d){
   if(!d)return '';
@@ -67,17 +73,17 @@ function dataSig(d){
   const st=(d.settings&&typeof d.settings==='object')?d.settings:d;
   const pUnit=PORTFOLIO_UNIT_IDS.includes(st.portfolioUnit)?st.portfolioUnit:'toman';
   const hView=st.homeView==='list'?'list':'grid';
-  const sg=`${st.theme==='dark'?'dark':'light'}:${st.unit==='rial'?'rial':'toman'}:${pUnit}:${hView}:${st.privacy?1:0}:${['all','currency','gold','crypto','global','watch'].includes(st.filter)?st.filter:'all'}`;
+  const sg=`${st.theme==='dark'?'dark':'light'}:${st.unit==='rial'?'rial':'toman'}:${pUnit}:${hView}:${st.privacy?1:0}:${normalizeSyncFilter(st.filter)}`;
   return `${h}#${w}#${f}#${a}#${sg}`;
 }
 function hasMeaningfulData(d){
   if(!d)return false;
   const hasHoldings=Array.isArray(d.holdings)&&d.holdings.length>0;
   const defFeat=DEFAULT_FEATURED.join(',');
-  const watchArr=Array.isArray(d.watch)?[...new Set(d.watch.filter(id=>typeof id==='string'&&/^[a-z0-9]{1,20}$/.test(id)))]:[];
+  const watchArr=Array.isArray(d.watch)?[...new Set(d.watch.filter(id=>typeof id==='string'&&/^[a-z0-9_]{1,64}$/.test(id)))]:[];
   const hasWatch=watchArr.length>0&&watchArr.join(',')!==defFeat;
   const hasAlerts=Array.isArray(d.alerts)&&d.alerts.length>0;
-  const featArr=Array.isArray(d.featured)?[...new Set(d.featured.filter(id=>typeof id==='string'&&/^[a-z0-9]{1,20}$/.test(id)))]:[];
+  const featArr=Array.isArray(d.featured)?[...new Set(d.featured.filter(id=>typeof id==='string'&&/^[a-z0-9_]{1,64}$/.test(id)))]:[];
   const hasCustomFeatured=(d.featuredCustomized===true&&featArr.length>0)||(featArr.length>0&&featArr.join(',')!==defFeat);
   const st=(d.settings&&typeof d.settings==='object')?d.settings:d;
   const hasNonDefaultSettings=Boolean(st&&(st.theme==='dark'||st.unit==='rial'||st.privacy===true||st.homeView==='list'||(st.filter&&st.filter!=='all')||(st.portfolioUnit&&st.portfolioUnit!=='toman')));
@@ -110,7 +116,7 @@ function applyLocalDataToState(localData){
   state.holdings=Array.isArray(localData.holdings)?localData.holdings.map(h=>({...h})):[];
   state.watch=Array.isArray(localData.watch)?[...new Set(localData.watch)]:[];
   state.alerts=Array.isArray(localData.alerts)?localData.alerts.map(a=>({...a})):[];
-  const featArr=Array.isArray(localData.featured)?[...new Set(localData.featured.filter(id=>typeof id==='string'&&/^[a-z0-9]{1,20}$/.test(id)))].slice(0,24):[];
+  const featArr=Array.isArray(localData.featured)?[...new Set(localData.featured.filter(id=>typeof id==='string'&&/^[a-z0-9_]{1,64}$/.test(id)))].slice(0,24):[];
   if(featArr.length){
     state.featured=featArr;
     state.featuredCustomized=localData.featuredCustomized===true||featArr.join(',')!==DEFAULT_FEATURED.join(',');
@@ -121,7 +127,7 @@ function applyLocalDataToState(localData){
   if(PORTFOLIO_UNIT_IDS.includes(ls.portfolioUnit))state.portfolioUnit=ls.portfolioUnit;
   if(ls.homeView==='list'||ls.homeView==='grid')state.homeView=ls.homeView;
   if(ls.privacy!==undefined)state.privacy=!!ls.privacy;
-  if(['all','currency','gold','crypto','global','watch'].includes(ls.filter))state.filter=ls.filter;
+  if(ls.filter!==undefined)state.filter=normalizeSyncFilter(ls.filter);
   sanitizeState();
 }
 function mergeAccountData(serverData,localData){
@@ -155,7 +161,7 @@ function mergeAccountData(serverData,localData){
 
   const mergedWatch=[...new Set([...(Array.isArray(srv.watch)?srv.watch:[]),...(Array.isArray(loc.watch)?loc.watch:[])])].slice(0,50);
 
-  const okId=id=>typeof id==='string'&&/^[a-z0-9]{1,20}$/.test(id);
+  const okId=id=>typeof id==='string'&&/^[a-z0-9_]{1,64}$/.test(id);
   const srvFeat=(Array.isArray(srv.featured)?srv.featured:[]).filter(okId);
   const locFeat=(Array.isArray(loc.featured)?loc.featured:[]).filter(okId);
   const defStr=DEFAULT_FEATURED.join(',');
@@ -197,7 +203,7 @@ function mergeAccountData(serverData,localData){
     portfolioUnit:(PORTFOLIO_UNIT_IDS.includes(ls.portfolioUnit)&&ls.portfolioUnit!=='toman')?ls.portfolioUnit:(PORTFOLIO_UNIT_IDS.includes(ss.portfolioUnit)?ss.portfolioUnit:'toman'),
     homeView:(ls.homeView==='list'||ss.homeView==='list')?'list':'grid',
     privacy:Boolean(ls.privacy||ss.privacy),
-    filter:(['all','currency','gold','crypto','global','watch'].includes(ls.filter)&&ls.filter!=='all')?ls.filter:(['all','currency','gold','crypto','global','watch'].includes(ss.filter)?ss.filter:'all')
+    filter:(normalizeSyncFilter(ls.filter)!=='all')?normalizeSyncFilter(ls.filter):normalizeSyncFilter(ss.filter)
   };
   return {
     holdings:mergedHoldings.slice(0,500),
@@ -506,7 +512,7 @@ async function pollRemote(){
   }
 }
 function mergeTriggered(list){if(!Array.isArray(list))return;let ch=false;for(const a of state.alerts){const r=list.find(x=>x.id===a.id);if(r&&((r.triggeredAt||null)!==a.triggeredAt||(r.attempts||0)!==(a.attempts||0))){a.triggeredAt=r.triggeredAt||a.triggeredAt||null;a.attempts=r.attempts||0;ch=true}}if(ch){applying=true;saveLocalOnly();applying=false;renderAlertsPreview()}}
-function applyRemote(d,rev){applying=true;if(rev!==undefined&&rev!==null&&Number.isFinite(Number(rev))){remoteRevision=Number(rev);state.remoteRevision=remoteRevision}state.holdings=Array.isArray(d?.holdings)?d.holdings:[];state.watch=Array.isArray(d?.watch)?d.watch:[];const remoteFeat=Array.isArray(d?.featured)?d.featured.filter(id=>typeof id==='string'&&/^[a-z0-9]{1,20}$/.test(id)):[];if(remoteFeat.length){state.featured=remoteFeat;state.featuredCustomized=true;}else{state.featured=DEFAULT_FEATURED.slice();state.featuredCustomized=false;}state.alerts=Array.isArray(d?.alerts)?d.alerts:[];if(d&&d.settings&&typeof d.settings==='object'){const s=d.settings;state.theme=s.theme==='dark'?'dark':'light';state.unit=s.unit==='rial'?'rial':'toman';if(PORTFOLIO_UNIT_IDS.includes(s.portfolioUnit))state.portfolioUnit=s.portfolioUnit;if(s.homeView==='list'||s.homeView==='grid')state.homeView=s.homeView;state.privacy=!!s.privacy;state.filter=['all','currency','gold','crypto','global','watch'].includes(s.filter)?s.filter:'all';}sanitizeState();syncDirty=false;syncBlocked=false;syncConflict=false;needsAfterLoginRetry=false;syncRetryAttempt=0;state.dirty=false;state.pendingGuestCleanup=false;state.remoteRevision=remoteRevision;state.syncedSig=dataSig(state);saveLocalOnly();applying=false;lastPollAt=Date.now();scheduleNextAccountPoll(ACCOUNT_POLL_INTERVAL_MS);renderAll()}
+function applyRemote(d,rev){applying=true;if(rev!==undefined&&rev!==null&&Number.isFinite(Number(rev))){remoteRevision=Number(rev);state.remoteRevision=remoteRevision}state.holdings=Array.isArray(d?.holdings)?d.holdings:[];state.watch=Array.isArray(d?.watch)?d.watch:[];const remoteFeat=Array.isArray(d?.featured)?d.featured.filter(id=>typeof id==='string'&&/^[a-z0-9_]{1,64}$/.test(id)):[];if(remoteFeat.length){state.featured=remoteFeat;state.featuredCustomized=true;}else{state.featured=DEFAULT_FEATURED.slice();state.featuredCustomized=false;}state.alerts=Array.isArray(d?.alerts)?d.alerts:[];if(d&&d.settings&&typeof d.settings==='object'){const s=d.settings;state.theme=s.theme==='dark'?'dark':'light';state.unit=s.unit==='rial'?'rial':'toman';if(PORTFOLIO_UNIT_IDS.includes(s.portfolioUnit))state.portfolioUnit=s.portfolioUnit;if(s.homeView==='list'||s.homeView==='grid')state.homeView=s.homeView;state.privacy=!!s.privacy;state.filter=normalizeSyncFilter(s.filter);}sanitizeState();syncDirty=false;syncBlocked=false;syncConflict=false;needsAfterLoginRetry=false;syncRetryAttempt=0;state.dirty=false;state.pendingGuestCleanup=false;state.remoteRevision=remoteRevision;state.syncedSig=dataSig(state);saveLocalOnly();applying=false;lastPollAt=Date.now();scheduleNextAccountPoll(ACCOUNT_POLL_INTERVAL_MS);renderAll()}
 async function afterLogin(){
   if(!state.user?.remote)return;
   const emailLower=String(state.user.email||'').toLowerCase();

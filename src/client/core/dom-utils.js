@@ -167,7 +167,11 @@ function getAssetSortPriority(a) {
   if (id === 'toman') return -2;
   if (id === 'rial') return -1;
   if (a.cat === 'currency') return 100;
-  if (a.cat === 'gold') return 200;
+  if (a.cat === 'gold_coin' || a.cat === 'gold') return 200;
+  if (a.cat === 'metal') return 300;
+  if (a.cat === 'energy') return 400;
+  if (a.cat === 'index' || a.cat === 'global') return 500;
+  if (a.cat === 'other') return 600;
   return 1000;
 }
 
@@ -185,21 +189,21 @@ function sortAssetsStandard(arr) {
 
 const seed=[
 {id:'usd',name:'دلار آمریکا',en:'US Dollar',symbol:'USD',cat:'currency',icon:'$',price:59800,change:-0.42,color:'#55a8e8',source:'نمونه'},
-{id:'usdt',name:'تتر',symbol:'USDT',cat:'crypto',icon:'₮',price:60100,change:.06,color:'#26a17b',cg:'tether'},
-{id:'gold18',name:'طلای ۱۸ عیار',symbol:'۱۸ عیار',cat:'gold',icon:'✦',price:4250000,change:.72,color:'#e2a92d'},
+{id:'usdt',name:'تتر',symbol:'USDT',cat:'currency',icon:'₮',price:60100,change:.06,color:'#26a17b',cg:'tether'},
+{id:'gold18',name:'طلای ۱۸ عیار',symbol:'۱۸ عیار',cat:'gold_coin',icon:'✦',price:4250000,change:.72,color:'#e2a92d'},
 {id:'btc',name:'بیت‌کوین',symbol:'BTC',cat:'crypto',icon:'₿',price:4210000000,change:2.8,color:'#f7931a',cg:'bitcoin'},
 {id:'eur',name:'یورو',en:'Euro',symbol:'EUR',cat:'currency',icon:'€',price:67200,change:.31,color:'#7357ff',source:'نمونه'},
 {id:'gbp',name:'پوند انگلیس',symbol:'GBP',cat:'currency',icon:'£',price:78600,change:.18,color:'#d16d9e',source:'نمونه'},
 {id:'try',name:'لیر ترکیه',symbol:'TRY',cat:'currency',icon:'₺',price:1450,change:-.65,color:'#ef6464',source:'نمونه'},
 {id:'cad',name:'دلار کانادا',symbol:'CAD',cat:'currency',icon:'C$',price:192150,change:.15,color:'#e8505b'},
-{id:'coin',name:'سکه امامی',symbol:'سکه',cat:'gold',icon:'◉',price:51200000,change:-.34,color:'#d98e29'},
-{id:'halfcoin',name:'نیم‌سکه',symbol:'نیم',cat:'gold',icon:'◐',price:27300000,change:.22,color:'#e5b83e'},
-{id:'gram',name:'طلای آب‌شده',symbol:'مثقال',cat:'gold',icon:'✦',price:18400000,change:-.21,color:'#bb8b24'},
-{id:'gold24',name:'طلای ۲۴ عیار',symbol:'۲۴ عیار',cat:'gold',icon:'✧',price:5665000,change:.68,color:'#d8a329'},
+{id:'coin',name:'سکه امامی',symbol:'سکه',cat:'gold_coin',icon:'◉',price:51200000,change:-.34,color:'#d98e29'},
+{id:'halfcoin',name:'نیم‌سکه',symbol:'نیم',cat:'gold_coin',icon:'◐',price:27300000,change:.22,color:'#e5b83e'},
+{id:'gram',name:'طلای آب‌شده',symbol:'مثقال',cat:'gold_coin',icon:'✦',price:18400000,change:-.21,color:'#bb8b24'},
+{id:'gold24',name:'طلای ۲۴ عیار',symbol:'۲۴ عیار',cat:'gold_coin',icon:'✧',price:5665000,change:.68,color:'#d8a329'},
 {id:'aed',name:'درهم امارات',symbol:'AED',cat:'currency',icon:'د.إ',price:16300,change:.12,color:'#20a77a',source:'نمونه'},
 {id:'eth',name:'اتریوم',symbol:'ETH',cat:'crypto',icon:'◆',price:225000000,change:1.32,color:'#627eea',cg:'ethereum'},
 {id:'sol',name:'سولانا',symbol:'SOL',cat:'crypto',icon:'S',price:8200000,change:4.1,color:'#8d68ff',cg:'solana'},
 {id:'bnb',name:'بایننس کوین',symbol:'BNB',cat:'crypto',icon:'◆',price:38500000,change:-1.1,color:'#f3ba2f',cg:'binancecoin'},
 {id:'xrp',name:'ریپل',symbol:'XRP',cat:'crypto',icon:'✕',price:33000,change:-.8,color:'#5a6b80',cg:'ripple'},
-{id:'sp500',name:'شاخص S&P 500',symbol:'SPX',cat:'global',icon:'SPX',price:5800,change:.28,color:'#398a65'}
+{id:'sp500',name:'شاخص S&P 500',symbol:'SPX',cat:'index',icon:'SPX',price:5800,change:.28,color:'#398a65'}
 ];

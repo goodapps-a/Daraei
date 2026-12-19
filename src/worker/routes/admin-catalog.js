@@ -14,14 +14,50 @@ import {
   upsertAssetMapping,
   removeAssetMapping,
   bulkAssignAssetSource,
+  bulkSetAssetsPublic,
+  annotateSourcesWithPool,
   getCatalogSummary,
   syncTablooCatalogAndPrices,
   getImportStatusSummary,
   startOrResumeTablooImport,
   pauseTablooImport,
   retryFailedTablooImport
-} from '../services/catalog.js';
-import { invalidatePricesCacheForFeeds } from '../market/snapshots.js';
+} from '../../shared/catalog/service.js';
+import { invalidatePricesCacheForFeeds, getPrices } from '../market/snapshots.js';
+
+async function buildWorkerLiveStatus(env) {
+  try {
+    const snap = await getPrices(env, { skipKvRead: true });
+    const feeds = snap?.feeds || {};
+    const tether = feeds.tether || null;
+    const crypto = feeds.crypto || null;
+    return {
+      tetherWs: {
+        mode: 'snapshot_ws',
+        state: tether?.source === 'nobitex_ws' ? 'snapshot_ok' : (tether?.usedFallback ? 'fallback' : 'idle'),
+        connected: tether?.source === 'nobitex_ws' && Boolean(tether?.ok),
+        lastPrice: snap?.items?.usdt?.price || null,
+        lastTickAt: snap?.items?.usdt?.sourceTimestamp || snap?.items?.usdt?.t || null,
+        effectiveSource: tether?.source || null,
+        usedFallback: Boolean(tether?.usedFallback),
+        fallbackReason: tether?.fallbackReason || null,
+        transport: tether?.transport || null
+      },
+      tether,
+      domestic: feeds.domestic || null,
+      cryptoEngine: {
+        ok: Boolean(crypto?.ok),
+        source: crypto?.source || null,
+        count: Number(crypto?.count || 0),
+        checkedAt: Number(crypto?.checkedAt || 0),
+        error: crypto?.error || null,
+        independentFromTabloo: true
+      }
+    };
+  } catch {
+    return null;
+  }
+}
 
 export async function handleAdminCatalogRoute(req, env, url, ctx) {
   const p = url.pathname;
@@ -41,8 +77,8 @@ export async function handleAdminCatalogRoute(req, env, url, ctx) {
 
   // ---- خلاصه کاتالوگ و دسته‌ها ----
   if (p === '/api/admin/catalog/summary' && m === 'GET') {
-    const summary = await getCatalogSummary(env);
-    return json({ ok: true, ...summary });
+    const [summary, liveStatus] = await Promise.all([getCatalogSummary(env), buildWorkerLiveStatus(env)]);
+    return json({ ok: true, ...summary, liveStatus });
   }
 
   if (p === '/api/admin/categories' && m === 'GET') {
@@ -52,8 +88,12 @@ export async function handleAdminCatalogRoute(req, env, url, ctx) {
 
   // ---- مدیریت مرکزی منابع API ----
   if (p === '/api/admin/sources' && m === 'GET') {
-    const [sources, summary] = await Promise.all([listApiSources(env), getCatalogSummary(env)]);
-    return json({ ok: true, sources, adapters: summary.adapters, summary });
+    const [sources, summary, liveStatus] = await Promise.all([
+      listApiSources(env),
+      getCatalogSummary(env),
+      buildWorkerLiveStatus(env)
+    ]);
+    return json({ ok: true, sources: annotateSourcesWithPool(sources), adapters: summary.adapters, summary, liveStatus });
   }
 
   if (p === '/api/admin/sources' && m === 'POST') {
@@ -116,9 +156,23 @@ export async function handleAdminCatalogRoute(req, env, url, ctx) {
       search: url.searchParams.get('search') || '',
       status: url.searchParams.get('status') || '',
       needsReview: url.searchParams.get('needsReview') || '',
+      isPublic: url.searchParams.has('isPublic') ? url.searchParams.get('isPublic') : undefined,
       limit: url.searchParams.get('limit') || 50,
       offset: url.searchParams.get('offset') || 0
     });
+    return json(result);
+  }
+
+  if (p === '/api/admin/catalog/assets/bulk-visibility' && m === 'POST') {
+    const body = await readJson(req);
+    const result = await bulkSetAssetsPublic(env, {
+      assetIds: body.assetIds,
+      categoryId: body.categoryId || null,
+      search: body.search || '',
+      status: body.status || '',
+      isPublic: Boolean(body.isPublic)
+    });
+    await invalidatePricesCacheForFeeds(env, ctx);
     return json(result);
   }
 

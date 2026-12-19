@@ -554,33 +554,31 @@ test('preview-modules: admin claim, RBAC, user auth/data revision conflicts, fee
     });
     assert.equal(delFeed.status, 200);
 
-    // Stage 5: f_nobitex_ws & WebSocket guardrails in Preview
+    // Stage 5: f_nobitex_ws is supported domestic USDT WebSocket in Preview (toggleable), arbitrary wss:// blocked
     const feedsList = await request('/api/admin/feeds', { headers: { cookie: adminCookie } });
     assert.equal(feedsList.status, 200);
     const wsFeed = (feedsList.json?.feeds || []).find((f: any) => f.id === 'f_nobitex_ws');
     assert.ok(wsFeed, 'f_nobitex_ws must exist in admin feeds');
-    assert.equal(wsFeed.active, false);
-    assert.equal(wsFeed.status, 'inactive');
-    assert.equal(wsFeed.supported, false);
-    assert.equal(wsFeed.pingMs, null);
-    assert.equal(wsFeed.protocol, 'websocket');
+    assert.equal(wsFeed.active, true);
+    assert.equal(wsFeed.status, 'active');
+    assert.equal(wsFeed.supported, true);
+    assert.equal(wsFeed.protocol, 'wss');
 
-    const wsTest = await request('/api/admin/feeds/f_nobitex_ws/test', {
+    const wsToggleOff = await request('/api/admin/feeds/f_nobitex_ws/toggle', {
       method: 'POST',
       headers: { cookie: adminCookie },
       body: {}
     });
-    assert.equal(wsTest.status, 200);
-    assert.equal(wsTest.json?.ok, false);
-    assert.equal(wsTest.json?.unsupported, true);
-    assert.equal(wsTest.json?.pingMs, null);
+    assert.equal(wsToggleOff.status, 200);
+    assert.equal((wsToggleOff.json?.feeds || []).find((f: any) => f.id === 'f_nobitex_ws')?.active, false);
 
-    const wsToggle = await request('/api/admin/feeds/f_nobitex_ws/toggle', {
+    const wsToggleOn = await request('/api/admin/feeds/f_nobitex_ws/toggle', {
       method: 'POST',
       headers: { cookie: adminCookie },
       body: {}
     });
-    assert.equal(wsToggle.status, 400);
+    assert.equal(wsToggleOn.status, 200);
+    assert.equal((wsToggleOn.json?.feeds || []).find((f: any) => f.id === 'f_nobitex_ws')?.active, true);
 
     const addWsFeed = await request('/api/admin/feeds/add', {
       method: 'POST',

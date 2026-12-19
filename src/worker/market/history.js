@@ -1638,7 +1638,7 @@ export async function buildAndPersistServerHistoryBundle(env, pricesSnap, nowSec
 export async function history(env, url, ctx = null) {
   const id = url.searchParams.get('id') || '';
   const range = url.searchParams.get('range') || '1D';
-  if (!/^[a-z0-9]{1,20}$/.test(id) || !Object.hasOwn(RANGES, range)) {
+  if (!/^[a-z0-9_]{1,64}$/.test(id) || !Object.hasOwn(RANGES, range)) {
     throw new HttpError(400, 'پارامتر نامعتبر است.');
   }
 

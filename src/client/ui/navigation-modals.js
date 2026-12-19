@@ -915,7 +915,7 @@ grid.addEventListener('contextmenu',e=>{if(pend||fd)e.preventDefault()});
 grid.addEventListener('click',e=>{if(suppress){e.preventDefault();e.stopPropagation()}},true);
 addEventListener('blur',()=>{if(fd)end(false);cancelPend()})}
 function toggleWatch(id){
-  if(typeof id!=='string'||!/^[a-z0-9]{1,20}$/.test(id))return;
+  if(typeof id!=='string'||!/^[a-z0-9_]{1,64}$/.test(id))return;
   const MAX=24;
   const cur=Array.isArray(state.featured)?[...new Set(state.featured)]:DEFAULT_FEATURED.slice();
   const exists=cur.includes(id);

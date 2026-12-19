@@ -7,8 +7,10 @@ import {
   UNSUPPORTED_WS_STATUS_REASON,
   formatFeed,
   isTehranMarketOpen,
-  isWebSocketFeed
+  isWebSocketFeed,
+  isSupportedWebSocketFeed
 } from '../../shared/market/index.js';
+import { fetchNobitexWsSnapshot } from '../../shared/providers/nobitex-ws.js';
 import {
   cleanEmail,
   isEmail,
@@ -223,6 +225,20 @@ export function registerAdminRoutes(app: express.Express, ctx: PreviewContext) {
   app.post('/api/admin/feeds/:id/test', async (req, res) => {
     const f = ctx.systemFeeds.find((x) => x.id === req.params.id);
     if (!f) return res.status(404).json({ error: 'فید یافت نشد.' });
+    if (isSupportedWebSocketFeed(f)) {
+      const wsStart = performance.now();
+      const wsRes = await fetchNobitexWsSnapshot({ url: f.url || undefined, timeoutMs: 4500 });
+      const wsPing = Math.max(1, Math.round(performance.now() - wsStart));
+      if (wsRes.ok) f.pingMs = wsPing;
+      return res.json({
+        ok: Boolean(wsRes.ok),
+        protocol: 'wss',
+        pingMs: wsPing,
+        timerLimited: false,
+        httpStatus: wsRes.ok ? 101 : 0,
+        ...(wsRes.ok ? { sample: { price: wsRes.price, currency: 'IRT', channel: wsRes.channel } } : { error: wsRes.error })
+      });
+    }
     if (isWebSocketFeed(f)) {
       f.status = 'inactive';
       f.pingMs = null;

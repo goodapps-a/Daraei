@@ -1,5 +1,6 @@
 // Shared Wallex UDF history parser and fetcher (runtime-independent)
 import { validateHistoryPoints, resampleHistoryPointsForRange } from '../history/series.js';
+import { preservePricePrecision } from '../market/pricing.js';
 import { createFetchJson } from './http.js';
 
 export const WALLEX_HISTORY_CONFIG = {
@@ -31,7 +32,7 @@ export function parseWallexUdfHistory(payload, { range, nowSec = Math.floor(Date
     const c = Number(payload.c[i]);
     if (Number.isFinite(ts) && c > 0) {
       const bTs = Math.floor(ts / nativeStep) * nativeStep;
-      raw.push([bTs, Math.round(c)]);
+      raw.push([bTs, preservePricePrecision(c)]);
     }
   }
   const deduped = [];

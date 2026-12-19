@@ -12,7 +12,8 @@ async function renderAdmin() {
   const getFeedStatusMeta = (f) => {
     const url = String(f?.url || '').trim().toLowerCase();
     const proto = String(f?.protocol || f?.type || '').trim().toLowerCase();
-    const unsupported = f?.supported === false || f?.id === 'f_nobitex_ws' || proto === 'websocket' || url.startsWith('wss://') || url.startsWith('ws://');
+    const supportedWs = f?.id === 'f_nobitex_ws' || f?.adapterKey === 'nobitex_ws';
+    const unsupported = !supportedWs && (f?.supported === false || proto === 'websocket' || url.startsWith('wss://') || url.startsWith('ws://'));
     const isActive = !unsupported && (f?.active === true || f?.status === 'active');
     if (unsupported) {
       return {
@@ -36,8 +37,8 @@ async function renderAdmin() {
       unsupported: false,
       isActive: true,
       pillClass: 'active',
-      label: 'آنلاین و فعال',
-      shortLabel: 'آنلاین'
+      label: supportedWs ? 'WebSocket نوبیتکس فعال' : 'آنلاین و فعال',
+      shortLabel: supportedWs ? 'WS فعال' : 'آنلاین'
     };
   };
 
@@ -250,7 +251,7 @@ async function renderAdmin() {
     } catch {}
 
   } else if (activeAdminTab === 'api_feeds') {
-    container.innerHTML = '<div class="muted" style="padding:20px;text-align:center">در حال بارگذاری مدیریت منابع قیمت، APIها و کاتالوگ دارایی‌ها…</div>';
+    container.innerHTML = '<div class="muted" style="padding:20px;text-align:center">در حال بارگذاری مدیریت دارایی‌ها، نمایش عمومی و منابع قیمت…</div>';
     try {
       const formatFeedPing = (f) => {
         const ms = f?.lastPingMs ?? f?.pingMs;
@@ -269,21 +270,62 @@ async function renderAdmin() {
       };
       const formatAssetPriceBadge = (a) => {
         if (a.priceStatus !== 'priced' || !(Number(a.latestPrice) > 0)) return '<span class="cat-stat-chip">بدون قیمت</span>';
-        const cur = a.baseCurrency || 'IRT';
-        const curLabel = cur === 'IRT' ? 'تومان' : (cur === 'POINTS' ? 'واحد' : cur);
+        const cur = String(a.baseCurrency || 'UNKNOWN').toUpperCase();
+        const curLabel = cur === 'IRT' ? 'تومان' : (cur === 'POINTS' ? 'واحد' : (cur === 'UNKNOWN' ? 'نامشخص' : cur));
         const valStr = Number(a.latestPrice).toLocaleString('en-US', { maximumFractionDigits: cur === 'IRT' ? 0 : 4 });
         return `<strong style="direction:ltr;unicode-bidi:isolate;font-size:12px;color:var(--ink)">${valStr} <small style="color:var(--muted);font-weight:700">${escapeHtml(curLabel)}</small></strong>`;
       };
+      const getSourcePoolKey = (s) => {
+        if (s?.pool) return s.pool;
+        const id = String(s?.id || '');
+        const t = String(s?.sourceType || '');
+        if (['f_nobitex_ws', 'f_wallex', 'f_tetherland', 'f_bitpin', 'f_wallex_depth'].includes(id) || t === 'tether' || t === 'websocket') return 'tether';
+        if (['f_binance', 'f_kucoin', 'f_okx', 'f_gate'].includes(id) || t === 'crypto') return 'crypto';
+        return 'non_crypto';
+      };
+      const isSourceCompatible = (src, asset) => {
+        if (!src || !asset) return false;
+        const pool = getSourcePoolKey(src);
+        if (asset.id === 'usdt') return pool === 'tether';
+        if (asset.categoryId === 'crypto') return pool === 'crypto';
+        return pool === 'non_crypto';
+      };
+      const WS_STATE_LABELS = {
+        connected: 'متصل (زنده)',
+        snapshot_ok: 'دریافت موفق (Snapshot WS)',
+        reconnecting: 'در حال اتصال مجدد…',
+        connecting: 'در حال اتصال…',
+        stale: 'داده کهنه (پشتیبان فعال)',
+        fallback: 'پشتیبان REST فعال',
+        error: 'خطای اتصال (پشتیبان فعال)',
+        stopped: 'متوقف',
+        idle: 'آماده'
+      };
+      const FALLBACK_LABELS = {
+        tabloo_disabled: 'Tabloo غیرفعال است',
+        tabloo_missing_or_invalid: 'داده Tabloo ناموجود یا نامعتبر',
+        tabloo_stale_over_6h: 'تأخیر Tabloo بیش از ۶ ساعت',
+        tabloo_unavailable: 'Tabloo در دسترس نیست',
+        nobitex_ws_disabled: 'WebSocket نوبیتکس غیرفعال است',
+        nobitex_ws_no_fresh_tick: 'داده تازه از WebSocket دریافت نشد',
+        nobitex_ws_snapshot_failed: 'خطا در اتصال لحظه‌ای WebSocket'
+      };
+
       const catState = {
+        subView: 'visibility', // 'visibility' | 'assets' | 'sources'
         sources: [],
         adapters: [],
         summary: null,
+        liveStatus: null,
         categories: [],
         importStatus: null,
-        expandedCat: null,
-        catQuery: {},
+        activeCat: 'currency',
+        catQuery: { all: { search: '', status: 'priced', offset: 0, limit: 40 } },
         catAssetsCache: {},
-        selectedByCat: {}
+        selectedIds: new Set(),
+        visQuery: { categoryId: 'all', search: '', status: 'priced', offset: 0, limit: 40 },
+        visCache: null,
+        visSelected: new Set()
       };
 
       const SOURCE_TYPE_LABELS = {
@@ -317,8 +359,21 @@ async function renderAdmin() {
         catState.sources = Array.isArray(srcRes?.sources) ? srcRes.sources : [];
         catState.adapters = Array.isArray(srcRes?.adapters) ? srcRes.adapters : [];
         catState.summary = srcRes?.summary || null;
+        catState.liveStatus = srcRes?.liveStatus || srcRes?.summary?.liveStatus || null;
         catState.categories = Array.isArray(catRes?.categories) ? catRes.categories : [];
         catState.importStatus = impRes || null;
+      };
+
+      const loadVisibilityAssets = async () => {
+        const q = catState.visQuery;
+        const params = new URLSearchParams({
+          categoryId: q.categoryId || 'all',
+          search: q.search || '',
+          status: q.status === 'all' ? '' : q.status,
+          limit: String(q.limit || 40),
+          offset: String(q.offset || 0)
+        });
+        catState.visCache = await api(`/api/admin/catalog/assets?${params.toString()}`);
       };
 
       const loadCategoryAssets = async (catId) => {
@@ -331,8 +386,7 @@ async function renderAdmin() {
           limit: String(q.limit || 30),
           offset: String(q.offset || 0)
         });
-        const res = await api(`/api/admin/catalog/assets?${params.toString()}`);
-        catState.catAssetsCache[catId] = res;
+        catState.catAssetsCache[catId] = await api(`/api/admin/catalog/assets?${params.toString()}`);
       };
 
       const openSourceModal = (existing = null) => {
@@ -481,13 +535,17 @@ async function renderAdmin() {
         };
       };
 
-      const openAssetEditModal = (a, catId) => {
+      const openAssetEditModal = (a, catId, onDone = null) => {
         const catOpts = catState.categories.map(c =>
           `<option value="${escapeHtml(c.id)}" ${a.categoryId === c.id ? 'selected' : ''}>${escapeHtml(c.nameFa)}</option>`
         ).join('');
-        const srcOpts = catState.sources.filter(s => !(a.id === 'usdt' && s.id === 'f_tabloo')).map(s =>
+        const compatibleSources = catState.sources.filter(s => isSourceCompatible(s, a));
+        const srcOpts = compatibleSources.map(s =>
           `<option value="${escapeHtml(s.id)}">${escapeHtml(s.name)} (${escapeHtml(s.id)})</option>`
         ).join('');
+        const defaultPrimaryLabel = a.id === 'usdt'
+          ? 'اولویت پیش‌فرض استخر تتر (WebSocket نوبیتکس → REST)'
+          : (a.categoryId === 'crypto' ? 'موتور مستقل رمزارز' : 'اولویت پیش‌فرض استخر غیررمزارز (Tabloo تا ۶ ساعت → پشتیبان‌ها)');
 
         openModal(`مدیریت دارایی: ${a.nameFa}`, `
           <div style="display:flex;flex-direction:column;gap:12px">
@@ -503,35 +561,36 @@ async function renderAdmin() {
             </div>
             <div class="cat-modal-grid">
               <div class="field">
-                <label>آیکون (کد پرچم/دارایی یا cat:...)</label>
+                <label>آیکون (کد پرچم/دارایی)</label>
                 <input id="astIcon" value="${escapeHtml(a.icon || '')}" style="direction:ltr;text-align:left">
               </div>
-              <div class="field" style="display:flex;align-items:center;gap:14px;padding-top:18px">
+              <div class="field" style="display:flex;align-items:center;gap:14px;padding-top:18px;flex-wrap:wrap">
                 <label style="display:flex;align-items:center;gap:6px;margin:0;font-size:12px"><input type="checkbox" id="astActive" ${a.isActive ? 'checked' : ''}> فعال</label>
-                <label style="display:flex;align-items:center;gap:6px;margin:0;font-size:12px"><input type="checkbox" id="astPublic" ${a.isPublic ? 'checked' : ''}> نمایش عمومی</label>
-                <label style="display:flex;align-items:center;gap:6px;margin:0;font-size:12px"><input type="checkbox" id="astReview" ${a.needsReview ? 'checked' : ''}> نیازمند بازبینی</label>
+                <label style="display:flex;align-items:center;gap:6px;margin:0;font-size:12px"><input type="checkbox" id="astPublic" ${a.isPublic ? 'checked' : ''}> نمایش در ویترین</label>
+                <label style="display:flex;align-items:center;gap:6px;margin:0;font-size:12px"><input type="checkbox" id="astReview" ${a.needsReview ? 'checked' : ''}> بازبینی</label>
               </div>
             </div>
             <div style="background:var(--bg);border:1px solid var(--line);border-radius:10px;padding:10px">
-              <div style="font-size:11.5px;font-weight:800;margin-bottom:6px">منابع قیمت متصل به این دارایی (اصلی و جایگزین‌ها):</div>
+              <div style="font-size:11.5px;font-weight:800;margin-bottom:4px">منابع قیمت سازگار با این دارایی</div>
+              <div style="font-size:10.5px;color:var(--muted);margin-bottom:8px">سیاست پیش‌فرض: ${escapeHtml(defaultPrimaryLabel)}</div>
               <div class="cat-mapping-list" style="margin-bottom:8px">
                 ${(a.mappings || []).length ? (a.mappings || []).map(mp => `
                   <span class="cat-mapping-tag ${mp.isPrimary ? 'primary' : ''}">
-                    <strong>${mp.isPrimary ? 'اصلی' : 'پشتیبان #' + mp.priority}:</strong> ${escapeHtml(mp.sourceName || mp.apiSourceId)}
+                    <strong>${mp.isPrimary ? 'اصلی (Override)' : 'پشتیبان #' + mp.priority}:</strong> ${escapeHtml(mp.sourceName || mp.apiSourceId)}
                     <span style="direction:ltr;color:var(--muted)">(${escapeHtml(mp.externalSymbol)})</span>
-                    <button type="button" data-del-map="${escapeHtml(String(mp.id))}" style="border:0;background:transparent;color:var(--red);cursor:pointer;font-weight:900;padding:0 2px" title="جدا کردن منبع">×</button>
+                    <button type="button" data-del-map="${escapeHtml(String(mp.id))}" style="border:0;background:transparent;color:var(--red);cursor:pointer;font-weight:900;padding:0 2px" title="حذف پیوند">×</button>
                   </span>
-                `).join('') : '<span class="muted" style="font-size:11px">هیچ منبعی متصل نشده است.</span>'}
+                `).join('') : '<span class="muted" style="font-size:11px">هیچ Override اختصاصی ثبت نشده (از اولویت استخر استفاده می‌شود).</span>'}
               </div>
               <div class="cat-toolbar" style="margin-bottom:0">
                 <select id="mapAddSource" style="flex:1 1 150px">${srcOpts}</select>
                 <input id="mapAddSym" class="search" placeholder="نماد در API" value="${escapeHtml(a.externalId || a.symbol || a.id)}" style="flex:1 1 120px;direction:ltr;text-align:left">
                 <label style="display:flex;align-items:center;gap:4px;font-size:11px"><input type="checkbox" id="mapAddPrimary"> اصلی</label>
-                <button class="btn btn-soft" id="mapAddBtn" type="button" style="height:36px;padding:0 10px;font-size:11px">افزودن پیوند</button>
+                <button class="btn btn-soft" id="mapAddBtn" type="button" style="height:36px;padding:0 10px;font-size:11px">افزودن</button>
               </div>
             </div>
             <div class="form-actions">
-              <button class="btn btn-lime" id="saveAssetBtn" type="button" style="height:40px;font-weight:800">ذخیره تغییرات دارایی</button>
+              <button class="btn btn-lime" id="saveAssetBtn" type="button" style="height:40px;font-weight:800">ذخیره تغییرات</button>
               <button class="btn btn-soft" id="cancelAssetBtn" type="button" style="height:40px">بستن</button>
             </div>
           </div>
@@ -552,10 +611,10 @@ async function renderAdmin() {
               })
             });
             closeModal();
-            toast('اطلاعات دارایی بروزرسانی شد');
+            toast('اطلاعات دارایی به‌روزرسانی شد');
             await loadAllCatalogState();
-            await loadCategoryAssets(catId);
-            if ($('#astCategory').value !== catId) await loadCategoryAssets($('#astCategory').value);
+            if (catId && catId !== 'crypto') await loadCategoryAssets(catId);
+            if (onDone) await onDone();
             renderView();
           } catch (err) {
             toast('خطا: ' + err.message);
@@ -572,10 +631,10 @@ async function renderAdmin() {
                 priority: $('#mapAddPrimary').checked ? 1 : ((a.mappings?.length || 0) + 2)
               })
             });
-            toast('پیوند API ثبت شد');
+            toast('پیوند منبع ثبت شد');
             await loadAllCatalogState();
-            await loadCategoryAssets(catId);
-            if (res?.asset) openAssetEditModal(res.asset, catId);
+            if (catId && catId !== 'crypto') await loadCategoryAssets(catId);
+            if (res?.asset) openAssetEditModal(res.asset, catId, onDone);
             renderView();
           } catch (err) {
             toast('خطا: ' + err.message);
@@ -587,9 +646,9 @@ async function renderAdmin() {
               await api(`/api/admin/catalog/assets/${encodeURIComponent(a.id)}/mappings/${encodeURIComponent(btn.dataset.delMap)}`, { method: 'DELETE' });
               toast('پیوند منبع جدا شد (دارایی و تاریخچه حفظ شدند)');
               await loadAllCatalogState();
-              await loadCategoryAssets(catId);
+              if (catId && catId !== 'crypto') await loadCategoryAssets(catId);
               const refreshed = (catState.catAssetsCache[catId]?.assets || []).find(x => x.id === a.id);
-              if (refreshed) openAssetEditModal(refreshed, catId);
+              if (refreshed) openAssetEditModal(refreshed, catId, onDone);
               else closeModal();
               renderView();
             } catch (err) {
@@ -599,301 +658,626 @@ async function renderAdmin() {
         });
       };
 
-      const renderCategoryBodyHtml = (c) => {
-        if (c.id === 'crypto') {
-          return `
-            <div style="background:var(--paper);border:1px solid var(--line);border-radius:12px;padding:12px;font-size:12px;line-height:1.8;color:var(--muted)">
-              <strong style="color:var(--ink);display:block;margin-bottom:4px">سیستم مستقل رمزارزها (بدون تغییر و ایزوله از Tabloo)</strong>
-              منابع رمزارزها (Binance Public REST، KuCoin، OKX و Gate.io)، کش، تاریخچه، آیکون‌ها و منطق محاسبه قیمت دقیقاً با موتور فعلی مالِت کار می‌کنند و هیچ رمزارزی از Tabloo دریافت نمی‌شود. برای مدیریت ترتیب صرافی‌های رمزارز از فهرست مرکزی APIها در بالا استفاده کنید.
-            </div>
-          `;
+      const renderPoolTable = (poolSources) => {
+        if (!poolSources.length) {
+          return '<div class="muted" style="font-size:11.5px;padding:8px">هیچ منبعی در این استخر ثبت نشده است.</div>';
         }
-        const q = catState.catQuery[c.id] || { search: '', status: 'all', offset: 0, limit: 30 };
-        const data = catState.catAssetsCache[c.id];
-        if (!data) return '<div class="muted" style="font-size:12px;padding:8px">در حال بارگذاری دارایی‌های این دسته…</div>';
-        const rows = data.assets || [];
-        const total = Number(data.total) || 0;
-        const pageNum = Math.floor((q.offset || 0) / (q.limit || 30)) + 1;
-        const pageCount = Math.max(1, Math.ceil(total / (q.limit || 30)));
-        const sel = catState.selectedByCat[c.id] || new Set();
-        const bulkSrcOpts = catState.sources.filter(s => s.isSupported && s.id !== 'f_nobitex_ws').map(s =>
-          `<option value="${escapeHtml(s.id)}">${escapeHtml(s.name)}</option>`
-        ).join('');
-
         return `
-          <div class="cat-toolbar">
-            <input class="search" data-cat-search="${escapeHtml(c.id)}" value="${escapeHtml(q.search || '')}" placeholder="جست‌وجوی نام، نماد یا شناسه…" style="flex:1 1 200px">
-            <select data-cat-status="${escapeHtml(c.id)}" style="background:var(--paper);border:1px solid var(--line);border-radius:10px;padding:0 10px;color:var(--ink)">
-              <option value="all" ${q.status === 'all' ? 'selected' : ''}>همه وضعیت‌ها</option>
-              <option value="priced" ${q.status === 'priced' ? 'selected' : ''}>دارای قیمت</option>
-              <option value="no_price" ${q.status === 'no_price' ? 'selected' : ''}>بدون قیمت</option>
-              <option value="has_history" ${q.status === 'has_history' ? 'selected' : ''}>دارای تاریخچه</option>
-              <option value="no_history" ${q.status === 'no_history' ? 'selected' : ''}>بدون تاریخچه</option>
-              <option value="needs_review" ${q.status === 'needs_review' ? 'selected' : ''}>نیازمند بازبینی</option>
-            </select>
-            <button class="btn btn-soft" data-cat-apply="${escapeHtml(c.id)}" type="button" style="height:36px;padding:0 12px;font-size:11.5px;border-radius:10px">اعمال فیلتر</button>
-          </div>
-          ${rows.length ? `
-            <div class="cat-toolbar" style="background:var(--paper);border:1px solid var(--line);border-radius:10px;padding:8px 10px">
-              <span style="font-size:11px;color:var(--muted)">اتصال گروهی (${fmt.format(sel.size)} انتخاب‌شده):</span>
-              <select data-bulk-src="${escapeHtml(c.id)}" style="flex:1 1 160px;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:0 8px;color:var(--ink);height:32px;font-size:11.5px">${bulkSrcOpts}</select>
-              <button class="btn btn-soft" data-bulk-apply="${escapeHtml(c.id)}" type="button" style="height:32px;padding:0 10px;font-size:11px;border-radius:8px">اتصال به موارد انتخابی</button>
-            </div>
-          ` : ''}
-          <div>
-            ${rows.length ? rows.map(a => {
-              const primaryMap = (a.mappings || []).find(m => m.isPrimary) || (a.mappings || [])[0];
-              const isSelected = sel.has(a.id);
-              return `
-                <div class="cat-asset-row">
-                  <div class="cat-asset-top">
-                    <div style="display:flex;align-items:center;gap:8px;min-width:0;flex:1">
-                      <input type="checkbox" data-cat-check="${escapeHtml(c.id)}" data-asset-id="${escapeHtml(a.id)}" ${isSelected ? 'checked' : ''}>
-                      <div style="min-width:0">
-                        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-                          <strong style="font-size:12.5px;color:var(--ink)">${escapeHtml(a.nameFa)}</strong>
-                          <span class="role-badge user" style="direction:ltr">${escapeHtml(a.symbol || a.id)}</span>
-                          ${a.id === 'usdt' ? '<span class="cat-stat-chip ok">Wallex REST مستقل</span>' : ''}
-                          ${a.id === 'silver999' ? '<span class="cat-stat-chip ok">منتقل‌شده از طلا</span>' : ''}
-                          ${a.needsReview ? '<span class="cat-stat-chip warn">نیازمند بازبینی</span>' : ''}
-                        </div>
-                        <div class="cat-asset-meta" style="margin-top:3px">
-                          <span style="direction:ltr">${escapeHtml(a.id)}</span>
-                          <span>· واحد: ${escapeHtml(a.unit || 'unit')} (${escapeHtml(a.baseCurrency || 'IRT')})</span>
-                          <span>· ${escapeHtml(HISTORY_STATUS_LABELS[a.historyStatus] || a.historyStatus)}${a.historyRows > 0 ? ` (${fmt.format(a.historyRows)} ردیف)` : ''}</span>
-                        </div>
-                      </div>
-                    </div>
-                    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-                      ${formatAssetPriceBadge(a)}
-                      <button class="btn btn-soft" data-asset-edit="${escapeHtml(a.id)}" data-asset-cat="${escapeHtml(c.id)}" type="button" style="height:30px;padding:0 10px;font-size:11px;border-radius:8px">ویرایش / منابع</button>
-                    </div>
-                  </div>
-                  <div class="cat-mapping-list">
-                    ${primaryMap ? `<span class="cat-mapping-tag primary">منبع اصلی: ${escapeHtml(primaryMap.sourceName || primaryMap.apiSourceId)}</span>` : '<span class="cat-stat-chip">بدون منبع متصل</span>'}
-                    ${(a.mappings || []).filter(m => !primaryMap || m.id !== primaryMap.id).slice(0, 3).map(m => `<span class="cat-mapping-tag">پشتیبان: ${escapeHtml(m.sourceName || m.apiSourceId)}</span>`).join('')}
-                  </div>
-                </div>
-              `;
-            }).join('') : '<div class="muted" style="text-align:center;padding:12px;font-size:12px">هیچ دارایی‌ای با این فیلتر یافت نشد.</div>'}
-          </div>
-          ${total > (q.limit || 30) ? `
-            <div style="display:flex;justify-content:space-between;align-items:center;margin-top:8px;font-size:11.5px;color:var(--muted)">
-              <span>نمایش ${fmt.format((q.offset || 0) + 1)} تا ${fmt.format(Math.min(total, (q.offset || 0) + rows.length))} از ${fmt.format(total)} دارایی</span>
-              <div style="display:flex;gap:6px;align-items:center">
-                <button class="btn btn-soft" data-cat-prev="${escapeHtml(c.id)}" ${pageNum <= 1 ? 'disabled' : ''} type="button" style="height:30px;padding:0 10px;font-size:11px;border-radius:8px">قبلی</button>
-                <span>صفحه ${fmt.format(pageNum)} از ${fmt.format(pageCount)}</span>
-                <button class="btn btn-soft" data-cat-next="${escapeHtml(c.id)}" ${pageNum >= pageCount ? 'disabled' : ''} type="button" style="height:30px;padding:0 10px;font-size:11px;border-radius:8px">بعدی</button>
-              </div>
-            </div>
-          ` : ''}
-        `;
-      };
-
-      const renderView = () => {
-        const sm = catState.summary || { sources: {}, assets: {}, sourceHistoryRows: 0, syncStatus: {} };
-        const imp = catState.importStatus || {};
-        const job = imp.activeJob || null;
-        const pc = imp.progressCounts || { done: 0, failed: 0, total: 0 };
-        const pct = pc.total > 0 ? Math.min(100, Math.round(((pc.done || 0) / pc.total) * 100)) : 0;
-        const tablooSync = sm.syncStatus?.tabloo_latest || {};
-        const feeds = catState.sources;
-
-        container.innerHTML = `
-          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;gap:10px;flex-wrap:wrap">
-            <div>
-              <h4 style="margin:0 0 4px;font-size:15px;font-weight:900;color:var(--ink)">مدیریت منابع قیمت و APIها</h4>
-              <p class="muted" style="margin:0;font-size:11.5px">مدیریت مرکزی تمام منابع، اولویت‌بندی، کاتالوگ ۷ دسته دارایی، همگام‌سازی ۳۰ دقیقه‌ای Tabloo و ایمپورت قابل ادامه تاریخچه</p>
-            </div>
-            <div style="display:flex;gap:8px;flex-wrap:wrap">
-              <button class="btn btn-lime" id="adminAddFeedBtn" type="button" style="height:38px;border-radius:11px;font-size:12px;font-weight:800">افزودن API جدید</button>
-              <button class="btn btn-soft" id="adminRefreshFeedsList" type="button" style="height:38px;border-radius:11px;font-size:12px">بازخوانی</button>
-            </div>
-          </div>
-
-          <div class="admin-metrics-grid" style="margin-top:8px">
-            <div class="admin-metric-card"><small>منابع API ثبت‌شده</small><b>${fmt.format(sm.sources?.total || 0)}</b><span class="sub">${fmt.format(sm.sources?.active || 0)} فعال · ${fmt.format(sm.sources?.unsupported || 0)} بدون پشتیبانی</span></div>
-            <div class="admin-metric-card"><small>کل دارایی‌های کاتالوگ</small><b>${fmt.format(sm.assets?.total || 0)}</b><span class="sub">${fmt.format(sm.assets?.needsReview || 0)} نیازمند بازبینی</span></div>
-            <div class="admin-metric-card"><small>وضعیت قیمت‌گذاری</small><b>${fmt.format(sm.assets?.priced || 0)}</b><span class="sub">${fmt.format(sm.assets?.noPrice || 0)} بدون قیمت</span></div>
-            <div class="admin-metric-card"><small>تاریخچه واقعی ذخیره‌شده</small><b>${fmt.format(sm.sourceHistoryRows || 0)}</b><span class="sub">${fmt.format(sm.assets?.withHistory || 0)} دارایی با تاریخچه</span></div>
-          </div>
-
-          <div class="cat-section-card">
-            <div class="cat-section-head">
-              <div>
-                <h4>همگام‌سازی و ایمپورت تاریخچه Tabloo (غیرازمزارز)</h4>
-                <p class="muted" style="margin:0;font-size:11px">زمان‌بندی زنده: هر ۳۰ دقیقه · آخرین همگام‌سازی: ${escapeHtml(formatShortTs(tablooSync.lastSuccessAt))} · وضعیت: ${escapeHtml(tablooSync.lastStatus || 'idle')}${tablooSync.lastVersion ? ` · نسخه: <span dir="ltr" style="display:inline-block;unicode-bidi:isolate">${escapeHtml(tablooSync.lastVersion.slice(0, 16))}</span>` : ''}</p>
-              </div>
-              <div style="display:flex;gap:6px;flex-wrap:wrap">
-                <button class="btn btn-soft" id="btnSyncTabloo" type="button" style="height:34px;padding:0 11px;font-size:11.5px;border-radius:9px">همگام‌سازی کاتالوگ و قیمت</button>
-                <button class="btn btn-lime" id="btnStartTablooImport" type="button" style="height:34px;padding:0 11px;font-size:11.5px;font-weight:800;border-radius:9px">${job && job.status === 'paused' ? 'ادامه ایمپورت تاریخچه' : 'شروع / ادامه ایمپورت'}</button>
-                <button class="btn btn-soft" id="btnPauseTablooImport" type="button" style="height:34px;padding:0 11px;font-size:11.5px;border-radius:9px">توقف</button>
-                <button class="btn btn-soft" id="btnRetryTablooImport" type="button" style="height:34px;padding:0 11px;font-size:11.5px;border-radius:9px">تلاش مجدد خطاها</button>
-              </div>
-            </div>
-            <div class="cat-progress-bar"><span style="width:${pct}%"></span></div>
-            <div style="display:flex;gap:12px;flex-wrap:wrap;font-size:11px;color:var(--muted)">
-              <span>وضعیت کار: <strong style="color:var(--ink)">${escapeHtml(job?.status || 'آماده')}</strong></span>
-              <span>نمادها: <strong style="color:var(--ink)">${fmt.format(pc.done || 0)} / ${fmt.format(pc.total || 0)}</strong> (${fmt.format(pct)}%)</span>
-              <span>دانلودشده: <strong style="color:var(--ink)">${fmt.format(job?.downloaded_rows ?? job?.rows_downloaded ?? 0)}</strong></span>
-              <span>ذخیره‌شده: <strong style="color:var(--green)">${fmt.format(job?.saved_rows ?? job?.rows_saved ?? 0)}</strong></span>
-              <span>تکراری ردشده: <strong style="color:var(--ink)">${fmt.format(job?.duplicate_rows ?? job?.rows_duplicates ?? 0)}</strong></span>
-              <span>خطادار: <strong style="color:${(pc.failed || 0) > 0 ? 'var(--red)' : 'var(--ink)'}">${fmt.format(pc.failed || 0)}</strong></span>
-              <span>سقف نوشتن روزانه D1: <strong style="color:var(--ink)">${fmt.format(job?.daily_write_budget || imp.defaultDailyWriteBudget || 25000)}</strong></span>
-            </div>
-            ${tablooSync.lastError ? `<div style="margin-top:6px;font-size:11px;color:var(--red)">آخرین خطای همگام‌سازی: ${escapeHtml(tablooSync.lastError)}</div>` : ''}
-          </div>
-
-          <div class="section-head" style="margin:14px 0 8px">
-            <div>
-              <h3 style="font-size:14px;font-weight:900;color:var(--ink)">فهرست مرکزی منابع API (${fmt.format(feeds.length)} منبع)</h3>
-              <p style="font-size:11px;color:var(--muted)">ترتیب اولویت از بالا به پایین است. در صورت حذف یک منبع، دارایی‌ها و تاریخچه آنها حفظ می‌شود. رمزارزها و تتر (Wallex REST) مستقل باقی می‌مانند.</p>
-            </div>
-          </div>
-
           <div class="admin-table-wrap desktop-only-table">
             <table class="admin-table">
               <thead>
                 <tr>
                   <th style="width:65px;text-align:center">اولویت</th>
-                  <th>نام منبع / شناسه داخلی</th>
-                  <th>نوع / آداپتور</th>
-                  <th style="text-align:center">دارایی‌ها</th>
-                  <th>آخرین درخواست / پینگ</th>
+                  <th>نام منبع / شناسه</th>
+                  <th>پروتکل / آداپتور</th>
+                  <th>آخرین پینگ</th>
                   <th>آخرین موفقیت</th>
-                  <th style="text-align:center">وضعیت</th>
+                  <th style="text-align:center">فعال</th>
                   <th style="text-align:center">عملیات</th>
                 </tr>
               </thead>
               <tbody>
-                ${feeds.map((f, idx) => {
-                  const unsupported = !f.isSupported || f.id === 'f_nobitex_ws' || f.sourceType === 'websocket';
+                ${poolSources.map((f, idx) => {
+                  const isSupportedWs = f.id === 'f_nobitex_ws' || f.adapterKey === 'nobitex_ws';
+                  const unsupported = !isSupportedWs && (!f.isSupported || f.sourceType === 'websocket');
                   const isActive = !unsupported && Boolean(f.isActive);
-                  const errText = f.lastError ? `<small style="display:block;color:var(--red);font-size:10px;max-width:200px;overflow:hidden;text-overflow:ellipsis">${escapeHtml(f.lastError)}</small>` : '';
+                  const errText = f.lastError ? `<small style="display:block;color:var(--red);font-size:10px;max-width:220px;overflow:hidden;text-overflow:ellipsis">${escapeHtml(f.lastError)}</small>` : '';
                   return `
                   <tr style="${isActive ? '' : 'opacity:0.65;background:var(--bg)'}">
                     <td style="text-align:center">
                       <div style="display:flex;align-items:center;justify-content:center;gap:3px">
-                        <span style="font-weight:900;font-size:12.5px;width:18px">${f.priority}</span>
+                        <span style="font-weight:900;font-size:12.5px;width:18px">${idx + 1}</span>
                         <div style="display:flex;flex-direction:column;gap:2px">
-                          <button class="priority-btn" data-src-up="${escapeHtml(f.id)}" ${idx === 0 ? 'disabled' : ''} title="افزایش اولویت"><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="18 15 12 9 6 15"/></svg></button>
-                          <button class="priority-btn" data-src-down="${escapeHtml(f.id)}" ${idx === feeds.length - 1 ? 'disabled' : ''} title="کاهش اولویت"><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="6 9 12 15 18 9"/></svg></button>
+                          <button class="priority-btn" data-src-up="${escapeHtml(f.id)}" title="افزایش اولویت"><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="18 15 12 9 6 15"/></svg></button>
+                          <button class="priority-btn" data-src-down="${escapeHtml(f.id)}" title="کاهش اولویت"><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="6 9 12 15 18 9"/></svg></button>
                         </div>
                       </div>
                     </td>
                     <td>
                       <strong style="font-size:12.5px">${escapeHtml(f.name)}</strong>
                       <div style="font-size:10.5px;color:var(--muted);direction:ltr;text-align:right">${escapeHtml(f.id)}</div>
-                      ${unsupported ? `<small style="display:block;font-size:10px;color:var(--muted)">بدون پشتیبانی WebSocket</small>` : ''}
-                      ${f.authType && f.authType !== 'none' ? `<small style="display:block;font-size:10px;color:${f.authConfigured ? 'var(--green)' : '#d97706'}">${escapeHtml(AUTH_LABELS[f.authType] || f.authType)}: ${f.authConfigured ? 'تنظیم‌شده' : 'Secret تنظیم‌نشده'}</small>` : ''}
+                      ${isSupportedWs ? '<span class="cat-stat-chip ok" style="margin-top:3px">WebSocket رسمی داخلی (تومان)</span>' : ''}
+                      ${f.id === 'f_tabloo' ? '<span class="cat-stat-chip ok" style="margin-top:3px">منبع اصلی (مهلت ۶ ساعته)</span>' : ''}
+                      ${f.authType && f.authType !== 'none' ? `<small style="display:block;font-size:10px;color:${f.authConfigured ? 'var(--green)' : '#d97706'}">${escapeHtml(AUTH_LABELS[f.authType] || f.authType)}</small>` : ''}
                     </td>
                     <td>
-                      <span class="role-badge ${f.sourceType === 'crypto' ? 'user' : 'admin'}">${escapeHtml(SOURCE_TYPE_LABELS[f.sourceType] || f.sourceType)}</span>
+                      <span class="role-badge ${isSupportedWs ? 'admin' : (f.sourceType === 'crypto' ? 'user' : 'admin')}">${isSupportedWs ? 'WSS' : escapeHtml(SOURCE_TYPE_LABELS[f.sourceType] || f.sourceType)}</span>
                       <div style="font-size:10px;color:var(--muted);direction:ltr;text-align:right;margin-top:2px">${escapeHtml(f.adapterKey || '')}</div>
                     </td>
-                    <td style="text-align:center;font-weight:800">${fmt.format(f.connectedAssets || 0)}</td>
                     <td data-ping-cell="${escapeHtml(f.id)}">
                       <span style="direction:ltr;font-weight:800">${unsupported ? '—' : formatFeedPing(f)}</span>
-                      ${f.lastHttpStatus ? `<small style="display:block;font-size:10px;color:var(--muted)">HTTP ${f.lastHttpStatus}</small>` : ''}
+                      ${f.lastHttpStatus ? `<small style="display:block;font-size:10px;color:var(--muted)">${isSupportedWs && f.lastHttpStatus === 101 ? 'WS 101' : 'HTTP ' + f.lastHttpStatus}</small>` : ''}
                       ${errText}
                     </td>
                     <td style="font-size:11px;color:var(--muted)">${escapeHtml(formatShortTs(f.lastSuccessAt))}</td>
                     <td style="text-align:center">
-                      <button class="switch ${isActive ? 'on' : ''}" data-src-toggle="${escapeHtml(f.id)}" data-feed-toggle="${escapeHtml(f.id)}" type="button" ${unsupported ? 'disabled style="opacity:0.45;cursor:not-allowed"' : ''}></button>
+                      <button class="switch ${isActive ? 'on' : ''}" data-src-toggle="${escapeHtml(f.id)}" type="button" ${unsupported ? 'disabled style="opacity:0.45"' : ''}></button>
                     </td>
                     <td style="text-align:center">
                       <div style="display:flex;align-items:center;justify-content:center;gap:4px">
                         <button class="btn btn-soft" data-src-edit="${escapeHtml(f.id)}" type="button" style="height:28px;padding:0 8px;font-size:10.5px;border-radius:8px">ویرایش</button>
-                        <button class="btn btn-soft" data-src-test="${escapeHtml(f.id)}" data-feed-test="${escapeHtml(f.id)}" type="button" ${unsupported ? 'disabled style="height:28px;padding:0 8px;font-size:10.5px;border-radius:8px;opacity:0.5"' : 'style="height:28px;padding:0 8px;font-size:10.5px;border-radius:8px"'}>تست</button>
+                        <button class="btn btn-soft" data-src-test="${escapeHtml(f.id)}" type="button" ${unsupported ? 'disabled style="height:28px;padding:0 8px;font-size:10.5px;border-radius:8px;opacity:0.5"' : 'style="height:28px;padding:0 8px;font-size:10.5px;border-radius:8px"'}>تست</button>
                         <button class="btn btn-danger" data-src-delete="${escapeHtml(f.id)}" type="button" ${f.id === 'f_wallex' ? 'disabled style="height:28px;padding:0 8px;font-size:10.5px;border-radius:8px;opacity:0.45"' : 'style="height:28px;padding:0 8px;font-size:10.5px;border-radius:8px"'}>حذف</button>
                       </div>
                     </td>
-                  </tr>
-                `;
+                  </tr>`;
                 }).join('')}
               </tbody>
             </table>
           </div>
-
           <div class="admin-mobile-cards mobile-only-cards">
-            ${feeds.map((f, idx) => {
-              const unsupported = !f.isSupported || f.id === 'f_nobitex_ws' || f.sourceType === 'websocket';
+            ${poolSources.map((f, idx) => {
+              const isSupportedWs = f.id === 'f_nobitex_ws' || f.adapterKey === 'nobitex_ws';
+              const unsupported = !isSupportedWs && (!f.isSupported || f.sourceType === 'websocket');
               const isActive = !unsupported && Boolean(f.isActive);
               return `
               <div class="admin-card-item" style="${isActive ? '' : 'opacity:0.68;background:var(--bg)'}">
                 <div class="admin-card-item-header">
                   <div style="display:flex;align-items:center;gap:8px;flex:1;min-width:0">
                     <div class="admin-feed-priority-box">
-                      <span class="admin-feed-prio-num">${f.priority}</span>
+                      <span class="admin-feed-prio-num">${idx + 1}</span>
                       <div class="admin-feed-prio-arrows">
-                        <button class="priority-btn" data-src-up="${escapeHtml(f.id)}" ${idx === 0 ? 'disabled' : ''}><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="18 15 12 9 6 15"/></svg></button>
-                        <button class="priority-btn" data-src-down="${escapeHtml(f.id)}" ${idx === feeds.length - 1 ? 'disabled' : ''}><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="6 9 12 15 18 9"/></svg></button>
+                        <button class="priority-btn" data-src-up="${escapeHtml(f.id)}"><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="18 15 12 9 6 15"/></svg></button>
+                        <button class="priority-btn" data-src-down="${escapeHtml(f.id)}"><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="6 9 12 15 18 9"/></svg></button>
                       </div>
                     </div>
                     <div style="min-width:0;flex:1">
                       <strong style="font-size:13px;color:var(--ink);display:block">${escapeHtml(f.name)}</strong>
-                      <div style="font-size:10.5px;color:var(--muted);direction:ltr;text-align:right">${escapeHtml(f.id)} · ${escapeHtml(f.adapterKey || '')}</div>
-                      <div style="font-size:10.5px;color:var(--muted);margin-top:2px">دارایی‌ها: ${fmt.format(f.connectedAssets || 0)} · آخرین موفقیت: ${escapeHtml(formatShortTs(f.lastSuccessAt))}</div>
+                      <div style="font-size:10.5px;color:var(--muted);direction:ltr;text-align:right">${escapeHtml(f.id)} ${isSupportedWs ? '· WSS' : ''}</div>
                     </div>
                   </div>
                   <button class="switch ${isActive ? 'on' : ''}" data-src-toggle="${escapeHtml(f.id)}" type="button" ${unsupported ? 'disabled style="opacity:0.45"' : ''}></button>
                 </div>
                 <div class="admin-card-item-footer">
-                  <span data-ping-cell="${escapeHtml(f.id)}" style="direction:ltr;font-size:11.5px;font-weight:800">${unsupported ? 'WS غیرفعال' : formatFeedPing(f)}</span>
+                  <span data-ping-cell="${escapeHtml(f.id)}" style="direction:ltr;font-size:11.5px;font-weight:800">${unsupported ? 'غیرفعال' : formatFeedPing(f)}</span>
                   <div style="display:flex;gap:5px">
                     <button class="btn btn-soft" data-src-edit="${escapeHtml(f.id)}" type="button" style="height:30px;padding:0 10px;font-size:11px;border-radius:8px">ویرایش</button>
                     <button class="btn btn-soft" data-src-test="${escapeHtml(f.id)}" type="button" ${unsupported ? 'disabled style="height:30px;padding:0 10px;font-size:11px;border-radius:8px;opacity:0.5"' : 'style="height:30px;padding:0 10px;font-size:11px;border-radius:8px"'}>تست</button>
-                    <button class="btn btn-danger" data-src-delete="${escapeHtml(f.id)}" type="button" ${f.id === 'f_wallex' ? 'disabled style="height:30px;padding:0 10px;font-size:11px;border-radius:8px;opacity:0.45"' : 'style="height:30px;padding:0 10px;font-size:11px;border-radius:8px"'}>حذف</button>
                   </div>
                 </div>
-              </div>
-              `;
+              </div>`;
             }).join('')}
           </div>
+        `;
+      };
 
-          <div class="section-head" style="margin:20px 0 8px">
-            <div>
-              <h3 style="font-size:14px;font-weight:900;color:var(--ink)">دسته‌بندی‌های اصلی مالِت (۷ دسته)</h3>
-              <p style="font-size:11px;color:var(--muted)">برای مدیریت دارایی‌ها، تغییر دسته‌بندی و اتصال منابع اصلی و جایگزین هر دسته را باز کنید.</p>
+      const renderVisibilitySubView = () => {
+        const sm = catState.summary || { assets: {} };
+        const q = catState.visQuery;
+        const data = catState.visCache;
+        const rows = data?.assets || [];
+        const total = Number(data?.total) || 0;
+        const pageNum = Math.floor((q.offset || 0) / (q.limit || 40)) + 1;
+        const pageCount = Math.max(1, Math.ceil(total / (q.limit || 40)));
+        const selCount = catState.visSelected.size;
+
+        return `
+          <div class="admin-metrics-grid" style="margin-top:4px">
+            <div class="admin-metric-card"><small>کل دارایی‌های کاتالوگ</small><b>${fmt.format(sm.assets?.total || 0)}</b><span class="sub">در ۷ دسته‌بندی اصلی</span></div>
+            <div class="admin-metric-card"><small>دارایی‌های قیمت‌دار</small><b>${fmt.format(sm.assets?.priced || 0)}</b><span class="sub">${fmt.format(sm.assets?.noPrice || 0)} بدون قیمت</span></div>
+            <div class="admin-metric-card"><small>منتشرشده در ویترین</small><b>${fmt.format(sm.assets?.published || 0)}</b><span class="sub">قابل مشاهده برای همه کاربران</span></div>
+            <div class="admin-metric-card"><small>نیازمند بررسی</small><b>${fmt.format(sm.assets?.needsReview || 0)}</b><span class="sub">پیش از انتشار بررسی کنید</span></div>
+          </div>
+
+          <div class="cat-filter-strip">
+            <button type="button" class="cat-pill-btn ${q.categoryId === 'all' ? 'active' : ''}" data-vis-cat="all">همه دسته‌ها</button>
+            ${catState.categories.filter(c => c.id !== 'crypto').map(c => `
+              <button type="button" class="cat-pill-btn ${q.categoryId === c.id ? 'active' : ''}" data-vis-cat="${escapeHtml(c.id)}">
+                ${escapeHtml(c.nameFa)}
+                <span class="cat-pill-count">${fmt.format(c.counts?.total || 0)}</span>
+              </button>
+            `).join('')}
+          </div>
+
+          <div class="cat-toolbar">
+            <input class="search" id="visSearchInput" value="${escapeHtml(q.search || '')}" placeholder="جست‌وجوی نام، نماد یا شناسه…" style="flex:1 1 200px">
+            <select id="visStatusSelect" style="background:var(--paper);border:1px solid var(--line);border-radius:10px;padding:0 10px;color:var(--ink)">
+              <option value="priced" ${q.status === 'priced' ? 'selected' : ''}>قیمت‌دار</option>
+              <option value="all" ${q.status === 'all' ? 'selected' : ''}>همه دارایی‌ها</option>
+              <option value="public" ${q.status === 'public' ? 'selected' : ''}>منتشرشده در ویترین</option>
+              <option value="hidden" ${q.status === 'hidden' ? 'selected' : ''}>مخفی از ویترین</option>
+              <option value="needs_review" ${q.status === 'needs_review' ? 'selected' : ''}>نیازمند بررسی</option>
+            </select>
+            <button class="btn btn-soft" id="visApplyFilterBtn" type="button" style="height:36px;padding:0 14px;font-size:12px;border-radius:10px">جست‌وجو</button>
+          </div>
+
+          <div class="cat-bulk-bar">
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:12px">
+              <strong style="color:var(--ink)">${selCount > 0 ? `${fmt.format(selCount)} مورد انتخاب شده` : 'عملیات گروهی ویترین'}</strong>
+              <span class="muted" style="font-size:11px">تغییرات در اسنپ‌شات ویترین اعمال می‌شود (بدون درخواست دیتابیس به ازای هر کاربر)</span>
+            </div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap">
+              ${selCount > 0 ? `
+                <button class="btn btn-lime" id="visBulkPublishSel" type="button" style="height:32px;padding:0 12px;font-size:11.5px;font-weight:800;border-radius:9px">انتشار انتخاب‌شده‌ها</button>
+                <button class="btn btn-soft" id="visBulkHideSel" type="button" style="height:32px;padding:0 12px;font-size:11.5px;border-radius:9px">مخفی‌سازی انتخاب‌شده‌ها</button>
+                <button class="btn btn-soft" id="visClearSel" type="button" style="height:32px;padding:0 10px;font-size:11px;border-radius:9px">لغو انتخاب</button>
+              ` : `
+                <button class="btn btn-lime" id="visBulkPublishAll" type="button" style="height:32px;padding:0 12px;font-size:11.5px;font-weight:800;border-radius:9px">انتشار همه قیمت‌دارهای این فیلتر</button>
+                <button class="btn btn-soft" id="visBulkHideAll" type="button" style="height:32px;padding:0 12px;font-size:11.5px;border-radius:9px">مخفی‌سازی همه نتایج</button>
+              `}
             </div>
           </div>
 
           <div>
-            ${catState.categories.map(c => {
-              const isOpen = catState.expandedCat === c.id;
-              const st = c.counts || {};
-              return `
-                <div class="cat-accordion" data-cat-acc="${escapeHtml(c.id)}">
-                  <button class="cat-accordion-toggle" type="button" data-cat-toggle="${escapeHtml(c.id)}">
-                    <span class="cat-accordion-title">
-                      <span>${isOpen ? '▾' : '◂'}</span>
-                      <span>${escapeHtml(c.nameFa)}</span>
-                      <span class="role-badge user" style="direction:ltr">${escapeHtml(c.id)}</span>
-                    </span>
-                    <span class="cat-accordion-stats">
-                      ${c.id === 'crypto' ? '<span class="cat-stat-chip ok">موتور مستقل رمزارز</span>' : `
-                        <span class="cat-stat-chip">${fmt.format(st.total || 0)} دارایی</span>
-                        <span class="cat-stat-chip ok">${fmt.format(st.priced || 0)} دارای قیمت</span>
-                        <span class="cat-stat-chip">${fmt.format(st.noPrice || 0)} بدون قیمت</span>
-                        <span class="cat-stat-chip">${fmt.format(st.withHistory || 0)} با تاریخچه</span>
-                        ${(st.needsReview || 0) > 0 ? `<span class="cat-stat-chip warn">${fmt.format(st.needsReview)} بازبینی</span>` : ''}
-                      `}
-                    </span>
-                  </button>
-                  ${isOpen ? `<div class="cat-accordion-body">${renderCategoryBodyHtml(c)}</div>` : ''}
+            ${!data ? '<div class="muted" style="padding:14px;text-align:center">در حال بارگذاری…</div>' : (
+              rows.length ? rows.map(a => {
+                const isSel = catState.visSelected.has(a.id);
+                const catObj = catState.categories.find(c => c.id === a.categoryId);
+                return `
+                  <div class="cat-vis-row ${a.isPublic ? 'is-public' : ''}">
+                    <div style="display:flex;align-items:center;gap:10px;min-width:0;flex:1">
+                      <input type="checkbox" data-vis-check="${escapeHtml(a.id)}" ${isSel ? 'checked' : ''}>
+                      <div style="min-width:0;flex:1">
+                        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                          <strong style="font-size:12.5px;color:var(--ink)">${escapeHtml(a.nameFa)}</strong>
+                          <span class="role-badge user" style="direction:ltr">${escapeHtml(a.symbol || a.id)}</span>
+                          <span class="cat-stat-chip">${escapeHtml(catObj?.nameFa || a.categoryId)}</span>
+                          ${a.needsReview ? '<span class="cat-stat-chip warn">بازبینی</span>' : ''}
+                        </div>
+                        <div style="font-size:10.5px;color:var(--muted);margin-top:2px;display:flex;gap:8px;flex-wrap:wrap">
+                          <span>واحد: ${escapeHtml(a.unit || '—')} (${escapeHtml(a.baseCurrency || 'UNKNOWN')})</span>
+                          <span>${escapeHtml(HISTORY_STATUS_LABELS[a.historyStatus] || a.historyStatus)}</span>
+                        </div>
+                      </div>
+                    </div>
+                    <div style="display:flex;align-items:center;gap:12px">
+                      ${formatAssetPriceBadge(a)}
+                      <button class="switch ${a.isPublic ? 'on' : ''}" data-vis-toggle="${escapeHtml(a.id)}" data-vis-cur="${a.isPublic ? '1' : '0'}" type="button" title="${a.isPublic ? 'مخفی‌سازی از ویترین' : 'انتشار در ویترین'}"></button>
+                    </div>
+                  </div>
+                `;
+              }).join('') : '<div class="muted" style="text-align:center;padding:18px;font-size:12px">هیچ دارایی‌ای با این فیلتر یافت نشد.</div>'
+            )}
+          </div>
+          ${total > (q.limit || 40) ? `
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-top:10px;font-size:11.5px;color:var(--muted)">
+              <span>نمایش ${fmt.format((q.offset || 0) + 1)} تا ${fmt.format(Math.min(total, (q.offset || 0) + rows.length))} از ${fmt.format(total)} دارایی</span>
+              <div style="display:flex;gap:6px;align-items:center">
+                <button class="btn btn-soft" id="visPrevBtn" ${pageNum <= 1 ? 'disabled' : ''} type="button" style="height:30px;padding:0 10px;font-size:11px;border-radius:8px">قبلی</button>
+                <span>صفحه ${fmt.format(pageNum)} از ${fmt.format(pageCount)}</span>
+                <button class="btn btn-soft" id="visNextBtn" ${pageNum >= pageCount ? 'disabled' : ''} type="button" style="height:30px;padding:0 10px;font-size:11px;border-radius:8px">بعدی</button>
+              </div>
+            </div>
+          ` : ''}
+        `;
+      };
+
+      const renderAssetsSubView = () => {
+        const cid = catState.activeCat || 'currency';
+        const q = catState.catQuery[cid] || { search: '', status: 'all', offset: 0, limit: 30 };
+        const data = catState.catAssetsCache[cid];
+        const rows = data?.assets || [];
+        const total = Number(data?.total) || 0;
+        const pageNum = Math.floor((q.offset || 0) / (q.limit || 30)) + 1;
+        const pageCount = Math.max(1, Math.ceil(total / (q.limit || 30)));
+
+        return `
+          <div class="cat-filter-strip">
+            ${catState.categories.map(c => `
+              <button type="button" class="cat-pill-btn ${cid === c.id ? 'active' : ''}" data-asset-tab="${escapeHtml(c.id)}">
+                ${escapeHtml(c.nameFa)}
+                <span class="cat-pill-count">${c.id === 'crypto' ? 'موتور مستقل' : fmt.format(c.counts?.total || 0)}</span>
+              </button>
+            `).join('')}
+          </div>
+
+          ${cid === 'crypto' ? `
+            <div class="cat-pool-card">
+              <div class="cat-pool-head">
+                <div>
+                  <h4>موتور مستقل رمزارزها (ایزوله از Tabloo)</h4>
+                  <p>تمام رمزارزها مستقیماً توسط موتور مستقل صرافی‌های Binance، KuCoin، OKX و Gate.io دریافت و کش می‌شوند و هیچ وابستگی یا تکراری در جدول کاتالوگ Tabloo ندارند. برای تغییر اولویت یا تست صرافی‌ها به تب «منابع قیمت و اولویت‌ها» بروید.</p>
                 </div>
-              `;
-            }).join('')}
+                <button class="btn btn-soft" id="jumpToSourcesBtn" type="button" style="height:34px;padding:0 12px;font-size:11.5px;border-radius:9px">مدیریت صرافی‌های رمزارز</button>
+              </div>
+            </div>
+          ` : `
+            <div class="cat-toolbar">
+              <input class="search" id="astSearchInput" value="${escapeHtml(q.search || '')}" placeholder="جست‌وجوی نام، نماد یا شناسه…" style="flex:1 1 200px">
+              <select id="astStatusSelect" style="background:var(--paper);border:1px solid var(--line);border-radius:10px;padding:0 10px;color:var(--ink)">
+                <option value="all" ${q.status === 'all' ? 'selected' : ''}>همه وضعیت‌ها</option>
+                <option value="priced" ${q.status === 'priced' ? 'selected' : ''}>دارای قیمت</option>
+                <option value="no_price" ${q.status === 'no_price' ? 'selected' : ''}>بدون قیمت</option>
+                <option value="has_history" ${q.status === 'has_history' ? 'selected' : ''}>دارای تاریخچه</option>
+                <option value="no_history" ${q.status === 'no_history' ? 'selected' : ''}>بدون تاریخچه</option>
+                <option value="needs_review" ${q.status === 'needs_review' ? 'selected' : ''}>نیازمند بازبینی</option>
+              </select>
+              <button class="btn btn-soft" id="astApplyFilterBtn" type="button" style="height:36px;padding:0 12px;font-size:11.5px;border-radius:10px">اعمال فیلتر</button>
+            </div>
+            <div>
+              ${!data ? '<div class="muted" style="font-size:12px;padding:14px;text-align:center">در حال بارگذاری دارایی‌های این دسته…</div>' : (
+                rows.length ? rows.map(a => {
+                  const primaryMap = (a.mappings || []).find(m => m.isPrimary) || (a.mappings || [])[0];
+                  return `
+                    <div class="cat-asset-row">
+                      <div class="cat-asset-top">
+                        <div style="min-width:0;flex:1">
+                          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                            <strong style="font-size:12.5px;color:var(--ink)">${escapeHtml(a.nameFa)}</strong>
+                            <span class="role-badge user" style="direction:ltr">${escapeHtml(a.symbol || a.id)}</span>
+                            ${a.id === 'usdt' ? '<span class="cat-stat-chip ok">Nobitex WS + پشتیبان</span>' : ''}
+                            ${a.isPublic ? '<span class="cat-stat-chip ok">منتشرشده</span>' : '<span class="cat-stat-chip">مخفی</span>'}
+                            ${a.needsReview ? '<span class="cat-stat-chip warn">بازبینی</span>' : ''}
+                          </div>
+                          <div class="cat-asset-meta" style="margin-top:3px">
+                            <span style="direction:ltr">${escapeHtml(a.id)}</span>
+                            <span>· واحد: ${escapeHtml(a.unit || 'unit')} (${escapeHtml(a.baseCurrency || 'UNKNOWN')})</span>
+                            <span>· ${escapeHtml(HISTORY_STATUS_LABELS[a.historyStatus] || a.historyStatus)}${a.historyRows > 0 ? ` (${fmt.format(a.historyRows)} ردیف)` : ''}</span>
+                          </div>
+                        </div>
+                        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                          ${formatAssetPriceBadge(a)}
+                          <button class="btn btn-soft" data-asset-edit="${escapeHtml(a.id)}" type="button" style="height:30px;padding:0 10px;font-size:11px;border-radius:8px">ویرایش / منابع سازگار</button>
+                        </div>
+                      </div>
+                      <div class="cat-mapping-list">
+                        ${primaryMap ? `<span class="cat-mapping-tag primary">اصلی: ${escapeHtml(primaryMap.sourceName || primaryMap.apiSourceId)}</span>` : '<span class="cat-stat-chip">پیروی از استخر پیش‌فرض</span>'}
+                        ${(a.mappings || []).filter(m => !primaryMap || m.id !== primaryMap.id).slice(0, 3).map(m => `<span class="cat-mapping-tag">پشتیبان: ${escapeHtml(m.sourceName || m.apiSourceId)}</span>`).join('')}
+                      </div>
+                    </div>
+                  `;
+                }).join('') : '<div class="muted" style="text-align:center;padding:16px;font-size:12px">هیچ دارایی‌ای با این فیلتر یافت نشد.</div>'
+              )}
+            </div>
+            ${total > (q.limit || 30) ? `
+              <div style="display:flex;justify-content:space-between;align-items:center;margin-top:8px;font-size:11.5px;color:var(--muted)">
+                <span>نمایش ${fmt.format((q.offset || 0) + 1)} تا ${fmt.format(Math.min(total, (q.offset || 0) + rows.length))} از ${fmt.format(total)} دارایی</span>
+                <div style="display:flex;gap:6px;align-items:center">
+                  <button class="btn btn-soft" id="astPrevBtn" ${pageNum <= 1 ? 'disabled' : ''} type="button" style="height:30px;padding:0 10px;font-size:11px;border-radius:8px">قبلی</button>
+                  <span>صفحه ${fmt.format(pageNum)} از ${fmt.format(pageCount)}</span>
+                  <button class="btn btn-soft" id="astNextBtn" ${pageNum >= pageCount ? 'disabled' : ''} type="button" style="height:30px;padding:0 10px;font-size:11px;border-radius:8px">بعدی</button>
+                </div>
+              </div>
+            ` : ''}
+          `}
+        `;
+      };
+
+      const renderSourcesSubView = () => {
+        const sm = catState.summary || { sources: {}, assets: {}, sourceHistoryRows: 0, syncStatus: {} };
+        const live = catState.liveStatus || {};
+        const ws = live.tetherWs || {};
+        const cryptoEng = live.cryptoEngine || {};
+        const domEng = live.domestic || {};
+        const imp = catState.importStatus || {};
+        const job = imp.activeJob || null;
+        const pc = imp.progressCounts || { done: 0, failed: 0, total: 0 };
+        const pct = pc.total > 0 ? Math.min(100, Math.round(((pc.done || 0) / pc.total) * 100)) : 0;
+        const tablooSync = sm.syncStatus?.tabloo_latest || {};
+        const fallbackHours = sm.tablooPolicy?.fallbackAfterHours || 6;
+
+        const nonCryptoSources = catState.sources.filter(s => getSourcePoolKey(s) === 'non_crypto');
+        const tetherSources = catState.sources.filter(s => getSourcePoolKey(s) === 'tether');
+        const cryptoSources = catState.sources.filter(s => getSourcePoolKey(s) === 'crypto');
+        const domFbCount = Object.keys(domEng.fallbackReasons || {}).length;
+
+        return `
+          <div class="cat-pool-card">
+            <div class="cat-pool-head">
+              <div>
+                <h4>
+                  <span>استخر تتر (USDT / تومان)</span>
+                  <span class="cat-stat-chip ok">WebSocket نوبیتکس پیش‌فرض</span>
+                </h4>
+                <p>منبع اولیه تتر، وب‌سوکت داخلی نوبیتکس با قیمت تومانی است. مدیر می‌تواند منبع اصلی و ترتیب پشتیبان‌های REST را تغییر دهد یا هر منبع را فعال/غیرفعال کند.</p>
+              </div>
+            </div>
+            <div class="cat-status-grid">
+              <div class="cat-status-cell">
+                <small>وضعیت WebSocket</small>
+                <strong style="color:${ws.connected ? 'var(--green)' : (ws.usedFallback ? '#d97706' : 'var(--ink)')}">${escapeHtml(WS_STATE_LABELS[ws.state] || ws.state || 'آماده')}</strong>
+              </div>
+              <div class="cat-status-cell">
+                <small>آخرین قیمت معتبر</small>
+                <strong style="direction:ltr;unicode-bidi:isolate">${ws.lastPrice ? `${Number(ws.lastPrice).toLocaleString('en-US')} IRT` : '—'}</strong>
+              </div>
+              <div class="cat-status-cell">
+                <small>منبع مؤثر فعلی</small>
+                <strong style="direction:ltr">${escapeHtml(ws.effectiveSource || live.tether?.source || '—')}</strong>
+              </div>
+              <div class="cat-status-cell">
+                <small>آخرین به‌روزرسانی</small>
+                <strong>${escapeHtml(formatShortTs(ws.lastTickAt || live.tether?.checkedAt))}</strong>
+              </div>
+              <div class="cat-status-cell">
+                <small>تلاش مجدد اتصال</small>
+                <strong>${fmt.format(ws.reconnectCount || 0)}</strong>
+              </div>
+              <div class="cat-status-cell">
+                <small>علت تغییر / پشتیبان</small>
+                <strong>${escapeHtml(FALLBACK_LABELS[ws.fallbackReason] || (ws.usedFallback ? ws.fallbackReason || 'پشتیبان فعال' : 'اصلی فعال'))}</strong>
+              </div>
+            </div>
+            ${renderPoolTable(tetherSources)}
+          </div>
+
+          <div class="cat-pool-card">
+            <div class="cat-pool-head">
+              <div>
+                <h4>
+                  <span>استخر دارایی‌های غیررمزارز</span>
+                  <span class="cat-stat-chip ok">Tabloo اصلی · مهلت ${fmt.format(fallbackHours)} ساعته</span>
+                </h4>
+                <p>برای تمام دسته‌های ارز، طلا و سکه، فلز، انرژی، شاخص و متفرقه، Tabloo منبع اصلی است. منابع جایگزین فقط اگر Tabloo نامعتبر، غیرفعال یا بیش از ${fmt.format(fallbackHours)} ساعت کهنه باشد فعال می‌شوند و به محض بازگشت داده معتبر دوباره به Tabloo برمی‌گردند.</p>
+              </div>
+            </div>
+            <div class="cat-status-grid">
+              <div class="cat-status-cell">
+                <small>آخرین همگام‌سازی Tabloo</small>
+                <strong>${escapeHtml(formatShortTs(tablooSync.lastSuccessAt))}</strong>
+              </div>
+              <div class="cat-status-cell">
+                <small>وضعیت دریافت</small>
+                <strong>${escapeHtml(tablooSync.lastStatus || 'idle')}</strong>
+              </div>
+              <div class="cat-status-cell">
+                <small>تعداد نماد در Tabloo</small>
+                <strong>${fmt.format(domEng.tablooLatestCount || tablooSync.recordsCount || 0)}</strong>
+              </div>
+              <div class="cat-status-cell">
+                <small>دارایی‌های روی پشتیبان</small>
+                <strong style="color:${domFbCount > 0 ? '#d97706' : 'var(--green)'}">${fmt.format(domFbCount)}</strong>
+              </div>
+              <div class="cat-status-cell">
+                <small>ردیف‌های تاریخچه ذخیره‌شده</small>
+                <strong>${fmt.format(sm.sourceHistoryRows || 0)}</strong>
+              </div>
+            </div>
+            <div class="cat-section-card" style="background:var(--bg);margin-bottom:12px">
+              <div class="cat-section-head">
+                <div>
+                  <h4 style="font-size:12.5px">همگام‌سازی کاتالوگ و ایمپورت تاریخچه Tabloo</h4>
+                  <p class="muted" style="margin:0;font-size:11px">زمان‌بندی خودکار: هر ۳۰ دقیقه ${tablooSync.lastVersion ? `· نسخه: <span dir="ltr" style="display:inline-block;unicode-bidi:isolate">${escapeHtml(tablooSync.lastVersion.slice(0, 16))}</span>` : ''}</p>
+                </div>
+                <div style="display:flex;gap:6px;flex-wrap:wrap">
+                  <button class="btn btn-soft" id="btnSyncTabloo" type="button" style="height:32px;padding:0 10px;font-size:11px;border-radius:9px">همگام‌سازی فوری</button>
+                  <button class="btn btn-lime" id="btnStartTablooImport" type="button" style="height:32px;padding:0 10px;font-size:11px;font-weight:800;border-radius:9px">${job && job.status === 'paused' ? 'ادامه ایمپورت' : 'شروع / ادامه ایمپورت'}</button>
+                  <button class="btn btn-soft" id="btnPauseTablooImport" type="button" style="height:32px;padding:0 10px;font-size:11px;border-radius:9px">توقف</button>
+                  <button class="btn btn-soft" id="btnRetryTablooImport" type="button" style="height:32px;padding:0 10px;font-size:11px;border-radius:9px">تلاش مجدد</button>
+                </div>
+              </div>
+              <div class="cat-progress-bar"><span style="width:${pct}%"></span></div>
+              <div style="display:flex;gap:12px;flex-wrap:wrap;font-size:10.5px;color:var(--muted)">
+                <span>نمادها: <strong style="color:var(--ink)">${fmt.format(pc.done || 0)} / ${fmt.format(pc.total || 0)}</strong></span>
+                <span>ذخیره‌شده: <strong style="color:var(--green)">${fmt.format(job?.saved_rows ?? job?.rows_saved ?? 0)}</strong></span>
+                <span>تکراری ردشده: <strong style="color:var(--ink)">${fmt.format(job?.duplicate_rows ?? job?.rows_duplicates ?? 0)}</strong></span>
+                <span>خطادار: <strong style="color:${(pc.failed || 0) > 0 ? 'var(--red)' : 'var(--ink)'}">${fmt.format(pc.failed || 0)}</strong></span>
+              </div>
+            </div>
+            ${renderPoolTable(nonCryptoSources)}
+          </div>
+
+          <div class="cat-pool-card">
+            <div class="cat-pool-head">
+              <div>
+                <h4>
+                  <span>موتور مستقل رمزارزها</span>
+                  <span class="cat-stat-chip ok">ایزوله از Tabloo</span>
+                </h4>
+                <p>دریافت لحظه‌ای قیمت و نمودار رمزارزها کاملاً مستقل از Tabloo و بدون تکرار در جدول کاتالوگ مدیریت می‌شود.</p>
+              </div>
+            </div>
+            <div class="cat-status-grid">
+              <div class="cat-status-cell">
+                <small>وضعیت موتور</small>
+                <strong style="color:${cryptoEng.ok ? 'var(--green)' : '#d97706'}">${cryptoEng.ok ? 'فعال و سالم' : 'نیازمند بررسی'}</strong>
+              </div>
+              <div class="cat-status-cell">
+                <small>صرافی فعال فعلی</small>
+                <strong style="direction:ltr">${escapeHtml(cryptoEng.source || '—')}</strong>
+              </div>
+              <div class="cat-status-cell">
+                <small>تعداد رمزارزها</small>
+                <strong>${fmt.format(cryptoEng.count || 0)}</strong>
+              </div>
+              <div class="cat-status-cell">
+                <small>آخرین دریافت</small>
+                <strong>${escapeHtml(formatShortTs(cryptoEng.checkedAt))}</strong>
+              </div>
+            </div>
+            ${renderPoolTable(cryptoSources)}
           </div>
         `;
+      };
 
-        // رویدادهای منابع API
+      const renderView = () => {
+        container.innerHTML = `
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;gap:10px;flex-wrap:wrap">
+            <div>
+              <h4 style="margin:0 0 4px;font-size:15px;font-weight:900;color:var(--ink)">مدیریت دارایی‌ها، ویترین و منابع قیمت</h4>
+              <p class="muted" style="margin:0;font-size:11.5px">تفکیک‌شده در سه بخش مستقل برای سادگی و شفافیت کامل</p>
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap">
+              ${catState.subView === 'sources' ? '<button class="btn btn-lime" id="adminAddFeedBtn" type="button" style="height:36px;border-radius:10px;font-size:12px;font-weight:800">افزودن API جدید</button>' : ''}
+              <button class="btn btn-soft" id="adminRefreshFeedsList" type="button" style="height:36px;border-radius:10px;font-size:12px">بازخوانی</button>
+            </div>
+          </div>
+
+          <div class="cat-subnav" role="tablist">
+            <button type="button" class="cat-subnav-btn ${catState.subView === 'visibility' ? 'active' : ''}" data-subview="visibility">مدیریت نمایش عمومی (ویترین)</button>
+            <button type="button" class="cat-subnav-btn ${catState.subView === 'assets' ? 'active' : ''}" data-subview="assets">مدیریت دارایی‌ها و دسته‌بندی‌ها</button>
+            <button type="button" class="cat-subnav-btn ${catState.subView === 'sources' ? 'active' : ''}" data-subview="sources">مدیریت منابع قیمت و اولویت‌ها</button>
+          </div>
+
+          ${catState.subView === 'visibility' ? renderVisibilitySubView() : (catState.subView === 'assets' ? renderAssetsSubView() : renderSourcesSubView())}
+        `;
+
+        container.querySelectorAll('[data-subview]').forEach(btn => {
+          btn.onclick = async () => {
+            const next = btn.dataset.subview;
+            if (catState.subView === next) return;
+            catState.subView = next;
+            renderView();
+            if (next === 'visibility' && !catState.visCache) {
+              await loadVisibilityAssets();
+              renderView();
+            } else if (next === 'assets' && catState.activeCat !== 'crypto' && !catState.catAssetsCache[catState.activeCat]) {
+              await loadCategoryAssets(catState.activeCat);
+              renderView();
+            }
+          };
+        });
+
         $('#adminAddFeedBtn')?.addEventListener('click', () => openSourceModal(null));
         $('#adminRefreshFeedsList')?.addEventListener('click', async () => {
           await loadAllCatalogState();
-          if (catState.expandedCat) await loadCategoryAssets(catState.expandedCat);
+          if (catState.subView === 'visibility') await loadVisibilityAssets();
+          if (catState.subView === 'assets' && catState.activeCat !== 'crypto') await loadCategoryAssets(catState.activeCat);
           renderView();
-          toast('اطلاعات منابع و کاتالوگ بازخوانی شد');
+          toast('اطلاعات به‌روزرسانی شد');
+        });
+        $('#jumpToSourcesBtn')?.addEventListener('click', () => {
+          catState.subView = 'sources';
+          renderView();
+        });
+
+        container.querySelectorAll('[data-vis-cat]').forEach(btn => {
+          btn.onclick = async () => {
+            catState.visQuery.categoryId = btn.dataset.visCat;
+            catState.visQuery.offset = 0;
+            catState.visSelected.clear();
+            await loadVisibilityAssets();
+            renderView();
+          };
+        });
+        $('#visApplyFilterBtn')?.addEventListener('click', async () => {
+          catState.visQuery.search = $('#visSearchInput')?.value.trim() || '';
+          catState.visQuery.status = $('#visStatusSelect')?.value || 'priced';
+          catState.visQuery.offset = 0;
+          catState.visSelected.clear();
+          await loadVisibilityAssets();
+          renderView();
+        });
+        $('#visSearchInput')?.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter') $('#visApplyFilterBtn')?.click();
+        });
+        $('#visStatusSelect')?.addEventListener('change', () => $('#visApplyFilterBtn')?.click());
+        $('#visPrevBtn')?.addEventListener('click', async () => {
+          catState.visQuery.offset = Math.max(0, (catState.visQuery.offset || 0) - (catState.visQuery.limit || 40));
+          await loadVisibilityAssets();
+          renderView();
+        });
+        $('#visNextBtn')?.addEventListener('click', async () => {
+          catState.visQuery.offset = (catState.visQuery.offset || 0) + (catState.visQuery.limit || 40);
+          await loadVisibilityAssets();
+          renderView();
+        });
+        container.querySelectorAll('[data-vis-check]').forEach(ch => {
+          ch.onchange = () => {
+            if (ch.checked) catState.visSelected.add(ch.dataset.visCheck);
+            else catState.visSelected.delete(ch.dataset.visCheck);
+            renderView();
+          };
+        });
+        container.querySelectorAll('[data-vis-toggle]').forEach(btn => {
+          btn.onclick = async () => {
+            const assetId = btn.dataset.visToggle;
+            const nextPublic = btn.dataset.visCur !== '1';
+            try {
+              await api(`/api/admin/catalog/assets/${encodeURIComponent(assetId)}`, {
+                method: 'PATCH',
+                body: JSON.stringify({ isPublic: nextPublic })
+              });
+              await loadAllCatalogState();
+              await loadVisibilityAssets();
+              renderView();
+              toast(nextPublic ? 'دارایی در ویترین منتشر شد' : 'دارایی از ویترین مخفی شد');
+            } catch (err) { toast('خطا: ' + err.message); }
+          };
+        });
+        const runBulkVis = async (payload, label) => {
+          try {
+            const res = await api('/api/admin/catalog/assets/bulk-visibility', {
+              method: 'POST',
+              body: JSON.stringify(payload)
+            });
+            catState.visSelected.clear();
+            await loadAllCatalogState();
+            await loadVisibilityAssets();
+            renderView();
+            toast(`${label}: ${fmt.format(res.updated || 0)} دارایی به‌روزرسانی شد`);
+          } catch (err) { toast('خطا: ' + err.message); }
+        };
+        $('#visBulkPublishSel')?.addEventListener('click', () => runBulkVis({ assetIds: Array.from(catState.visSelected), isPublic: true }, 'انتشار'));
+        $('#visBulkHideSel')?.addEventListener('click', () => runBulkVis({ assetIds: Array.from(catState.visSelected), isPublic: false }, 'مخفی‌سازی'));
+        $('#visClearSel')?.addEventListener('click', () => { catState.visSelected.clear(); renderView(); });
+        $('#visBulkPublishAll')?.addEventListener('click', () => {
+          askConfirm('همه دارایی‌های قیمت‌دار این فیلتر در ویترین عمومی منتشر شوند؟', () =>
+            runBulkVis({ categoryId: catState.visQuery.categoryId, search: catState.visQuery.search, status: 'priced', isPublic: true }, 'انتشار')
+          );
+        });
+        $('#visBulkHideAll')?.addEventListener('click', () => {
+          askConfirm('همه نتایج این فیلتر از ویترین عمومی مخفی شوند؟', () =>
+            runBulkVis({ categoryId: catState.visQuery.categoryId, search: catState.visQuery.search, status: catState.visQuery.status === 'all' ? '' : catState.visQuery.status, isPublic: false }, 'مخفی‌سازی')
+          );
+        });
+
+        container.querySelectorAll('[data-asset-tab]').forEach(btn => {
+          btn.onclick = async () => {
+            catState.activeCat = btn.dataset.assetTab;
+            renderView();
+            if (catState.activeCat !== 'crypto' && !catState.catAssetsCache[catState.activeCat]) {
+              await loadCategoryAssets(catState.activeCat);
+              renderView();
+            }
+          };
+        });
+        $('#astApplyFilterBtn')?.addEventListener('click', async () => {
+          const cid = catState.activeCat;
+          catState.catQuery[cid] = {
+            search: $('#astSearchInput')?.value.trim() || '',
+            status: $('#astStatusSelect')?.value || 'all',
+            offset: 0,
+            limit: 30
+          };
+          await loadCategoryAssets(cid);
+          renderView();
+        });
+        $('#astSearchInput')?.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter') $('#astApplyFilterBtn')?.click();
+        });
+        $('#astPrevBtn')?.addEventListener('click', async () => {
+          const cid = catState.activeCat;
+          const q = catState.catQuery[cid] || { search: '', status: 'all', offset: 0, limit: 30 };
+          q.offset = Math.max(0, (q.offset || 0) - (q.limit || 30));
+          catState.catQuery[cid] = q;
+          await loadCategoryAssets(cid);
+          renderView();
+        });
+        $('#astNextBtn')?.addEventListener('click', async () => {
+          const cid = catState.activeCat;
+          const q = catState.catQuery[cid] || { search: '', status: 'all', offset: 0, limit: 30 };
+          q.offset = (q.offset || 0) + (q.limit || 30);
+          catState.catQuery[cid] = q;
+          await loadCategoryAssets(cid);
+          renderView();
+        });
+        container.querySelectorAll('[data-asset-edit]').forEach(b => {
+          b.onclick = () => {
+            const cid = catState.activeCat;
+            const a = (catState.catAssetsCache[cid]?.assets || []).find(x => x.id === b.dataset.assetEdit);
+            if (a) openAssetEditModal(a, cid);
+          };
         });
 
         container.querySelectorAll('[data-src-up]').forEach(b => {
@@ -923,7 +1307,7 @@ async function renderAdmin() {
               await api(`/api/admin/sources/${encodeURIComponent(b.dataset.srcToggle)}/toggle`, { method: 'POST' });
               await loadAllCatalogState();
               renderView();
-              toast('وضعیت منبع API تغییر کرد');
+              toast('وضعیت منبع تغییر کرد');
             } catch (err) { toast('خطا: ' + err.message); }
           };
         });
@@ -941,8 +1325,9 @@ async function renderAdmin() {
             try {
               const res = await api(`/api/admin/sources/${encodeURIComponent(id)}/test`, { method: 'POST' });
               if (Array.isArray(res?.sources)) catState.sources = res.sources;
+              await loadAllCatalogState();
               renderView();
-              toast(res.ok ? `اتصال برقرار شد (${res.httpStatus || 200}${res.pingMs ? ` · ${res.pingMs}ms` : ''})` : (res.error || `خطا در اتصال (${res.httpStatus || 0})`));
+              toast(res.ok ? `اتصال برقرار شد (${res.protocol === 'wss' ? `WSS · ${Number(res.sample?.price || 0).toLocaleString('en-US')} IRT` : (res.httpStatus || 200)}${res.pingMs ? ` · ${res.pingMs}ms` : ''})` : (res.error || `خطا در اتصال (${res.httpStatus || 0})`));
             } catch (err) {
               toast('خطا در تست اتصال: ' + err.message);
             }
@@ -955,7 +1340,6 @@ async function renderAdmin() {
               try {
                 await api(`/api/admin/sources/${encodeURIComponent(id)}`, { method: 'DELETE' });
                 await loadAllCatalogState();
-                if (catState.expandedCat) await loadCategoryAssets(catState.expandedCat);
                 renderView();
                 toast('منبع حذف شد و دارایی‌ها/تاریخچه حفظ شدند');
               } catch (err) { toast('خطا: ' + err.message); }
@@ -963,7 +1347,6 @@ async function renderAdmin() {
           };
         });
 
-        // رویدادهای همگام‌سازی و ایمپورت Tabloo
         $('#btnSyncTabloo')?.addEventListener('click', async (ev) => {
           const btn = ev.currentTarget;
           btn.disabled = true;
@@ -971,23 +1354,21 @@ async function renderAdmin() {
           try {
             const res = await api('/api/admin/catalog/sync-tabloo', { method: 'POST', body: JSON.stringify({ force: true, includeHistoryIndex: true }) });
             await loadAllCatalogState();
-            if (catState.expandedCat) await loadCategoryAssets(catState.expandedCat);
             renderView();
-            toast(res.ok ? `همگام‌سازی انجام شد (${fmt.format(res.totalNonCryptoAssets || 0)} نماد غیرازمزارز)` : ('خطا: ' + (res.error || 'ناموفق')));
+            toast(res.ok ? `همگام‌سازی انجام شد (${fmt.format(res.totalNonCryptoAssets || 0)} نماد غیررمزارز)` : ('خطا: ' + (res.error || 'ناموفق')));
           } catch (err) {
             btn.disabled = false;
-            btn.textContent = 'همگام‌سازی کاتالوگ و قیمت';
+            btn.textContent = 'همگام‌سازی فوری';
             toast('خطا در همگام‌سازی Tabloo: ' + err.message);
           }
         });
         $('#btnStartTablooImport')?.addEventListener('click', async (ev) => {
           const btn = ev.currentTarget;
           btn.disabled = true;
-          btn.textContent = 'در حال ایمپورت دسته…';
+          btn.textContent = 'در حال ایمپورت…';
           try {
             const res = await api('/api/admin/imports/tabloo/start', { method: 'POST', body: JSON.stringify({ maxSymbols: 5, batchSize: 200 }) });
             await loadAllCatalogState();
-            if (catState.expandedCat) await loadCategoryAssets(catState.expandedCat);
             renderView();
             const sr = res?.stepResult || {};
             toast(`دسته ایمپورت اجرا شد: ${fmt.format(sr.saved || 0)} ردیف جدید · ${fmt.format(sr.duplicates || 0)} تکراری`);
@@ -1012,93 +1393,12 @@ async function renderAdmin() {
             toast(`تلاش مجدد انجام شد: ${fmt.format(res?.stepResult?.saved || 0)} ردیف جدید`);
           } catch (err) { toast('خطا: ' + err.message); }
         });
-
-        // رویدادهای آکاردئون ۷ دسته‌بندی
-        container.querySelectorAll('[data-cat-toggle]').forEach(b => {
-          b.onclick = async () => {
-            const cid = b.dataset.catToggle;
-            if (catState.expandedCat === cid) {
-              catState.expandedCat = null;
-              renderView();
-              return;
-            }
-            catState.expandedCat = cid;
-            renderView();
-            if (cid !== 'crypto' && !catState.catAssetsCache[cid]) {
-              await loadCategoryAssets(cid);
-              renderView();
-            }
-          };
-        });
-        container.querySelectorAll('[data-cat-apply]').forEach(b => {
-          b.onclick = async () => {
-            const cid = b.dataset.catApply;
-            const search = container.querySelector(`[data-cat-search="${CSS.escape(cid)}"]`)?.value || '';
-            const status = container.querySelector(`[data-cat-status="${CSS.escape(cid)}"]`)?.value || 'all';
-            catState.catQuery[cid] = { search, status, offset: 0, limit: 30 };
-            await loadCategoryAssets(cid);
-            renderView();
-          };
-        });
-        container.querySelectorAll('[data-cat-prev]').forEach(b => {
-          b.onclick = async () => {
-            const cid = b.dataset.catPrev;
-            const q = catState.catQuery[cid] || { search: '', status: 'all', offset: 0, limit: 30 };
-            q.offset = Math.max(0, (q.offset || 0) - (q.limit || 30));
-            catState.catQuery[cid] = q;
-            await loadCategoryAssets(cid);
-            renderView();
-          };
-        });
-        container.querySelectorAll('[data-cat-next]').forEach(b => {
-          b.onclick = async () => {
-            const cid = b.dataset.catNext;
-            const q = catState.catQuery[cid] || { search: '', status: 'all', offset: 0, limit: 30 };
-            q.offset = (q.offset || 0) + (q.limit || 30);
-            catState.catQuery[cid] = q;
-            await loadCategoryAssets(cid);
-            renderView();
-          };
-        });
-        container.querySelectorAll('[data-cat-check]').forEach(ch => {
-          ch.onchange = () => {
-            const cid = ch.dataset.catCheck;
-            const set = catState.selectedByCat[cid] || new Set();
-            if (ch.checked) set.add(ch.dataset.assetId);
-            else set.delete(ch.dataset.assetId);
-            catState.selectedByCat[cid] = set;
-            renderView();
-          };
-        });
-        container.querySelectorAll('[data-bulk-apply]').forEach(b => {
-          b.onclick = async () => {
-            const cid = b.dataset.bulkApply;
-            const ids = Array.from(catState.selectedByCat[cid] || []);
-            if (!ids.length) { toast('ابتدا حداقل یک دارایی را انتخاب کنید.'); return; }
-            const apiSourceId = container.querySelector(`[data-bulk-src="${CSS.escape(cid)}"]`)?.value || '';
-            try {
-              const res = await api('/api/admin/catalog/bulk-map', { method: 'POST', body: JSON.stringify({ assetIds: ids, apiSourceId, isPrimary: false }) });
-              catState.selectedByCat[cid] = new Set();
-              await loadAllCatalogState();
-              await loadCategoryAssets(cid);
-              renderView();
-              toast(`اتصال گروهی انجام شد (${fmt.format(res.updated || 0)} مورد)`);
-            } catch (err) { toast('خطا: ' + err.message); }
-          };
-        });
-        container.querySelectorAll('[data-asset-edit]').forEach(b => {
-          b.onclick = () => {
-            const cid = b.dataset.assetCat;
-            const a = (catState.catAssetsCache[cid]?.assets || []).find(x => x.id === b.dataset.assetEdit);
-            if (a) openAssetEditModal(a, cid);
-          };
-        });
       };
 
-      await loadAllCatalogState();
+      await Promise.all([loadAllCatalogState(), loadVisibilityAssets()]);
       renderView();
     } catch (e) {
-      container.innerHTML = `<div class="empty">خطا در بارگذاری مدیریت منابع قیمت: ${escapeHtml(e.message)}</div>`;
+      container.innerHTML = `<div class="empty">خطا در بارگذاری مدیریت دارایی‌ها و منابع: ${escapeHtml(e.message)}</div>`;
     }
 
   } else if (activeAdminTab === 'users') {

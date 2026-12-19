@@ -163,6 +163,7 @@ export function startPriceRefreshScheduler(
       stopped = true;
       clearInterval(intervalId);
       clearTimeout(timeoutId);
+      try { ctx.tetherWsMonitor?.stop?.(); } catch {}
     },
     isRunning() {
       return !stopped;

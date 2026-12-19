@@ -13,6 +13,7 @@ import {
   fetchCryptoTickersWithFallback,
   fetchDomesticAndTetherBatch
 } from '../../shared/providers/index.js';
+import { listPublicPricedCatalogAssets } from '../../shared/catalog/service.js';
 import { nowS, IN_FLIGHT_WAIT_MS, isInFlightStateActive, waitForCoordinationState } from '../http.js';
 import { getSystemFeeds, hasPricesKv } from '../services/settings.js';
 import { checkAlerts } from '../services/alerts.js';
@@ -179,7 +180,15 @@ export async function refreshPricesLocal(env, force = false, skipSideEffects = f
         sysFeeds = await getSystemFeeds(env, true);
       } catch {}
 
-      const { tetherResult, domesticRecords, resolvedDomesticIds, sourcesSummary } = await fetchDomesticAndTetherBatch({
+      const {
+        tetherResult,
+        domesticRecords,
+        resolvedDomesticIds,
+        sourcesSummary,
+        fallbackReasons,
+        tablooLatestCount,
+        tablooPublishedTs
+      } = await fetchDomesticAndTetherBatch({
         fetchJson: fetchJSON,
         fetchBonbast: (nowSec) => fetchBonbastData({ nowSec }),
         getPrevCloses: getDomesticPrevCloses,
@@ -200,7 +209,10 @@ export async function refreshPricesLocal(env, force = false, skipSideEffects = f
       feeds.tether = {
         ok: usdtResolved,
         checkedAt: t,
-        source: usdtSourceUsed || feeds.tether?.source || null
+        source: usdtSourceUsed || feeds.tether?.source || null,
+        usedFallback: Boolean(tetherResult.usedFallback),
+        fallbackReason: tetherResult.fallbackReason || null,
+        transport: tetherResult.transport || (usdtSourceUsed === 'nobitex_ws' ? 'wss_snapshot' : 'rest')
       };
 
       const persistedDomesticIds = new Set();
@@ -217,15 +229,46 @@ export async function refreshPricesLocal(env, force = false, skipSideEffects = f
           checkedAt: t,
           count: persistedDomesticIds.size,
           source: primarySrc,
-          sources: sourcesSummary
+          sources: sourcesSummary,
+          fallbackReasons: fallbackReasons || {},
+          tablooLatestCount: Number(tablooLatestCount || 0),
+          tablooPublishedTs: tablooPublishedTs || null
         };
       } else {
         feeds.domestic = {
           ok: false,
           checkedAt: t,
           error: 'no_fresh_domestic_source',
-          fallback: 'cached_values_preserved'
+          fallback: 'cached_values_preserved',
+          tablooLatestCount: Number(tablooLatestCount || 0)
         };
+      }
+
+      // Bake public non-crypto catalog assets into showcase snapshot inside refresh cycle (zero per-user D1 reads)
+      if (env && env.DB) {
+        try {
+          const pubAssets = await listPublicPricedCatalogAssets(env);
+          for (const pa of pubAssets) {
+            if (!pa || !(pa.price > 0) || pa.categoryId === 'crypto') continue;
+            if (persistedDomesticIds.has(pa.id) || (pa.id === 'usdt' && usdtResolved)) {
+              if (items[pa.id]) {
+                items[pa.id].cat = pa.categoryId;
+                if (pa.displayUnit) items[pa.id].displayUnit = pa.displayUnit;
+                if (pa.unitSize && pa.unitSize !== 1) items[pa.id].unitSize = pa.unitSize;
+              }
+              continue;
+            }
+            put(pa.id, pa.price, null, pa.primarySourceId || 'tabloo', pa.priceTimestamp || null, pa.currency || 'UNKNOWN', {
+              kind: 'domestic',
+              name: pa.nameFa,
+              sym: pa.symbol,
+              cat: pa.categoryId,
+              displayUnit: pa.displayUnit,
+              unitSize: pa.unitSize,
+              icon: pa.icon || undefined
+            });
+          }
+        } catch {}
       }
     };
 
