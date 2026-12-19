@@ -26,6 +26,7 @@ import { refreshPrices } from '../market/refresh.js';
 import { buildAndPersistServerSparks } from '../market/sparks.js';
 import { buildAndPersistServerHistoryBundle } from '../market/history.js';
 import { rollupAndPrunePriceHistory, runHourlyIncrementalRollup } from '../market/history-rollup.js';
+import { syncTablooCatalogAndPrices } from '../services/catalog.js';
 
 export async function runCron(env, opts = {}) {
   const t = nowS();
@@ -144,6 +145,14 @@ export async function runCron(env, opts = {}) {
     }
   }
   const currentSparks = getIsolateSparksSnapshot();
+  let tablooSync = null;
+  if (env && env.DB && source === 'cron') {
+    try {
+      tablooSync = await syncTablooCatalogAndPrices(env, { force: false, nowSec: t, includeHistoryIndex: false });
+    } catch (e) {
+      console.error('tabloo periodic sync error:', e?.message);
+    }
+  }
   return {
     sent,
     updated: refreshed?.updated || [],
@@ -154,7 +163,8 @@ export async function runCron(env, opts = {}) {
       ? Object.keys(sparksSnap.sparks || {}).length
       : Object.keys(currentSparks?.sparks || {}).length,
     historyBundleId: historyBundle?.bundleId || null,
-    historyBundleSeq: historyBundle?.bundleSeq || 0
+    historyBundleSeq: historyBundle?.bundleSeq || 0,
+    tablooSync
   };
 }
 

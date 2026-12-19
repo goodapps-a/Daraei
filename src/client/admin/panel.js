@@ -250,31 +250,505 @@ async function renderAdmin() {
     } catch {}
 
   } else if (activeAdminTab === 'api_feeds') {
-    container.innerHTML = '<div class="muted" style="padding:20px;text-align:center">در حال بارگذاری لیست APIها و فیدهای سیستم…</div>';
+    container.innerHTML = '<div class="muted" style="padding:20px;text-align:center">در حال بارگذاری مدیریت منابع قیمت، APIها و کاتالوگ دارایی‌ها…</div>';
     try {
       const formatFeedPing = (f) => {
-        if (Number(f?.pingMs) > 0) return escapeHtml(String(f.pingMs)) + ' ms';
+        const ms = f?.lastPingMs ?? f?.pingMs;
+        if (Number(ms) > 0) return escapeHtml(String(ms)) + ' ms';
         if (f?.timerLimited) return '&lt; 1 ms';
         return '—';
       };
-      const renderApiFeeds = async (prefetchedFeeds = null) => {
-        const feeds = Array.isArray(prefetchedFeeds) ? prefetchedFeeds : ((await api('/api/admin/feeds')).feeds || []);
-        const activeCount = feeds.filter(f => getFeedStatusMeta(f).isActive).length;
+      const formatShortTs = (ts) => {
+        if (!ts || Number(ts) <= 0) return '—';
+        try {
+          const d = new Date(Number(ts) * 1000);
+          return d.toLocaleDateString('fa-IR', { month: 'numeric', day: 'numeric' }) + ' · ' + d.toLocaleTimeString('fa-IR', { hour: '2-digit', minute: '2-digit', hour12: false });
+        } catch {
+          return '—';
+        }
+      };
+      const formatAssetPriceBadge = (a) => {
+        if (a.priceStatus !== 'priced' || !(Number(a.latestPrice) > 0)) return '<span class="cat-stat-chip">بدون قیمت</span>';
+        const cur = a.baseCurrency || 'IRT';
+        const curLabel = cur === 'IRT' ? 'تومان' : (cur === 'POINTS' ? 'واحد' : cur);
+        const valStr = Number(a.latestPrice).toLocaleString('en-US', { maximumFractionDigits: cur === 'IRT' ? 0 : 4 });
+        return `<strong style="direction:ltr;unicode-bidi:isolate;font-size:12px;color:var(--ink)">${valStr} <small style="color:var(--muted);font-weight:700">${escapeHtml(curLabel)}</small></strong>`;
+      };
+      const catState = {
+        sources: [],
+        adapters: [],
+        summary: null,
+        categories: [],
+        importStatus: null,
+        expandedCat: null,
+        catQuery: {},
+        catAssetsCache: {},
+        selectedByCat: {}
+      };
+
+      const SOURCE_TYPE_LABELS = {
+        crypto: 'رمزارز (مستقل)',
+        domestic: 'بازار داخلی',
+        tether: 'تتر (مستقل)',
+        external_catalog: 'کاتالوگ خارجی',
+        websocket: 'WebSocket',
+        custom: 'سفارشی REST'
+      };
+      const AUTH_LABELS = {
+        none: 'بدون احراز هویت',
+        bearer_env: 'Bearer از متغیر محیطی',
+        header_env: 'X-API-Key از متغیر محیطی',
+        basic_env: 'Basic از متغیر محیطی'
+      };
+      const HISTORY_STATUS_LABELS = {
+        active: 'تاریخچه فعال',
+        partial: 'تاریخچه جزئی',
+        available: 'آماده ایمپورت',
+        no_history: 'بدون تاریخچه',
+        failed: 'خطای ایمپورت'
+      };
+
+      const loadAllCatalogState = async () => {
+        const [srcRes, catRes, impRes] = await Promise.all([
+          api('/api/admin/sources'),
+          api('/api/admin/categories'),
+          api('/api/admin/imports/status')
+        ]);
+        catState.sources = Array.isArray(srcRes?.sources) ? srcRes.sources : [];
+        catState.adapters = Array.isArray(srcRes?.adapters) ? srcRes.adapters : [];
+        catState.summary = srcRes?.summary || null;
+        catState.categories = Array.isArray(catRes?.categories) ? catRes.categories : [];
+        catState.importStatus = impRes || null;
+      };
+
+      const loadCategoryAssets = async (catId) => {
+        if (catId === 'crypto') return;
+        const q = catState.catQuery[catId] || { search: '', status: 'all', offset: 0, limit: 30 };
+        const params = new URLSearchParams({
+          categoryId: catId,
+          search: q.search || '',
+          status: q.status === 'all' ? '' : q.status,
+          limit: String(q.limit || 30),
+          offset: String(q.offset || 0)
+        });
+        const res = await api(`/api/admin/catalog/assets?${params.toString()}`);
+        catState.catAssetsCache[catId] = res;
+      };
+
+      const openSourceModal = (existing = null) => {
+        const isEdit = Boolean(existing);
+        const cfg = existing?.configJson || {};
+        const adapterOpts = (catState.adapters.length ? catState.adapters : [
+          { key: 'custom_json_rest', labelFa: 'REST JSON سفارشی (نگاشت مسیر داده)' },
+          { key: 'tabloo_tgju', labelFa: 'Tabloo (TGJU غیرازمزارز)' },
+          { key: 'nerkhara', labelFa: 'NerkhAra' },
+          { key: 'bonbast', labelFa: 'Bonbast' },
+          { key: 'wallex_rest', labelFa: 'Wallex REST' },
+          { key: 'websocket_unsupported', labelFa: 'WebSocket (غیرفعال / ناموجود)' }
+        ]).map(ad => `<option value="${escapeHtml(ad.key)}" ${(existing?.adapterKey || 'custom_json_rest') === ad.key ? 'selected' : ''}>${escapeHtml(ad.labelFa)}</option>`).join('');
+
+        openModal(isEdit ? `ویرایش منبع: ${existing.name}` : 'افزودن API جدید به مدیریت مرکزی', `
+          <div style="display:flex;flex-direction:column;gap:8px">
+            <div class="cat-modal-scroll">
+            <div class="cat-modal-grid">
+              <div class="field">
+                <label>نام منبع</label>
+                <input id="srcName" value="${escapeHtml(existing?.name || '')}" placeholder="مثلاً TGJU Custom REST" required>
+              </div>
+              <div class="field">
+                <label>شناسه داخلی (انگلیسی)</label>
+                <input id="srcId" value="${escapeHtml(existing?.id || '')}" placeholder="مثلاً f_my_api" style="direction:ltr;text-align:left" ${isEdit ? 'disabled' : ''}>
+              </div>
+            </div>
+            <div class="cat-modal-grid">
+              <div class="field">
+                <label>آدرس پایه (فقط HTTPS عمومی)</label>
+                <input id="srcBaseUrl" value="${escapeHtml(existing?.baseUrl || existing?.url || '')}" placeholder="https://api.example.com" style="direction:ltr;text-align:left" required>
+              </div>
+              <div class="field">
+                <label>مسیر Endpoint (اختیاری)</label>
+                <input id="srcEndpoint" value="${escapeHtml(existing?.endpoint || '')}" placeholder="/v1/prices" style="direction:ltr;text-align:left">
+              </div>
+            </div>
+            <div class="cat-modal-grid">
+              <div class="field">
+                <label>نوع منبع</label>
+                <select id="srcType">
+                  <option value="domestic" ${(existing?.sourceType || '') === 'domestic' ? 'selected' : ''}>بازار داخلی</option>
+                  <option value="external_catalog" ${(existing?.sourceType || '') === 'external_catalog' ? 'selected' : ''}>کاتالوگ خارجی</option>
+                  <option value="custom" ${(!existing || existing?.sourceType === 'custom') ? 'selected' : ''}>سفارشی REST</option>
+                  <option value="tether" ${(existing?.sourceType || '') === 'tether' ? 'selected' : ''}>تتر</option>
+                  <option value="crypto" ${(existing?.sourceType || '') === 'crypto' ? 'selected' : ''}>رمزارز (مستقل)</option>
+                  <option value="websocket" ${(existing?.sourceType || '') === 'websocket' ? 'selected' : ''}>WebSocket (پشتیبانی‌نشده)</option>
+                </select>
+              </div>
+              <div class="field">
+                <label>آداپتور پردازش داده</label>
+                <select id="srcAdapter">${adapterOpts}</select>
+              </div>
+            </div>
+            <div class="cat-modal-grid">
+              <div class="field">
+                <label>روش HTTP</label>
+                <select id="srcMethod">
+                  <option value="GET" ${(existing?.method || 'GET') === 'GET' ? 'selected' : ''}>GET</option>
+                  <option value="POST" ${(existing?.method || '') === 'POST' ? 'selected' : ''}>POST</option>
+                </select>
+              </div>
+              <div class="field">
+                <label>محدودیت نرخ (درخواست/دقیقه)</label>
+                <input id="srcRateLimit" type="number" min="1" max="1000" value="${escapeHtml(String(existing?.rateLimitPerMin || 60))}" style="direction:ltr;text-align:left">
+              </div>
+            </div>
+            <div class="cat-modal-grid">
+              <div class="field">
+                <label>احراز هویت (بدون ذخیره کلید خام)</label>
+                <select id="srcAuthType">
+                  <option value="none" ${(existing?.authType || 'none') === 'none' ? 'selected' : ''}>بدون احراز هویت</option>
+                  <option value="bearer_env" ${(existing?.authType || '') === 'bearer_env' ? 'selected' : ''}>Bearer Token از Secret سرور</option>
+                  <option value="header_env" ${(existing?.authType || '') === 'header_env' ? 'selected' : ''}>X-API-Key از Secret سرور</option>
+                  <option value="basic_env" ${(existing?.authType || '') === 'basic_env' ? 'selected' : ''}>Basic Auth از Secret سرور</option>
+                </select>
+              </div>
+              <div class="field">
+                <label>نام متغیر محیطی Secret (اختیاری)</label>
+                <input id="srcSecretName" value="${escapeHtml(existing?.authSecretName || '')}" placeholder="مثلاً MY_PROVIDER_API_KEY" style="direction:ltr;text-align:left">
+              </div>
+            </div>
+            <div id="customJsonCfgBox" style="background:var(--bg);border:1px solid var(--line);border-radius:10px;padding:10px;font-size:11px;display:${(existing?.adapterKey || 'custom_json_rest') === 'custom_json_rest' ? 'block' : 'none'}">
+              <div style="font-weight:800;color:var(--ink);margin-bottom:6px">تنظیمات مسیر JSON (امن و بدون اجرای کد):</div>
+              <div class="cat-modal-grid">
+                <div class="field"><label>مسیر قیمت (pricePath)</label><input id="cfgPricePath" value="${escapeHtml(cfg.pricePath || '')}" placeholder="data.items.0.price" style="direction:ltr;text-align:left"></div>
+                <div class="field"><label>مسیر نماد (symbolPath)</label><input id="cfgSymbolPath" value="${escapeHtml(cfg.symbolPath || '')}" placeholder="data.items.0.symbol" style="direction:ltr;text-align:left"></div>
+                <div class="field"><label>واحد (unit)</label><input id="cfgUnit" value="${escapeHtml(cfg.unit || '')}" placeholder="toman / gram / barrel" style="direction:ltr;text-align:left"></div>
+                <div class="field"><label>ارز مبنا (currency)</label><input id="cfgCurrency" value="${escapeHtml(cfg.currency || 'IRT')}" placeholder="IRT / USD / POINTS" style="direction:ltr;text-align:left"></div>
+              </div>
+            </div>
+            <div style="font-size:11px;color:var(--muted);line-height:1.6">
+              کلیدهای محرمانه در دیتابیس ذخیره نمی‌شوند؛ فقط نام متغیر محیطی سرور ثبت می‌شود. آدرس‌های محلی و WebSocket فعال نمی‌شوند.
+            </div>
+            </div>
+            <div class="form-actions" style="margin-top:4px;padding-top:10px;border-top:1px solid var(--line)">
+              <button class="btn btn-lime" id="submitSrcModal" type="button" style="height:40px;font-weight:800">${isEdit ? 'ذخیره تغییرات' : 'ثبت منبع API'}</button>
+              <button class="btn btn-soft" id="cancelSrcModal" type="button" style="height:40px">انصراف</button>
+            </div>
+          </div>
+        `);
+
+        $('#srcAdapter')?.addEventListener('change', (ev) => {
+          const box = $('#customJsonCfgBox');
+          if (box) box.style.display = ev.target.value === 'custom_json_rest' ? 'block' : 'none';
+        });
+        $('#cancelSrcModal').onclick = closeModal;
+        $('#submitSrcModal').onclick = async () => {
+          const adapterKey = $('#srcAdapter').value;
+          const payload = {
+            id: isEdit ? existing.id : ($('#srcId').value.trim() || undefined),
+            name: $('#srcName').value.trim(),
+            baseUrl: $('#srcBaseUrl').value.trim(),
+            endpoint: $('#srcEndpoint').value.trim(),
+            sourceType: $('#srcType').value,
+            adapterKey,
+            method: $('#srcMethod').value,
+            rateLimitPerMin: Number($('#srcRateLimit').value) || 60,
+            authType: $('#srcAuthType').value,
+            authSecretName: $('#srcSecretName').value.trim(),
+            configJson: adapterKey === 'custom_json_rest' ? {
+              pricePath: $('#cfgPricePath')?.value.trim() || '',
+              symbolPath: $('#cfgSymbolPath')?.value.trim() || '',
+              unit: $('#cfgUnit')?.value.trim() || '',
+              currency: $('#cfgCurrency')?.value.trim() || 'IRT'
+            } : (existing?.configJson || {})
+          };
+          if (!payload.name || !payload.baseUrl) {
+            toast('نام و آدرس پایه الزامی است.');
+            return;
+          }
+          try {
+            if (isEdit) {
+              await api(`/api/admin/sources/${encodeURIComponent(existing.id)}`, { method: 'PUT', body: JSON.stringify(payload) });
+              toast('تنظیمات منبع API ذخیره شد');
+            } else {
+              await api('/api/admin/sources', { method: 'POST', body: JSON.stringify(payload) });
+              toast('منبع API جدید ثبت شد');
+            }
+            closeModal();
+            await loadAllCatalogState();
+            renderView();
+          } catch (err) {
+            toast('خطا: ' + err.message);
+          }
+        };
+      };
+
+      const openAssetEditModal = (a, catId) => {
+        const catOpts = catState.categories.map(c =>
+          `<option value="${escapeHtml(c.id)}" ${a.categoryId === c.id ? 'selected' : ''}>${escapeHtml(c.nameFa)}</option>`
+        ).join('');
+        const srcOpts = catState.sources.filter(s => !(a.id === 'usdt' && s.id === 'f_tabloo')).map(s =>
+          `<option value="${escapeHtml(s.id)}">${escapeHtml(s.name)} (${escapeHtml(s.id)})</option>`
+        ).join('');
+
+        openModal(`مدیریت دارایی: ${a.nameFa}`, `
+          <div style="display:flex;flex-direction:column;gap:12px">
+            <div class="cat-modal-grid">
+              <div class="field">
+                <label>نام فارسی</label>
+                <input id="astNameFa" value="${escapeHtml(a.nameFa || '')}">
+              </div>
+              <div class="field">
+                <label>دسته‌بندی اصلی</label>
+                <select id="astCategory">${catOpts}</select>
+              </div>
+            </div>
+            <div class="cat-modal-grid">
+              <div class="field">
+                <label>آیکون (کد پرچم/دارایی یا cat:...)</label>
+                <input id="astIcon" value="${escapeHtml(a.icon || '')}" style="direction:ltr;text-align:left">
+              </div>
+              <div class="field" style="display:flex;align-items:center;gap:14px;padding-top:18px">
+                <label style="display:flex;align-items:center;gap:6px;margin:0;font-size:12px"><input type="checkbox" id="astActive" ${a.isActive ? 'checked' : ''}> فعال</label>
+                <label style="display:flex;align-items:center;gap:6px;margin:0;font-size:12px"><input type="checkbox" id="astPublic" ${a.isPublic ? 'checked' : ''}> نمایش عمومی</label>
+                <label style="display:flex;align-items:center;gap:6px;margin:0;font-size:12px"><input type="checkbox" id="astReview" ${a.needsReview ? 'checked' : ''}> نیازمند بازبینی</label>
+              </div>
+            </div>
+            <div style="background:var(--bg);border:1px solid var(--line);border-radius:10px;padding:10px">
+              <div style="font-size:11.5px;font-weight:800;margin-bottom:6px">منابع قیمت متصل به این دارایی (اصلی و جایگزین‌ها):</div>
+              <div class="cat-mapping-list" style="margin-bottom:8px">
+                ${(a.mappings || []).length ? (a.mappings || []).map(mp => `
+                  <span class="cat-mapping-tag ${mp.isPrimary ? 'primary' : ''}">
+                    <strong>${mp.isPrimary ? 'اصلی' : 'پشتیبان #' + mp.priority}:</strong> ${escapeHtml(mp.sourceName || mp.apiSourceId)}
+                    <span style="direction:ltr;color:var(--muted)">(${escapeHtml(mp.externalSymbol)})</span>
+                    <button type="button" data-del-map="${escapeHtml(String(mp.id))}" style="border:0;background:transparent;color:var(--red);cursor:pointer;font-weight:900;padding:0 2px" title="جدا کردن منبع">×</button>
+                  </span>
+                `).join('') : '<span class="muted" style="font-size:11px">هیچ منبعی متصل نشده است.</span>'}
+              </div>
+              <div class="cat-toolbar" style="margin-bottom:0">
+                <select id="mapAddSource" style="flex:1 1 150px">${srcOpts}</select>
+                <input id="mapAddSym" class="search" placeholder="نماد در API" value="${escapeHtml(a.externalId || a.symbol || a.id)}" style="flex:1 1 120px;direction:ltr;text-align:left">
+                <label style="display:flex;align-items:center;gap:4px;font-size:11px"><input type="checkbox" id="mapAddPrimary"> اصلی</label>
+                <button class="btn btn-soft" id="mapAddBtn" type="button" style="height:36px;padding:0 10px;font-size:11px">افزودن پیوند</button>
+              </div>
+            </div>
+            <div class="form-actions">
+              <button class="btn btn-lime" id="saveAssetBtn" type="button" style="height:40px;font-weight:800">ذخیره تغییرات دارایی</button>
+              <button class="btn btn-soft" id="cancelAssetBtn" type="button" style="height:40px">بستن</button>
+            </div>
+          </div>
+        `);
+
+        $('#cancelAssetBtn').onclick = closeModal;
+        $('#saveAssetBtn').onclick = async () => {
+          try {
+            await api(`/api/admin/catalog/assets/${encodeURIComponent(a.id)}`, {
+              method: 'PUT',
+              body: JSON.stringify({
+                nameFa: $('#astNameFa').value.trim(),
+                categoryId: $('#astCategory').value,
+                icon: $('#astIcon').value.trim(),
+                isActive: $('#astActive').checked,
+                isPublic: $('#astPublic').checked,
+                needsReview: $('#astReview').checked
+              })
+            });
+            closeModal();
+            toast('اطلاعات دارایی بروزرسانی شد');
+            await loadAllCatalogState();
+            await loadCategoryAssets(catId);
+            if ($('#astCategory').value !== catId) await loadCategoryAssets($('#astCategory').value);
+            renderView();
+          } catch (err) {
+            toast('خطا: ' + err.message);
+          }
+        };
+        $('#mapAddBtn').onclick = async () => {
+          try {
+            const res = await api(`/api/admin/catalog/assets/${encodeURIComponent(a.id)}/mappings`, {
+              method: 'POST',
+              body: JSON.stringify({
+                apiSourceId: $('#mapAddSource').value,
+                externalSymbol: $('#mapAddSym').value.trim() || a.id,
+                isPrimary: $('#mapAddPrimary').checked,
+                priority: $('#mapAddPrimary').checked ? 1 : ((a.mappings?.length || 0) + 2)
+              })
+            });
+            toast('پیوند API ثبت شد');
+            await loadAllCatalogState();
+            await loadCategoryAssets(catId);
+            if (res?.asset) openAssetEditModal(res.asset, catId);
+            renderView();
+          } catch (err) {
+            toast('خطا: ' + err.message);
+          }
+        };
+        document.querySelectorAll('[data-del-map]').forEach(btn => {
+          btn.onclick = async () => {
+            try {
+              await api(`/api/admin/catalog/assets/${encodeURIComponent(a.id)}/mappings/${encodeURIComponent(btn.dataset.delMap)}`, { method: 'DELETE' });
+              toast('پیوند منبع جدا شد (دارایی و تاریخچه حفظ شدند)');
+              await loadAllCatalogState();
+              await loadCategoryAssets(catId);
+              const refreshed = (catState.catAssetsCache[catId]?.assets || []).find(x => x.id === a.id);
+              if (refreshed) openAssetEditModal(refreshed, catId);
+              else closeModal();
+              renderView();
+            } catch (err) {
+              toast('خطا: ' + err.message);
+            }
+          };
+        });
+      };
+
+      const renderCategoryBodyHtml = (c) => {
+        if (c.id === 'crypto') {
+          return `
+            <div style="background:var(--paper);border:1px solid var(--line);border-radius:12px;padding:12px;font-size:12px;line-height:1.8;color:var(--muted)">
+              <strong style="color:var(--ink);display:block;margin-bottom:4px">سیستم مستقل رمزارزها (بدون تغییر و ایزوله از Tabloo)</strong>
+              منابع رمزارزها (Binance Public REST، KuCoin، OKX و Gate.io)، کش، تاریخچه، آیکون‌ها و منطق محاسبه قیمت دقیقاً با موتور فعلی مالِت کار می‌کنند و هیچ رمزارزی از Tabloo دریافت نمی‌شود. برای مدیریت ترتیب صرافی‌های رمزارز از فهرست مرکزی APIها در بالا استفاده کنید.
+            </div>
+          `;
+        }
+        const q = catState.catQuery[c.id] || { search: '', status: 'all', offset: 0, limit: 30 };
+        const data = catState.catAssetsCache[c.id];
+        if (!data) return '<div class="muted" style="font-size:12px;padding:8px">در حال بارگذاری دارایی‌های این دسته…</div>';
+        const rows = data.assets || [];
+        const total = Number(data.total) || 0;
+        const pageNum = Math.floor((q.offset || 0) / (q.limit || 30)) + 1;
+        const pageCount = Math.max(1, Math.ceil(total / (q.limit || 30)));
+        const sel = catState.selectedByCat[c.id] || new Set();
+        const bulkSrcOpts = catState.sources.filter(s => s.isSupported && s.id !== 'f_nobitex_ws').map(s =>
+          `<option value="${escapeHtml(s.id)}">${escapeHtml(s.name)}</option>`
+        ).join('');
+
+        return `
+          <div class="cat-toolbar">
+            <input class="search" data-cat-search="${escapeHtml(c.id)}" value="${escapeHtml(q.search || '')}" placeholder="جست‌وجوی نام، نماد یا شناسه…" style="flex:1 1 200px">
+            <select data-cat-status="${escapeHtml(c.id)}" style="background:var(--paper);border:1px solid var(--line);border-radius:10px;padding:0 10px;color:var(--ink)">
+              <option value="all" ${q.status === 'all' ? 'selected' : ''}>همه وضعیت‌ها</option>
+              <option value="priced" ${q.status === 'priced' ? 'selected' : ''}>دارای قیمت</option>
+              <option value="no_price" ${q.status === 'no_price' ? 'selected' : ''}>بدون قیمت</option>
+              <option value="has_history" ${q.status === 'has_history' ? 'selected' : ''}>دارای تاریخچه</option>
+              <option value="no_history" ${q.status === 'no_history' ? 'selected' : ''}>بدون تاریخچه</option>
+              <option value="needs_review" ${q.status === 'needs_review' ? 'selected' : ''}>نیازمند بازبینی</option>
+            </select>
+            <button class="btn btn-soft" data-cat-apply="${escapeHtml(c.id)}" type="button" style="height:36px;padding:0 12px;font-size:11.5px;border-radius:10px">اعمال فیلتر</button>
+          </div>
+          ${rows.length ? `
+            <div class="cat-toolbar" style="background:var(--paper);border:1px solid var(--line);border-radius:10px;padding:8px 10px">
+              <span style="font-size:11px;color:var(--muted)">اتصال گروهی (${fmt.format(sel.size)} انتخاب‌شده):</span>
+              <select data-bulk-src="${escapeHtml(c.id)}" style="flex:1 1 160px;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:0 8px;color:var(--ink);height:32px;font-size:11.5px">${bulkSrcOpts}</select>
+              <button class="btn btn-soft" data-bulk-apply="${escapeHtml(c.id)}" type="button" style="height:32px;padding:0 10px;font-size:11px;border-radius:8px">اتصال به موارد انتخابی</button>
+            </div>
+          ` : ''}
+          <div>
+            ${rows.length ? rows.map(a => {
+              const primaryMap = (a.mappings || []).find(m => m.isPrimary) || (a.mappings || [])[0];
+              const isSelected = sel.has(a.id);
+              return `
+                <div class="cat-asset-row">
+                  <div class="cat-asset-top">
+                    <div style="display:flex;align-items:center;gap:8px;min-width:0;flex:1">
+                      <input type="checkbox" data-cat-check="${escapeHtml(c.id)}" data-asset-id="${escapeHtml(a.id)}" ${isSelected ? 'checked' : ''}>
+                      <div style="min-width:0">
+                        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                          <strong style="font-size:12.5px;color:var(--ink)">${escapeHtml(a.nameFa)}</strong>
+                          <span class="role-badge user" style="direction:ltr">${escapeHtml(a.symbol || a.id)}</span>
+                          ${a.id === 'usdt' ? '<span class="cat-stat-chip ok">Wallex REST مستقل</span>' : ''}
+                          ${a.id === 'silver999' ? '<span class="cat-stat-chip ok">منتقل‌شده از طلا</span>' : ''}
+                          ${a.needsReview ? '<span class="cat-stat-chip warn">نیازمند بازبینی</span>' : ''}
+                        </div>
+                        <div class="cat-asset-meta" style="margin-top:3px">
+                          <span style="direction:ltr">${escapeHtml(a.id)}</span>
+                          <span>· واحد: ${escapeHtml(a.unit || 'unit')} (${escapeHtml(a.baseCurrency || 'IRT')})</span>
+                          <span>· ${escapeHtml(HISTORY_STATUS_LABELS[a.historyStatus] || a.historyStatus)}${a.historyRows > 0 ? ` (${fmt.format(a.historyRows)} ردیف)` : ''}</span>
+                        </div>
+                      </div>
+                    </div>
+                    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                      ${formatAssetPriceBadge(a)}
+                      <button class="btn btn-soft" data-asset-edit="${escapeHtml(a.id)}" data-asset-cat="${escapeHtml(c.id)}" type="button" style="height:30px;padding:0 10px;font-size:11px;border-radius:8px">ویرایش / منابع</button>
+                    </div>
+                  </div>
+                  <div class="cat-mapping-list">
+                    ${primaryMap ? `<span class="cat-mapping-tag primary">منبع اصلی: ${escapeHtml(primaryMap.sourceName || primaryMap.apiSourceId)}</span>` : '<span class="cat-stat-chip">بدون منبع متصل</span>'}
+                    ${(a.mappings || []).filter(m => !primaryMap || m.id !== primaryMap.id).slice(0, 3).map(m => `<span class="cat-mapping-tag">پشتیبان: ${escapeHtml(m.sourceName || m.apiSourceId)}</span>`).join('')}
+                  </div>
+                </div>
+              `;
+            }).join('') : '<div class="muted" style="text-align:center;padding:12px;font-size:12px">هیچ دارایی‌ای با این فیلتر یافت نشد.</div>'}
+          </div>
+          ${total > (q.limit || 30) ? `
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-top:8px;font-size:11.5px;color:var(--muted)">
+              <span>نمایش ${fmt.format((q.offset || 0) + 1)} تا ${fmt.format(Math.min(total, (q.offset || 0) + rows.length))} از ${fmt.format(total)} دارایی</span>
+              <div style="display:flex;gap:6px;align-items:center">
+                <button class="btn btn-soft" data-cat-prev="${escapeHtml(c.id)}" ${pageNum <= 1 ? 'disabled' : ''} type="button" style="height:30px;padding:0 10px;font-size:11px;border-radius:8px">قبلی</button>
+                <span>صفحه ${fmt.format(pageNum)} از ${fmt.format(pageCount)}</span>
+                <button class="btn btn-soft" data-cat-next="${escapeHtml(c.id)}" ${pageNum >= pageCount ? 'disabled' : ''} type="button" style="height:30px;padding:0 10px;font-size:11px;border-radius:8px">بعدی</button>
+              </div>
+            </div>
+          ` : ''}
+        `;
+      };
+
+      const renderView = () => {
+        const sm = catState.summary || { sources: {}, assets: {}, sourceHistoryRows: 0, syncStatus: {} };
+        const imp = catState.importStatus || {};
+        const job = imp.activeJob || null;
+        const pc = imp.progressCounts || { done: 0, failed: 0, total: 0 };
+        const pct = pc.total > 0 ? Math.min(100, Math.round(((pc.done || 0) / pc.total) * 100)) : 0;
+        const tablooSync = sm.syncStatus?.tabloo_latest || {};
+        const feeds = catState.sources;
 
         container.innerHTML = `
-          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;gap:10px;flex-wrap:wrap">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;gap:10px;flex-wrap:wrap">
             <div>
-              <h4 style="margin:0 0 4px;font-size:14px;font-weight:900;color:var(--ink)">مدیریت پیشرفته API و فیدهای قیمت</h4>
-              <p class="muted" style="margin:0;font-size:11.5px">تعداد: ${fmt.format(feeds.length)} فید (${fmt.format(activeCount)} فید فعال) · اولویت از بالا به پایین اعمال می‌شود.</p>
+              <h4 style="margin:0 0 4px;font-size:15px;font-weight:900;color:var(--ink)">مدیریت منابع قیمت و APIها</h4>
+              <p class="muted" style="margin:0;font-size:11.5px">مدیریت مرکزی تمام منابع، اولویت‌بندی، کاتالوگ ۷ دسته دارایی، همگام‌سازی ۳۰ دقیقه‌ای Tabloo و ایمپورت قابل ادامه تاریخچه</p>
             </div>
-            <div style="display:flex;gap:8px">
-              <button class="btn btn-lime" id="adminAddFeedBtn" type="button" style="height:38px;border-radius:11px;font-size:12px;font-weight:800"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-1px;margin-left:4px"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>افزودن API جدید</button>
-              <button class="btn btn-soft" id="adminRefreshFeedsList" type="button" style="height:38px;border-radius:11px;font-size:12px"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-1px;margin-left:4px"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 21h5v-5"/></svg>بازخوانی</button>
+            <div style="display:flex;gap:8px;flex-wrap:wrap">
+              <button class="btn btn-lime" id="adminAddFeedBtn" type="button" style="height:38px;border-radius:11px;font-size:12px;font-weight:800">افزودن API جدید</button>
+              <button class="btn btn-soft" id="adminRefreshFeedsList" type="button" style="height:38px;border-radius:11px;font-size:12px">بازخوانی</button>
             </div>
           </div>
 
-          <div style="background:var(--paper);border:1px solid var(--line);border-radius:14px;padding:11px 14px;margin-bottom:14px;font-size:11.5px;line-height:1.7;color:var(--muted)">
-            <span style="color:var(--primary);font-weight:800">نکته اولویت‌بندی:</span> درخواست‌های دریافت قیمت رمزارزها و طلا ابتدا از API رتبه ۱ استعلام می‌شوند. در صورت بروز خطا، تأخیر زیاد یا محدودیت دسترسی، سامانه بدون وقفه به سراغ فیدهای بعدی با اولویت پایین‌تر می‌رود.
+          <div class="admin-metrics-grid" style="margin-top:8px">
+            <div class="admin-metric-card"><small>منابع API ثبت‌شده</small><b>${fmt.format(sm.sources?.total || 0)}</b><span class="sub">${fmt.format(sm.sources?.active || 0)} فعال · ${fmt.format(sm.sources?.unsupported || 0)} بدون پشتیبانی</span></div>
+            <div class="admin-metric-card"><small>کل دارایی‌های کاتالوگ</small><b>${fmt.format(sm.assets?.total || 0)}</b><span class="sub">${fmt.format(sm.assets?.needsReview || 0)} نیازمند بازبینی</span></div>
+            <div class="admin-metric-card"><small>وضعیت قیمت‌گذاری</small><b>${fmt.format(sm.assets?.priced || 0)}</b><span class="sub">${fmt.format(sm.assets?.noPrice || 0)} بدون قیمت</span></div>
+            <div class="admin-metric-card"><small>تاریخچه واقعی ذخیره‌شده</small><b>${fmt.format(sm.sourceHistoryRows || 0)}</b><span class="sub">${fmt.format(sm.assets?.withHistory || 0)} دارایی با تاریخچه</span></div>
+          </div>
+
+          <div class="cat-section-card">
+            <div class="cat-section-head">
+              <div>
+                <h4>همگام‌سازی و ایمپورت تاریخچه Tabloo (غیرازمزارز)</h4>
+                <p class="muted" style="margin:0;font-size:11px">زمان‌بندی زنده: هر ۳۰ دقیقه · آخرین همگام‌سازی: ${escapeHtml(formatShortTs(tablooSync.lastSuccessAt))} · وضعیت: ${escapeHtml(tablooSync.lastStatus || 'idle')}${tablooSync.lastVersion ? ` · نسخه: <span dir="ltr" style="display:inline-block;unicode-bidi:isolate">${escapeHtml(tablooSync.lastVersion.slice(0, 16))}</span>` : ''}</p>
+              </div>
+              <div style="display:flex;gap:6px;flex-wrap:wrap">
+                <button class="btn btn-soft" id="btnSyncTabloo" type="button" style="height:34px;padding:0 11px;font-size:11.5px;border-radius:9px">همگام‌سازی کاتالوگ و قیمت</button>
+                <button class="btn btn-lime" id="btnStartTablooImport" type="button" style="height:34px;padding:0 11px;font-size:11.5px;font-weight:800;border-radius:9px">${job && job.status === 'paused' ? 'ادامه ایمپورت تاریخچه' : 'شروع / ادامه ایمپورت'}</button>
+                <button class="btn btn-soft" id="btnPauseTablooImport" type="button" style="height:34px;padding:0 11px;font-size:11.5px;border-radius:9px">توقف</button>
+                <button class="btn btn-soft" id="btnRetryTablooImport" type="button" style="height:34px;padding:0 11px;font-size:11.5px;border-radius:9px">تلاش مجدد خطاها</button>
+              </div>
+            </div>
+            <div class="cat-progress-bar"><span style="width:${pct}%"></span></div>
+            <div style="display:flex;gap:12px;flex-wrap:wrap;font-size:11px;color:var(--muted)">
+              <span>وضعیت کار: <strong style="color:var(--ink)">${escapeHtml(job?.status || 'آماده')}</strong></span>
+              <span>نمادها: <strong style="color:var(--ink)">${fmt.format(pc.done || 0)} / ${fmt.format(pc.total || 0)}</strong> (${fmt.format(pct)}%)</span>
+              <span>دانلودشده: <strong style="color:var(--ink)">${fmt.format(job?.downloaded_rows ?? job?.rows_downloaded ?? 0)}</strong></span>
+              <span>ذخیره‌شده: <strong style="color:var(--green)">${fmt.format(job?.saved_rows ?? job?.rows_saved ?? 0)}</strong></span>
+              <span>تکراری ردشده: <strong style="color:var(--ink)">${fmt.format(job?.duplicate_rows ?? job?.rows_duplicates ?? 0)}</strong></span>
+              <span>خطادار: <strong style="color:${(pc.failed || 0) > 0 ? 'var(--red)' : 'var(--ink)'}">${fmt.format(pc.failed || 0)}</strong></span>
+              <span>سقف نوشتن روزانه D1: <strong style="color:var(--ink)">${fmt.format(job?.daily_write_budget || imp.defaultDailyWriteBudget || 25000)}</strong></span>
+            </div>
+            ${tablooSync.lastError ? `<div style="margin-top:6px;font-size:11px;color:var(--red)">آخرین خطای همگام‌سازی: ${escapeHtml(tablooSync.lastError)}</div>` : ''}
+          </div>
+
+          <div class="section-head" style="margin:14px 0 8px">
+            <div>
+              <h3 style="font-size:14px;font-weight:900;color:var(--ink)">فهرست مرکزی منابع API (${fmt.format(feeds.length)} منبع)</h3>
+              <p style="font-size:11px;color:var(--muted)">ترتیب اولویت از بالا به پایین است. در صورت حذف یک منبع، دارایی‌ها و تاریخچه آنها حفظ می‌شود. رمزارزها و تتر (Wallex REST) مستقل باقی می‌مانند.</p>
+            </div>
           </div>
 
           <div class="admin-table-wrap desktop-only-table">
@@ -282,258 +756,349 @@ async function renderAdmin() {
               <thead>
                 <tr>
                   <th style="width:65px;text-align:center">اولویت</th>
-                  <th>نام و عنوان وب‌سرویس</th>
-                  <th>نوع پروتکل</th>
-                  <th>آدرس / منبع Endpoint</th>
-                  <th>پینگ / تأخیر</th>
+                  <th>نام منبع / شناسه داخلی</th>
+                  <th>نوع / آداپتور</th>
+                  <th style="text-align:center">دارایی‌ها</th>
+                  <th>آخرین درخواست / پینگ</th>
+                  <th>آخرین موفقیت</th>
                   <th style="text-align:center">وضعیت</th>
                   <th style="text-align:center">عملیات</th>
                 </tr>
               </thead>
               <tbody>
                 ${feeds.map((f, idx) => {
-                  const stMeta = getFeedStatusMeta(f);
-                  const isActive = stMeta.isActive;
-                  const proto = f.protocol || f.type || 'api';
+                  const unsupported = !f.isSupported || f.id === 'f_nobitex_ws' || f.sourceType === 'websocket';
+                  const isActive = !unsupported && Boolean(f.isActive);
+                  const errText = f.lastError ? `<small style="display:block;color:var(--red);font-size:10px;max-width:200px;overflow:hidden;text-overflow:ellipsis">${escapeHtml(f.lastError)}</small>` : '';
                   return `
-                  <tr style="${isActive ? '' : 'opacity:0.62;background:var(--bg)'}">
+                  <tr style="${isActive ? '' : 'opacity:0.65;background:var(--bg)'}">
                     <td style="text-align:center">
                       <div style="display:flex;align-items:center;justify-content:center;gap:3px">
-                        <span style="font-weight:900;font-size:13px;width:18px">${f.priority}</span>
+                        <span style="font-weight:900;font-size:12.5px;width:18px">${f.priority}</span>
                         <div style="display:flex;flex-direction:column;gap:2px">
-                          <button class="priority-btn" data-feed-up="${escapeHtml(f.id)}" ${idx === 0 ? 'disabled' : ''} title="افزایش اولویت (انتقال به بالا)"><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="18 15 12 9 6 15"/></svg></button>
-                          <button class="priority-btn" data-feed-down="${escapeHtml(f.id)}" ${idx === feeds.length - 1 ? 'disabled' : ''} title="کاهش اولویت (انتقال به پایین)"><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg></button>
+                          <button class="priority-btn" data-src-up="${escapeHtml(f.id)}" ${idx === 0 ? 'disabled' : ''} title="افزایش اولویت"><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="18 15 12 9 6 15"/></svg></button>
+                          <button class="priority-btn" data-src-down="${escapeHtml(f.id)}" ${idx === feeds.length - 1 ? 'disabled' : ''} title="کاهش اولویت"><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="6 9 12 15 18 9"/></svg></button>
                         </div>
                       </div>
                     </td>
                     <td>
                       <strong style="font-size:12.5px">${escapeHtml(f.name)}</strong>
-                      ${f.custom ? '<span class="status-pill active" style="font-size:9.5px;margin-inline-start:4px">سفارشی</span>' : ''}
-                      ${stMeta.unsupported ? `<span class="status-pill inactive" style="font-size:9.5px;margin-inline-start:4px">${escapeHtml(stMeta.shortLabel)}</span>` : ''}
-                      ${stMeta.unsupported && f.statusReason ? `<small style="display:block;font-size:10px;color:var(--muted);margin-top:2px;white-space:normal">${escapeHtml(f.statusReason)}</small>` : ''}
+                      <div style="font-size:10.5px;color:var(--muted);direction:ltr;text-align:right">${escapeHtml(f.id)}</div>
+                      ${unsupported ? `<small style="display:block;font-size:10px;color:var(--muted)">بدون پشتیبانی WebSocket</small>` : ''}
+                      ${f.authType && f.authType !== 'none' ? `<small style="display:block;font-size:10px;color:${f.authConfigured ? 'var(--green)' : '#d97706'}">${escapeHtml(AUTH_LABELS[f.authType] || f.authType)}: ${f.authConfigured ? 'تنظیم‌شده' : 'Secret تنظیم‌نشده'}</small>` : ''}
                     </td>
-                    <td><span class="role-badge ${proto === 'crypto' ? 'user' : 'admin'}">${escapeHtml(proto)}</span></td>
-                    <td style="direction:ltr;text-align:right;font-size:11px;color:var(--muted);max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(f.url || '—')}</td>
-                    <td data-ping-cell="${escapeHtml(f.id)}" style="direction:ltr;text-align:right;font-weight:800">${stMeta.unsupported ? '—' : formatFeedPing(f)}</td>
+                    <td>
+                      <span class="role-badge ${f.sourceType === 'crypto' ? 'user' : 'admin'}">${escapeHtml(SOURCE_TYPE_LABELS[f.sourceType] || f.sourceType)}</span>
+                      <div style="font-size:10px;color:var(--muted);direction:ltr;text-align:right;margin-top:2px">${escapeHtml(f.adapterKey || '')}</div>
+                    </td>
+                    <td style="text-align:center;font-weight:800">${fmt.format(f.connectedAssets || 0)}</td>
+                    <td data-ping-cell="${escapeHtml(f.id)}">
+                      <span style="direction:ltr;font-weight:800">${unsupported ? '—' : formatFeedPing(f)}</span>
+                      ${f.lastHttpStatus ? `<small style="display:block;font-size:10px;color:var(--muted)">HTTP ${f.lastHttpStatus}</small>` : ''}
+                      ${errText}
+                    </td>
+                    <td style="font-size:11px;color:var(--muted)">${escapeHtml(formatShortTs(f.lastSuccessAt))}</td>
                     <td style="text-align:center">
-                      <button class="switch ${isActive ? 'on' : ''}" data-feed-toggle="${escapeHtml(f.id)}" type="button" ${stMeta.unsupported ? 'disabled aria-disabled="true" style="opacity:0.45;cursor:not-allowed"' : ''} title="${stMeta.unsupported ? 'اتصال WebSocket در سیستم پیاده‌سازی نشده است' : (isActive ? 'غیرفعال‌سازی' : 'فعال‌سازی')}"></button>
+                      <button class="switch ${isActive ? 'on' : ''}" data-src-toggle="${escapeHtml(f.id)}" data-feed-toggle="${escapeHtml(f.id)}" type="button" ${unsupported ? 'disabled style="opacity:0.45;cursor:not-allowed"' : ''}></button>
                     </td>
                     <td style="text-align:center">
                       <div style="display:flex;align-items:center;justify-content:center;gap:4px">
-                        <button class="btn btn-soft" data-feed-test="${escapeHtml(f.id)}" type="button" ${stMeta.unsupported ? 'disabled style="height:30px;padding:0 8px;font-size:10.5px;border-radius:8px;opacity:0.5;cursor:not-allowed"' : 'style="height:30px;padding:0 8px;font-size:10.5px;border-radius:8px"'} title="${stMeta.unsupported ? 'اتصال WebSocket وجود ندارد' : 'تست تأخیر'}">تست پینگ</button>
-                        <button class="btn btn-danger" data-feed-delete="${escapeHtml(f.id)}" type="button" style="height:30px;padding:0 8px;font-size:10.5px;border-radius:8px" title="حذف این API">حذف</button>
+                        <button class="btn btn-soft" data-src-edit="${escapeHtml(f.id)}" type="button" style="height:28px;padding:0 8px;font-size:10.5px;border-radius:8px">ویرایش</button>
+                        <button class="btn btn-soft" data-src-test="${escapeHtml(f.id)}" data-feed-test="${escapeHtml(f.id)}" type="button" ${unsupported ? 'disabled style="height:28px;padding:0 8px;font-size:10.5px;border-radius:8px;opacity:0.5"' : 'style="height:28px;padding:0 8px;font-size:10.5px;border-radius:8px"'}>تست</button>
+                        <button class="btn btn-danger" data-src-delete="${escapeHtml(f.id)}" type="button" ${f.id === 'f_wallex' ? 'disabled style="height:28px;padding:0 8px;font-size:10.5px;border-radius:8px;opacity:0.45"' : 'style="height:28px;padding:0 8px;font-size:10.5px;border-radius:8px"'}>حذف</button>
                       </div>
                     </td>
                   </tr>
-                `;}).join('')}
+                `;
+                }).join('')}
               </tbody>
             </table>
           </div>
 
-          <!-- Mobile Responsive Cards (Phone viewport) -->
           <div class="admin-mobile-cards mobile-only-cards">
             ${feeds.map((f, idx) => {
-              const stMeta = getFeedStatusMeta(f);
-              const isActive = stMeta.isActive;
-              const proto = f.protocol || f.type || 'api';
+              const unsupported = !f.isSupported || f.id === 'f_nobitex_ws' || f.sourceType === 'websocket';
+              const isActive = !unsupported && Boolean(f.isActive);
               return `
-              <div class="admin-card-item" style="${isActive ? '' : 'opacity:0.66;background:var(--bg)'}">
+              <div class="admin-card-item" style="${isActive ? '' : 'opacity:0.68;background:var(--bg)'}">
                 <div class="admin-card-item-header">
                   <div style="display:flex;align-items:center;gap:8px;flex:1;min-width:0">
                     <div class="admin-feed-priority-box">
                       <span class="admin-feed-prio-num">${f.priority}</span>
                       <div class="admin-feed-prio-arrows">
-                        <button class="priority-btn" data-feed-up="${escapeHtml(f.id)}" ${idx === 0 ? 'disabled' : ''} title="افزایش اولویت"><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="18 15 12 9 6 15"/></svg></button>
-                        <button class="priority-btn" data-feed-down="${escapeHtml(f.id)}" ${idx === feeds.length - 1 ? 'disabled' : ''} title="کاهش اولویت"><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg></button>
+                        <button class="priority-btn" data-src-up="${escapeHtml(f.id)}" ${idx === 0 ? 'disabled' : ''}><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="18 15 12 9 6 15"/></svg></button>
+                        <button class="priority-btn" data-src-down="${escapeHtml(f.id)}" ${idx === feeds.length - 1 ? 'disabled' : ''}><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="6 9 12 15 18 9"/></svg></button>
                       </div>
                     </div>
                     <div style="min-width:0;flex:1">
-                      <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-                        <strong style="font-size:13.5px;color:var(--ink)">${escapeHtml(f.name)}</strong>
-                        <span class="role-badge ${proto === 'crypto' ? 'user' : 'admin'}">${escapeHtml(proto)}</span>
-                        ${f.custom ? '<span class="status-pill active" style="font-size:9.5px">سفارشی</span>' : ''}
-                      </div>
-                      <div style="font-size:10.5px;color:var(--muted);direction:ltr;text-align:right;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;margin-top:2px">${escapeHtml(f.url || '—')}</div>
-                      ${stMeta.unsupported && f.statusReason ? `<div style="font-size:10px;color:var(--muted);line-height:1.5;margin-top:3px">${escapeHtml(f.statusReason)}</div>` : ''}
+                      <strong style="font-size:13px;color:var(--ink);display:block">${escapeHtml(f.name)}</strong>
+                      <div style="font-size:10.5px;color:var(--muted);direction:ltr;text-align:right">${escapeHtml(f.id)} · ${escapeHtml(f.adapterKey || '')}</div>
+                      <div style="font-size:10.5px;color:var(--muted);margin-top:2px">دارایی‌ها: ${fmt.format(f.connectedAssets || 0)} · آخرین موفقیت: ${escapeHtml(formatShortTs(f.lastSuccessAt))}</div>
                     </div>
                   </div>
-                  <div style="display:flex;flex-direction:column;align-items:center;gap:3px;flex:none">
-                    <button class="switch ${isActive ? 'on' : ''}" data-feed-toggle="${escapeHtml(f.id)}" type="button" ${stMeta.unsupported ? 'disabled aria-disabled="true" style="opacity:0.45;cursor:not-allowed"' : ''} title="${stMeta.unsupported ? 'اتصال WebSocket در سیستم پیاده‌سازی نشده است' : (isActive ? 'غیرفعال‌سازی' : 'فعال‌سازی')}"></button>
-                    <span style="font-size:9.5px;font-weight:700;color:${isActive ? 'var(--green)' : 'var(--muted)'}">${escapeHtml(stMeta.shortLabel)}</span>
-                  </div>
+                  <button class="switch ${isActive ? 'on' : ''}" data-src-toggle="${escapeHtml(f.id)}" type="button" ${unsupported ? 'disabled style="opacity:0.45"' : ''}></button>
                 </div>
                 <div class="admin-card-item-footer">
-                  <div style="display:flex;align-items:center;gap:6px">
-                    <span class="muted" style="font-size:11px">تأخیر:</span>
-                    <strong data-ping-cell="${escapeHtml(f.id)}" style="direction:ltr;font-size:12px;color:var(--ink)">${stMeta.unsupported ? '—' : formatFeedPing(f)}</strong>
-                  </div>
-                  <div style="display:flex;align-items:center;gap:6px">
-                    <button class="btn btn-soft" data-feed-test="${escapeHtml(f.id)}" type="button" ${stMeta.unsupported ? 'disabled style="height:32px;padding:0 12px;font-size:11px;border-radius:9px;opacity:0.5;cursor:not-allowed"' : 'style="height:32px;padding:0 12px;font-size:11px;border-radius:9px"'} title="${stMeta.unsupported ? 'اتصال WebSocket وجود ندارد' : 'تست تأخیر'}">تست پینگ</button>
-                    <button class="btn btn-danger" data-feed-delete="${escapeHtml(f.id)}" type="button" style="height:32px;padding:0 12px;font-size:11px;border-radius:9px">حذف</button>
+                  <span data-ping-cell="${escapeHtml(f.id)}" style="direction:ltr;font-size:11.5px;font-weight:800">${unsupported ? 'WS غیرفعال' : formatFeedPing(f)}</span>
+                  <div style="display:flex;gap:5px">
+                    <button class="btn btn-soft" data-src-edit="${escapeHtml(f.id)}" type="button" style="height:30px;padding:0 10px;font-size:11px;border-radius:8px">ویرایش</button>
+                    <button class="btn btn-soft" data-src-test="${escapeHtml(f.id)}" type="button" ${unsupported ? 'disabled style="height:30px;padding:0 10px;font-size:11px;border-radius:8px;opacity:0.5"' : 'style="height:30px;padding:0 10px;font-size:11px;border-radius:8px"'}>تست</button>
+                    <button class="btn btn-danger" data-src-delete="${escapeHtml(f.id)}" type="button" ${f.id === 'f_wallex' ? 'disabled style="height:30px;padding:0 10px;font-size:11px;border-radius:8px;opacity:0.45"' : 'style="height:30px;padding:0 10px;font-size:11px;border-radius:8px"'}>حذف</button>
                   </div>
                 </div>
               </div>
-            `;}).join('')}
+              `;
+            }).join('')}
+          </div>
+
+          <div class="section-head" style="margin:20px 0 8px">
+            <div>
+              <h3 style="font-size:14px;font-weight:900;color:var(--ink)">دسته‌بندی‌های اصلی مالِت (۷ دسته)</h3>
+              <p style="font-size:11px;color:var(--muted)">برای مدیریت دارایی‌ها، تغییر دسته‌بندی و اتصال منابع اصلی و جایگزین هر دسته را باز کنید.</p>
+            </div>
+          </div>
+
+          <div>
+            ${catState.categories.map(c => {
+              const isOpen = catState.expandedCat === c.id;
+              const st = c.counts || {};
+              return `
+                <div class="cat-accordion" data-cat-acc="${escapeHtml(c.id)}">
+                  <button class="cat-accordion-toggle" type="button" data-cat-toggle="${escapeHtml(c.id)}">
+                    <span class="cat-accordion-title">
+                      <span>${isOpen ? '▾' : '◂'}</span>
+                      <span>${escapeHtml(c.nameFa)}</span>
+                      <span class="role-badge user" style="direction:ltr">${escapeHtml(c.id)}</span>
+                    </span>
+                    <span class="cat-accordion-stats">
+                      ${c.id === 'crypto' ? '<span class="cat-stat-chip ok">موتور مستقل رمزارز</span>' : `
+                        <span class="cat-stat-chip">${fmt.format(st.total || 0)} دارایی</span>
+                        <span class="cat-stat-chip ok">${fmt.format(st.priced || 0)} دارای قیمت</span>
+                        <span class="cat-stat-chip">${fmt.format(st.noPrice || 0)} بدون قیمت</span>
+                        <span class="cat-stat-chip">${fmt.format(st.withHistory || 0)} با تاریخچه</span>
+                        ${(st.needsReview || 0) > 0 ? `<span class="cat-stat-chip warn">${fmt.format(st.needsReview)} بازبینی</span>` : ''}
+                      `}
+                    </span>
+                  </button>
+                  ${isOpen ? `<div class="cat-accordion-body">${renderCategoryBodyHtml(c)}</div>` : ''}
+                </div>
+              `;
+            }).join('')}
           </div>
         `;
 
-        container.querySelectorAll('[data-feed-up]').forEach(b => {
-          b.onclick = async () => {
-            b.disabled = true;
-            try {
-              const res = await api(`/api/admin/feeds/${encodeURIComponent(b.dataset.feedUp)}/move-up`, { method: 'POST' });
-              toast('اولویت API افزایش یافت');
-              await renderApiFeeds(Array.isArray(res?.feeds) ? res.feeds : null);
-            } catch (err) {
-              toast('خطا: ' + err.message);
-            }
-          };
+        // رویدادهای منابع API
+        $('#adminAddFeedBtn')?.addEventListener('click', () => openSourceModal(null));
+        $('#adminRefreshFeedsList')?.addEventListener('click', async () => {
+          await loadAllCatalogState();
+          if (catState.expandedCat) await loadCategoryAssets(catState.expandedCat);
+          renderView();
+          toast('اطلاعات منابع و کاتالوگ بازخوانی شد');
         });
 
-        container.querySelectorAll('[data-feed-down]').forEach(b => {
+        container.querySelectorAll('[data-src-up]').forEach(b => {
           b.onclick = async () => {
-            b.disabled = true;
             try {
-              const res = await api(`/api/admin/feeds/${encodeURIComponent(b.dataset.feedDown)}/move-down`, { method: 'POST' });
-              toast('اولویت API کاهش یافت');
-              await renderApiFeeds(Array.isArray(res?.feeds) ? res.feeds : null);
-            } catch (err) {
-              toast('خطا: ' + err.message);
-            }
+              const res = await api(`/api/admin/sources/${encodeURIComponent(b.dataset.srcUp)}/move-up`, { method: 'POST' });
+              if (Array.isArray(res?.sources)) catState.sources = res.sources;
+              renderView();
+              toast('اولویت منبع افزایش یافت');
+            } catch (err) { toast('خطا: ' + err.message); }
           };
         });
-
-        container.querySelectorAll('[data-feed-toggle]').forEach(b => {
+        container.querySelectorAll('[data-src-down]').forEach(b => {
           b.onclick = async () => {
-            if (b.disabled) return;
             try {
-              const res = await api(`/api/admin/feeds/${encodeURIComponent(b.dataset.feedToggle)}/toggle`, { method: 'POST' });
-              toast('وضعیت فعال‌بودن فید به‌روز شد');
-              await renderApiFeeds(Array.isArray(res?.feeds) ? res.feeds : null);
-            } catch (err) {
-              toast('خطا: ' + err.message);
-            }
+              const res = await api(`/api/admin/sources/${encodeURIComponent(b.dataset.srcDown)}/move-down`, { method: 'POST' });
+              if (Array.isArray(res?.sources)) catState.sources = res.sources;
+              renderView();
+              toast('اولویت منبع کاهش یافت');
+            } catch (err) { toast('خطا: ' + err.message); }
           };
         });
-
-        container.querySelectorAll('[data-feed-test]').forEach(b => {
+        container.querySelectorAll('[data-src-toggle]').forEach(b => {
           b.onclick = async () => {
             if (b.disabled) return;
-            const id = b.dataset.feedTest;
-            const cells = container.querySelectorAll(`[data-ping-cell="${CSS.escape(id)}"]`);
-            cells.forEach(c => c.textContent = '…');
             try {
-              const res = await api(`/api/admin/feeds/${encodeURIComponent(id)}/test`, { method: 'POST' });
-              if (res.unsupported) {
-                cells.forEach(c => { c.textContent = '—'; });
-                toast(res.error || 'اتصال WebSocket در سیستم پیاده‌سازی نشده است');
-              } else if (res.pingMs != null && Number(res.pingMs) > 0) {
-                cells.forEach(c => { c.textContent = `${res.pingMs} ms`; });
-                toast(res.ok ? `پینگ با موفقیت انجام شد (${res.pingMs} میلی‌ثانیه)` : `پاسخ خطا از سرور (${res.httpStatus || 0} · ${res.pingMs} ms)`);
-              } else if (res.timerLimited) {
-                const label = res.ok ? '< 1 ms (پاسخ‌گو)' : `خطا (${res.httpStatus || 0})`;
-                cells.forEach(c => { c.textContent = label; });
-                toast(res.ok ? 'اتصال برقرار شد (< 1 میلی‌ثانیه · محدودیت دقت تایمر سرور)' : `فید پاسخ نداد (کد ${res.httpStatus || 0})`);
-              } else {
-                cells.forEach(c => { c.textContent = res.ok ? 'پاسخ‌گو' : 'ناموفق'; });
-                toast(res.ok ? 'فید در دسترس است' : 'خطا در اتصال به فید');
-              }
-            } catch (err) {
-              cells.forEach(c => c.textContent = 'ناموفق');
-              toast('خطا در تست پینگ: ' + err.message);
-            }
+              await api(`/api/admin/sources/${encodeURIComponent(b.dataset.srcToggle)}/toggle`, { method: 'POST' });
+              await loadAllCatalogState();
+              renderView();
+              toast('وضعیت منبع API تغییر کرد');
+            } catch (err) { toast('خطا: ' + err.message); }
           };
         });
-
-        container.querySelectorAll('[data-feed-delete]').forEach(b => {
+        container.querySelectorAll('[data-src-edit]').forEach(b => {
           b.onclick = () => {
-            const id = b.dataset.feedDelete;
-            askConfirm('این API از فهرست استعلام سیستم حذف شود؟', async () => {
+            const src = catState.sources.find(x => x.id === b.dataset.srcEdit);
+            if (src) openSourceModal(src);
+          };
+        });
+        container.querySelectorAll('[data-src-test]').forEach(b => {
+          b.onclick = async () => {
+            if (b.disabled) return;
+            const id = b.dataset.srcTest;
+            container.querySelectorAll(`[data-ping-cell="${CSS.escape(id)}"]`).forEach(c => { c.textContent = 'در حال تست…'; });
+            try {
+              const res = await api(`/api/admin/sources/${encodeURIComponent(id)}/test`, { method: 'POST' });
+              if (Array.isArray(res?.sources)) catState.sources = res.sources;
+              renderView();
+              toast(res.ok ? `اتصال برقرار شد (${res.httpStatus || 200}${res.pingMs ? ` · ${res.pingMs}ms` : ''})` : (res.error || `خطا در اتصال (${res.httpStatus || 0})`));
+            } catch (err) {
+              toast('خطا در تست اتصال: ' + err.message);
+            }
+          };
+        });
+        container.querySelectorAll('[data-src-delete]').forEach(b => {
+          b.onclick = () => {
+            const id = b.dataset.srcDelete;
+            askConfirm('این منبع API حذف شود؟ دارایی‌ها و تاریخچه قیمت آن‌ها کاملاً حفظ می‌شوند.', async () => {
               try {
-                const res = await api(`/api/admin/feeds/${encodeURIComponent(id)}`, { method: 'DELETE' });
-                toast('API با موفقیت حذف شد');
-                await renderApiFeeds(Array.isArray(res?.feeds) ? res.feeds : null);
-              } catch (err) {
-                toast('خطا: ' + err.message);
-              }
+                await api(`/api/admin/sources/${encodeURIComponent(id)}`, { method: 'DELETE' });
+                await loadAllCatalogState();
+                if (catState.expandedCat) await loadCategoryAssets(catState.expandedCat);
+                renderView();
+                toast('منبع حذف شد و دارایی‌ها/تاریخچه حفظ شدند');
+              } catch (err) { toast('خطا: ' + err.message); }
             });
           };
         });
 
-        const rf = $('#adminRefreshFeedsList');
-        if (rf) rf.onclick = () => renderApiFeeds();
+        // رویدادهای همگام‌سازی و ایمپورت Tabloo
+        $('#btnSyncTabloo')?.addEventListener('click', async (ev) => {
+          const btn = ev.currentTarget;
+          btn.disabled = true;
+          btn.textContent = 'در حال همگام‌سازی…';
+          try {
+            const res = await api('/api/admin/catalog/sync-tabloo', { method: 'POST', body: JSON.stringify({ force: true, includeHistoryIndex: true }) });
+            await loadAllCatalogState();
+            if (catState.expandedCat) await loadCategoryAssets(catState.expandedCat);
+            renderView();
+            toast(res.ok ? `همگام‌سازی انجام شد (${fmt.format(res.totalNonCryptoAssets || 0)} نماد غیرازمزارز)` : ('خطا: ' + (res.error || 'ناموفق')));
+          } catch (err) {
+            btn.disabled = false;
+            btn.textContent = 'همگام‌سازی کاتالوگ و قیمت';
+            toast('خطا در همگام‌سازی Tabloo: ' + err.message);
+          }
+        });
+        $('#btnStartTablooImport')?.addEventListener('click', async (ev) => {
+          const btn = ev.currentTarget;
+          btn.disabled = true;
+          btn.textContent = 'در حال ایمپورت دسته…';
+          try {
+            const res = await api('/api/admin/imports/tabloo/start', { method: 'POST', body: JSON.stringify({ maxSymbols: 5, batchSize: 200 }) });
+            await loadAllCatalogState();
+            if (catState.expandedCat) await loadCategoryAssets(catState.expandedCat);
+            renderView();
+            const sr = res?.stepResult || {};
+            toast(`دسته ایمپورت اجرا شد: ${fmt.format(sr.saved || 0)} ردیف جدید · ${fmt.format(sr.duplicates || 0)} تکراری`);
+          } catch (err) {
+            btn.disabled = false;
+            toast('خطا در ایمپورت: ' + err.message);
+          }
+        });
+        $('#btnPauseTablooImport')?.addEventListener('click', async () => {
+          try {
+            await api('/api/admin/imports/tabloo/pause', { method: 'POST' });
+            await loadAllCatalogState();
+            renderView();
+            toast('فرآیند ایمپورت متوقف شد');
+          } catch (err) { toast('خطا: ' + err.message); }
+        });
+        $('#btnRetryTablooImport')?.addEventListener('click', async () => {
+          try {
+            const res = await api('/api/admin/imports/tabloo/retry', { method: 'POST', body: JSON.stringify({ maxSymbols: 10 }) });
+            await loadAllCatalogState();
+            renderView();
+            toast(`تلاش مجدد انجام شد: ${fmt.format(res?.stepResult?.saved || 0)} ردیف جدید`);
+          } catch (err) { toast('خطا: ' + err.message); }
+        });
 
-        const addBtn = $('#adminAddFeedBtn');
-        if (addBtn) addBtn.onclick = () => {
-          openModal('افزودن API جدید به سامانه', `
-            <div style="display:flex;flex-direction:column;gap:12px">
-              <div>
-                <label style="font-size:11px;font-weight:800;color:var(--muted);display:block;margin-bottom:6px">قالب‌های آماده جهت افزودن سریع با ۱ کلیک:</label>
-                <div style="display:flex;gap:5px;flex-wrap:wrap" id="feedPresetButtons">
-                  <button type="button" class="btn btn-soft" data-f-name="Binance Public REST API" data-f-url="https://data-api.binance.vision/api/v3/ticker/24hr" data-f-proto="crypto" style="font-size:10px;padding:3px 8px;height:26px">Binance REST</button>
-                  <button type="button" class="btn btn-soft" data-f-name="CoinGecko Market API" data-f-url="https://api.coingecko.com/api/v3/coins/markets?vs_currency=usd" data-f-proto="crypto" style="font-size:10px;padding:3px 8px;height:26px">CoinGecko REST</button>
-                  <button type="button" class="btn btn-soft" data-f-name="OKX Spot Tickers" data-f-url="https://www.okx.com/api/v5/market/tickers?instType=SPOT" data-f-proto="crypto" style="font-size:10px;padding:3px 8px;height:26px">OKX Tickers</button>
-                  <button type="button" class="btn btn-soft" data-f-name="Gate.io Market API" data-f-url="https://api.gateio.ws/api/v4/spot/tickers" data-f-proto="crypto" style="font-size:10px;padding:3px 8px;height:26px">Gate.io API</button>
-                  <button type="button" class="btn btn-soft" data-f-name="Nobitex Domestic Bridge" data-f-url="https://api.nobitex.ir/market/stats" data-f-proto="domestic" style="font-size:10px;padding:3px 8px;height:26px">Nobitex API</button>
-                  <button type="button" class="btn btn-soft" data-f-name="TGJU / Nerkhsanj Live" data-f-url="https://nerkh.jahankhahan.shop/data/live.json" data-f-proto="domestic" style="font-size:10px;padding:3px 8px;height:26px">TGJU Gold/FX</button>
-                </div>
-              </div>
-
-              <div class="field">
-                <label>نام و مشخصه API</label>
-                <input id="addFeedName" placeholder="مثلاً CoinGecko API یا Nobitex Public" style="direction:rtl;text-align:right" required>
-              </div>
-              <div class="field">
-                <label>آدرس اینترنتی وب‌سرویس (Endpoint URL)</label>
-                <input id="addFeedUrl" placeholder="https://api.example.com/v1/tickers" style="direction:ltr;text-align:left" required>
-              </div>
-              <div class="field">
-                <label>نوع پروتکل داده</label>
-                <select id="addFeedProtocol">
-                  <option value="crypto">رمزارز خارجی (Crypto REST API)</option>
-                  <option value="domestic">نرخ داخلی و طلا (Domestic IRT)</option>
-                  <option value="rest">سایر وب‌سرویس‌ها (Custom REST)</option>
-                </select>
-              </div>
-              <div class="form-actions" style="margin-top:8px">
-                <button class="btn btn-lime" id="submitAddFeed" type="button" style="height:42px;font-weight:800">ذخیره و ثبت در زنجیره استعلام</button>
-                <button class="btn btn-soft" id="cancelAddFeed" type="button" style="height:42px">انصراف</button>
-              </div>
-            </div>
-          `);
-          $('#feedPresetButtons')?.addEventListener('click', e => {
-            const b = e.target.closest('[data-f-name]');
-            if (!b) return;
-            $('#addFeedName').value = b.dataset.fName;
-            $('#addFeedUrl').value = b.dataset.fUrl;
-            $('#addFeedProtocol').value = b.dataset.fProto;
-          });
-          $('#cancelAddFeed').onclick = closeModal;
-          $('#submitAddFeed').onclick = async () => {
-            const name = $('#addFeedName').value.trim();
-            const url = $('#addFeedUrl').value.trim();
-            const protocol = $('#addFeedProtocol').value;
-            if (!name || !url) {
-              toast('نام و آدرس API را وارد کنید.');
+        // رویدادهای آکاردئون ۷ دسته‌بندی
+        container.querySelectorAll('[data-cat-toggle]').forEach(b => {
+          b.onclick = async () => {
+            const cid = b.dataset.catToggle;
+            if (catState.expandedCat === cid) {
+              catState.expandedCat = null;
+              renderView();
               return;
             }
-            try {
-              const res = await api('/api/admin/feeds/add', {
-                method: 'POST',
-                body: JSON.stringify({ name, url, protocol })
-              });
-              closeModal();
-              toast('API جدید با موفقیت ثبت و به فیدها افزوده شد');
-              await renderApiFeeds(Array.isArray(res?.feeds) ? res.feeds : null);
-            } catch (err) {
-              toast('خطا: ' + err.message);
+            catState.expandedCat = cid;
+            renderView();
+            if (cid !== 'crypto' && !catState.catAssetsCache[cid]) {
+              await loadCategoryAssets(cid);
+              renderView();
             }
           };
-        };
+        });
+        container.querySelectorAll('[data-cat-apply]').forEach(b => {
+          b.onclick = async () => {
+            const cid = b.dataset.catApply;
+            const search = container.querySelector(`[data-cat-search="${CSS.escape(cid)}"]`)?.value || '';
+            const status = container.querySelector(`[data-cat-status="${CSS.escape(cid)}"]`)?.value || 'all';
+            catState.catQuery[cid] = { search, status, offset: 0, limit: 30 };
+            await loadCategoryAssets(cid);
+            renderView();
+          };
+        });
+        container.querySelectorAll('[data-cat-prev]').forEach(b => {
+          b.onclick = async () => {
+            const cid = b.dataset.catPrev;
+            const q = catState.catQuery[cid] || { search: '', status: 'all', offset: 0, limit: 30 };
+            q.offset = Math.max(0, (q.offset || 0) - (q.limit || 30));
+            catState.catQuery[cid] = q;
+            await loadCategoryAssets(cid);
+            renderView();
+          };
+        });
+        container.querySelectorAll('[data-cat-next]').forEach(b => {
+          b.onclick = async () => {
+            const cid = b.dataset.catNext;
+            const q = catState.catQuery[cid] || { search: '', status: 'all', offset: 0, limit: 30 };
+            q.offset = (q.offset || 0) + (q.limit || 30);
+            catState.catQuery[cid] = q;
+            await loadCategoryAssets(cid);
+            renderView();
+          };
+        });
+        container.querySelectorAll('[data-cat-check]').forEach(ch => {
+          ch.onchange = () => {
+            const cid = ch.dataset.catCheck;
+            const set = catState.selectedByCat[cid] || new Set();
+            if (ch.checked) set.add(ch.dataset.assetId);
+            else set.delete(ch.dataset.assetId);
+            catState.selectedByCat[cid] = set;
+            renderView();
+          };
+        });
+        container.querySelectorAll('[data-bulk-apply]').forEach(b => {
+          b.onclick = async () => {
+            const cid = b.dataset.bulkApply;
+            const ids = Array.from(catState.selectedByCat[cid] || []);
+            if (!ids.length) { toast('ابتدا حداقل یک دارایی را انتخاب کنید.'); return; }
+            const apiSourceId = container.querySelector(`[data-bulk-src="${CSS.escape(cid)}"]`)?.value || '';
+            try {
+              const res = await api('/api/admin/catalog/bulk-map', { method: 'POST', body: JSON.stringify({ assetIds: ids, apiSourceId, isPrimary: false }) });
+              catState.selectedByCat[cid] = new Set();
+              await loadAllCatalogState();
+              await loadCategoryAssets(cid);
+              renderView();
+              toast(`اتصال گروهی انجام شد (${fmt.format(res.updated || 0)} مورد)`);
+            } catch (err) { toast('خطا: ' + err.message); }
+          };
+        });
+        container.querySelectorAll('[data-asset-edit]').forEach(b => {
+          b.onclick = () => {
+            const cid = b.dataset.assetCat;
+            const a = (catState.catAssetsCache[cid]?.assets || []).find(x => x.id === b.dataset.assetEdit);
+            if (a) openAssetEditModal(a, cid);
+          };
+        });
       };
-      await renderApiFeeds();
+
+      await loadAllCatalogState();
+      renderView();
     } catch (e) {
-      container.innerHTML = `<div class="empty">خطا در بارگذاری فیدها: ${escapeHtml(e.message)}</div>`;
+      container.innerHTML = `<div class="empty">خطا در بارگذاری مدیریت منابع قیمت: ${escapeHtml(e.message)}</div>`;
     }
 
   } else if (activeAdminTab === 'users') {

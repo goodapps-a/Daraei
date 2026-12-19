@@ -24,10 +24,18 @@ export const REQUIRED_SCHEMA_COLUMNS = {
   mail_deliveries: ['delivery_id', 'status', 'updated_at'],
   admin_roles: ['user_id', 'email', 'role', 'granted_by', 'created_at'],
   schema_migrations: ['version', 'name', 'applied_at', 'status', 'details'],
-  app_auth_codes: ['code_hash', 'user_id', 'session_id_hash', 'token_enc', 'expires_at', 'created_at', 'consumed_at']
+  app_auth_codes: ['code_hash', 'user_id', 'session_id_hash', 'token_enc', 'expires_at', 'created_at', 'consumed_at'],
+  asset_categories: ['id', 'slug', 'name_fa', 'name_en', 'sort_order', 'is_active', 'created_at', 'updated_at'],
+  assets: ['id', 'external_id', 'symbol', 'name_fa', 'name_en', 'category_id', 'source_category', 'base_currency', 'unit', 'unit_size', 'price_status', 'history_status', 'is_active', 'is_public', 'icon', 'needs_review', 'primary_source_id', 'last_price', 'last_price_at', 'last_sync_at', 'meta_json', 'created_at', 'updated_at'],
+  api_sources: ['id', 'name', 'source_type', 'adapter_key', 'base_url', 'endpoint', 'http_method', 'auth_type', 'auth_secret_name', 'config_json', 'rate_limit_rpm', 'priority', 'is_enabled', 'supported', 'status_reason', 'is_custom', 'last_request_at', 'last_success_at', 'last_error', 'last_error_at', 'last_ping_ms', 'created_at', 'updated_at'],
+  asset_api_mappings: ['id', 'asset_id', 'api_source_id', 'external_symbol', 'priority', 'is_primary', 'is_enabled', 'unit', 'currency', 'unit_size', 'config_json', 'created_at', 'updated_at'],
+  source_history_daily: ['asset_id', 'day_ts', 'open_price', 'high_price', 'low_price', 'close_price', 'volume', 'ticks', 'source', 'upstream_source', 'currency', 'unit', 'quality', 'date_jalali', 'imported_at'],
+  import_jobs: ['id', 'job_type', 'source_id', 'status', 'total_symbols', 'completed_symbols', 'failed_symbols', 'skipped_symbols', 'downloaded_rows', 'saved_rows', 'duplicate_rows', 'batch_size', 'daily_write_budget', 'writes_used_today', 'budget_day', 'current_symbol', 'current_cursor', 'error_summary', 'started_at', 'updated_at', 'finished_at'],
+  import_progress: ['job_id', 'asset_id', 'external_symbol', 'status', 'expected_rows', 'downloaded_rows', 'saved_rows', 'duplicate_rows', 'last_cursor', 'last_ts', 'attempts', 'last_error', 'updated_at'],
+  sync_status: ['source_id', 'scope', 'last_attempt_at', 'last_success_at', 'last_source_published_at', 'last_etag', 'records_count', 'status', 'last_error', 'meta_json', 'updated_at']
 };
 
-export const CURRENT_SCHEMA_FINGERPRINT = 'v9_23t_16i_133c';
+export const CURRENT_SCHEMA_FINGERPRINT = 'v10_31t_27i_260c';
 
 let rateLimitSchemaMode = 'standard'; // 'standard' | 'legacy_altered'
 let adminRolesTableEnsured = false;
@@ -203,7 +211,7 @@ export async function ensureDatabaseMigrations(env, opts = {}) {
       missingColumns: [],
       missingIndexes: [],
       rateLimitSchemaMode,
-      appliedMigrations: ['001_fix', '002_admin_roles', '003_legacy_columns', '004_schema_reconcile', '005_android_app_auth', '006_price_history_source', '007_price_history_rollups', '008_rollup_timestamps', '009_timeframe_buckets']
+      appliedMigrations: ['001_fix', '002_admin_roles', '003_legacy_columns', '004_schema_reconcile', '005_android_app_auth', '006_price_history_source', '007_price_history_rollups', '008_rollup_timestamps', '009_timeframe_buckets', '010_asset_catalog_and_sources']
     };
   }
 
@@ -211,7 +219,7 @@ export async function ensureDatabaseMigrations(env, opts = {}) {
   if (!force) {
     try {
       const migRow = await env.DB.prepare(
-        "SELECT version, status, details FROM schema_migrations WHERE version = '009_timeframe_buckets' LIMIT 1"
+        "SELECT version, status, details FROM schema_migrations WHERE version = '010_asset_catalog_and_sources' LIMIT 1"
       ).first();
       if (migRow && migRow.status === 'applied' && migRow.details) {
         const parsed = JSON.parse(migRow.details);
@@ -235,7 +243,7 @@ export async function ensureDatabaseMigrations(env, opts = {}) {
             missingColumns: [],
             missingIndexes: [],
             rateLimitSchemaMode,
-            appliedMigrations: ['001_fix', '002_admin_roles', '003_legacy_columns', '004_schema_reconcile', '005_android_app_auth', '006_price_history_source', '007_price_history_rollups', '008_rollup_timestamps', '009_timeframe_buckets']
+            appliedMigrations: ['001_fix', '002_admin_roles', '003_legacy_columns', '004_schema_reconcile', '005_android_app_auth', '006_price_history_source', '007_price_history_rollups', '008_rollup_timestamps', '009_timeframe_buckets', '010_asset_catalog_and_sources']
           };
         }
       }
@@ -269,7 +277,15 @@ export async function ensureDatabaseMigrations(env, opts = {}) {
     "CREATE TABLE IF NOT EXISTS price_history_4h (asset_id TEXT NOT NULL, bucket_ts INTEGER NOT NULL, price REAL NOT NULL, open_price REAL NOT NULL DEFAULT 0, high_price REAL NOT NULL DEFAULT 0, low_price REAL NOT NULL DEFAULT 0, samples INTEGER NOT NULL DEFAULT 1, src TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL DEFAULT 0, open_ts INTEGER NOT NULL DEFAULT 0, close_ts INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (asset_id, bucket_ts))",
     "CREATE TABLE IF NOT EXISTS price_history_8h (asset_id TEXT NOT NULL, bucket_ts INTEGER NOT NULL, price REAL NOT NULL, open_price REAL NOT NULL DEFAULT 0, high_price REAL NOT NULL DEFAULT 0, low_price REAL NOT NULL DEFAULT 0, samples INTEGER NOT NULL DEFAULT 1, src TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL DEFAULT 0, open_ts INTEGER NOT NULL DEFAULT 0, close_ts INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (asset_id, bucket_ts))",
     "CREATE TABLE IF NOT EXISTS price_history_daily (asset_id TEXT NOT NULL, day_ts INTEGER NOT NULL, price REAL NOT NULL, open_price REAL NOT NULL DEFAULT 0, high_price REAL NOT NULL DEFAULT 0, low_price REAL NOT NULL DEFAULT 0, samples INTEGER NOT NULL DEFAULT 1, src TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL DEFAULT 0, open_ts INTEGER NOT NULL DEFAULT 0, close_ts INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (asset_id, day_ts, src))",
-    "CREATE TABLE IF NOT EXISTS price_history_3d (asset_id TEXT NOT NULL, bucket_ts INTEGER NOT NULL, price REAL NOT NULL, open_price REAL NOT NULL DEFAULT 0, high_price REAL NOT NULL DEFAULT 0, low_price REAL NOT NULL DEFAULT 0, samples INTEGER NOT NULL DEFAULT 1, src TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL DEFAULT 0, open_ts INTEGER NOT NULL DEFAULT 0, close_ts INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (asset_id, bucket_ts))"
+    "CREATE TABLE IF NOT EXISTS price_history_3d (asset_id TEXT NOT NULL, bucket_ts INTEGER NOT NULL, price REAL NOT NULL, open_price REAL NOT NULL DEFAULT 0, high_price REAL NOT NULL DEFAULT 0, low_price REAL NOT NULL DEFAULT 0, samples INTEGER NOT NULL DEFAULT 1, src TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL DEFAULT 0, open_ts INTEGER NOT NULL DEFAULT 0, close_ts INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (asset_id, bucket_ts))",
+    'CREATE TABLE IF NOT EXISTS asset_categories (id TEXT PRIMARY KEY, slug TEXT UNIQUE NOT NULL, name_fa TEXT NOT NULL, name_en TEXT NOT NULL, sort_order INTEGER NOT NULL DEFAULT 0, is_active INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL DEFAULT 0)',
+    "CREATE TABLE IF NOT EXISTS assets (id TEXT PRIMARY KEY, external_id TEXT NOT NULL DEFAULT '', symbol TEXT NOT NULL, name_fa TEXT NOT NULL, name_en TEXT NOT NULL DEFAULT '', category_id TEXT NOT NULL, source_category TEXT NOT NULL DEFAULT '', base_currency TEXT NOT NULL DEFAULT 'IRT', unit TEXT NOT NULL DEFAULT 'unit', unit_size REAL NOT NULL DEFAULT 1, price_status TEXT NOT NULL DEFAULT 'no_price', history_status TEXT NOT NULL DEFAULT 'no_history', is_active INTEGER NOT NULL DEFAULT 1, is_public INTEGER NOT NULL DEFAULT 0, icon TEXT NOT NULL DEFAULT '', needs_review INTEGER NOT NULL DEFAULT 0, primary_source_id TEXT NOT NULL DEFAULT '', last_price REAL, last_price_at INTEGER, last_sync_at INTEGER, meta_json TEXT NOT NULL DEFAULT '{}', created_at INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL DEFAULT 0)",
+    "CREATE TABLE IF NOT EXISTS api_sources (id TEXT PRIMARY KEY, name TEXT NOT NULL, source_type TEXT NOT NULL DEFAULT 'custom', adapter_key TEXT NOT NULL DEFAULT 'unsupported', base_url TEXT NOT NULL DEFAULT '', endpoint TEXT NOT NULL DEFAULT '', http_method TEXT NOT NULL DEFAULT 'GET', auth_type TEXT NOT NULL DEFAULT 'none', auth_secret_name TEXT NOT NULL DEFAULT '', config_json TEXT NOT NULL DEFAULT '{}', rate_limit_rpm INTEGER NOT NULL DEFAULT 60, priority INTEGER NOT NULL DEFAULT 100, is_enabled INTEGER NOT NULL DEFAULT 1, supported INTEGER NOT NULL DEFAULT 1, status_reason TEXT NOT NULL DEFAULT '', is_custom INTEGER NOT NULL DEFAULT 0, last_request_at INTEGER, last_success_at INTEGER, last_error TEXT NOT NULL DEFAULT '', last_error_at INTEGER, last_ping_ms INTEGER, created_at INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL DEFAULT 0)",
+    "CREATE TABLE IF NOT EXISTS asset_api_mappings (id TEXT PRIMARY KEY, asset_id TEXT NOT NULL, api_source_id TEXT NOT NULL, external_symbol TEXT NOT NULL DEFAULT '', priority INTEGER NOT NULL DEFAULT 1, is_primary INTEGER NOT NULL DEFAULT 0, is_enabled INTEGER NOT NULL DEFAULT 1, unit TEXT NOT NULL DEFAULT '', currency TEXT NOT NULL DEFAULT '', unit_size REAL NOT NULL DEFAULT 1, config_json TEXT NOT NULL DEFAULT '{}', created_at INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL DEFAULT 0, UNIQUE(asset_id, api_source_id))",
+    "CREATE TABLE IF NOT EXISTS source_history_daily (asset_id TEXT NOT NULL, day_ts INTEGER NOT NULL, open_price REAL NOT NULL, high_price REAL NOT NULL, low_price REAL NOT NULL, close_price REAL NOT NULL, volume REAL, ticks INTEGER, source TEXT NOT NULL, upstream_source TEXT NOT NULL DEFAULT '', currency TEXT NOT NULL DEFAULT 'IRT', unit TEXT NOT NULL DEFAULT 'unit', quality TEXT NOT NULL DEFAULT '', date_jalali TEXT NOT NULL DEFAULT '', imported_at INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (asset_id, day_ts, source))",
+    "CREATE TABLE IF NOT EXISTS import_jobs (id TEXT PRIMARY KEY, job_type TEXT NOT NULL, source_id TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', total_symbols INTEGER NOT NULL DEFAULT 0, completed_symbols INTEGER NOT NULL DEFAULT 0, failed_symbols INTEGER NOT NULL DEFAULT 0, skipped_symbols INTEGER NOT NULL DEFAULT 0, downloaded_rows INTEGER NOT NULL DEFAULT 0, saved_rows INTEGER NOT NULL DEFAULT 0, duplicate_rows INTEGER NOT NULL DEFAULT 0, batch_size INTEGER NOT NULL DEFAULT 250, daily_write_budget INTEGER NOT NULL DEFAULT 25000, writes_used_today INTEGER NOT NULL DEFAULT 0, budget_day TEXT NOT NULL DEFAULT '', current_symbol TEXT NOT NULL DEFAULT '', current_cursor TEXT NOT NULL DEFAULT '', error_summary TEXT NOT NULL DEFAULT '', started_at INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL DEFAULT 0, finished_at INTEGER)",
+    "CREATE TABLE IF NOT EXISTS import_progress (job_id TEXT NOT NULL, asset_id TEXT NOT NULL, external_symbol TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', expected_rows INTEGER NOT NULL DEFAULT 0, downloaded_rows INTEGER NOT NULL DEFAULT 0, saved_rows INTEGER NOT NULL DEFAULT 0, duplicate_rows INTEGER NOT NULL DEFAULT 0, last_cursor TEXT NOT NULL DEFAULT '', last_ts INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (job_id, asset_id))",
+    "CREATE TABLE IF NOT EXISTS sync_status (source_id TEXT NOT NULL, scope TEXT NOT NULL, last_attempt_at INTEGER NOT NULL DEFAULT 0, last_success_at INTEGER NOT NULL DEFAULT 0, last_source_published_at TEXT NOT NULL DEFAULT '', last_etag TEXT NOT NULL DEFAULT '', records_count INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'idle', last_error TEXT NOT NULL DEFAULT '', meta_json TEXT NOT NULL DEFAULT '{}', updated_at INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (source_id, scope))"
   ];
 
   for (const sql of tableDdls) {
@@ -303,7 +319,15 @@ export async function ensureDatabaseMigrations(env, opts = {}) {
     ['mail_deliveries', [['status', "TEXT NOT NULL DEFAULT ''"], ['updated_at', 'INTEGER NOT NULL DEFAULT 0']]],
     ['admin_roles', [['email', "TEXT NOT NULL DEFAULT ''"], ['role', "TEXT NOT NULL DEFAULT 'secondary_admin'"], ['granted_by', "TEXT NOT NULL DEFAULT ''"], ['created_at', 'INTEGER NOT NULL DEFAULT 0']]],
     ['schema_migrations', [['name', "TEXT NOT NULL DEFAULT ''"], ['applied_at', 'INTEGER NOT NULL DEFAULT 0'], ['status', "TEXT NOT NULL DEFAULT 'applied'"], ['details', "TEXT NOT NULL DEFAULT '{}'"]]],
-    ['app_auth_codes', [['user_id', "TEXT NOT NULL DEFAULT ''"], ['session_id_hash', "TEXT NOT NULL DEFAULT ''"], ['token_enc', "TEXT NOT NULL DEFAULT ''"], ['expires_at', 'INTEGER NOT NULL DEFAULT 0'], ['created_at', 'INTEGER NOT NULL DEFAULT 0'], ['consumed_at', 'INTEGER']]]
+    ['app_auth_codes', [['user_id', "TEXT NOT NULL DEFAULT ''"], ['session_id_hash', "TEXT NOT NULL DEFAULT ''"], ['token_enc', "TEXT NOT NULL DEFAULT ''"], ['expires_at', 'INTEGER NOT NULL DEFAULT 0'], ['created_at', 'INTEGER NOT NULL DEFAULT 0'], ['consumed_at', 'INTEGER']]],
+    ['asset_categories', [['slug', "TEXT NOT NULL DEFAULT ''"], ['name_fa', "TEXT NOT NULL DEFAULT ''"], ['name_en', "TEXT NOT NULL DEFAULT ''"], ['sort_order', 'INTEGER NOT NULL DEFAULT 0'], ['is_active', 'INTEGER NOT NULL DEFAULT 1'], ['created_at', 'INTEGER NOT NULL DEFAULT 0'], ['updated_at', 'INTEGER NOT NULL DEFAULT 0']]],
+    ['assets', [['external_id', "TEXT NOT NULL DEFAULT ''"], ['symbol', "TEXT NOT NULL DEFAULT ''"], ['name_fa', "TEXT NOT NULL DEFAULT ''"], ['name_en', "TEXT NOT NULL DEFAULT ''"], ['category_id', "TEXT NOT NULL DEFAULT 'other'"], ['source_category', "TEXT NOT NULL DEFAULT ''"], ['base_currency', "TEXT NOT NULL DEFAULT 'IRT'"], ['unit', "TEXT NOT NULL DEFAULT 'unit'"], ['unit_size', 'REAL NOT NULL DEFAULT 1'], ['price_status', "TEXT NOT NULL DEFAULT 'no_price'"], ['history_status', "TEXT NOT NULL DEFAULT 'no_history'"], ['is_active', 'INTEGER NOT NULL DEFAULT 1'], ['is_public', 'INTEGER NOT NULL DEFAULT 0'], ['icon', "TEXT NOT NULL DEFAULT ''"], ['needs_review', 'INTEGER NOT NULL DEFAULT 0'], ['primary_source_id', "TEXT NOT NULL DEFAULT ''"], ['last_price', 'REAL'], ['last_price_at', 'INTEGER'], ['last_sync_at', 'INTEGER'], ['meta_json', "TEXT NOT NULL DEFAULT '{}'"], ['created_at', 'INTEGER NOT NULL DEFAULT 0'], ['updated_at', 'INTEGER NOT NULL DEFAULT 0']]],
+    ['api_sources', [['name', "TEXT NOT NULL DEFAULT ''"], ['source_type', "TEXT NOT NULL DEFAULT 'custom'"], ['adapter_key', "TEXT NOT NULL DEFAULT 'unsupported'"], ['base_url', "TEXT NOT NULL DEFAULT ''"], ['endpoint', "TEXT NOT NULL DEFAULT ''"], ['http_method', "TEXT NOT NULL DEFAULT 'GET'"], ['auth_type', "TEXT NOT NULL DEFAULT 'none'"], ['auth_secret_name', "TEXT NOT NULL DEFAULT ''"], ['config_json', "TEXT NOT NULL DEFAULT '{}'"], ['rate_limit_rpm', 'INTEGER NOT NULL DEFAULT 60'], ['priority', 'INTEGER NOT NULL DEFAULT 100'], ['is_enabled', 'INTEGER NOT NULL DEFAULT 1'], ['supported', 'INTEGER NOT NULL DEFAULT 1'], ['status_reason', "TEXT NOT NULL DEFAULT ''"], ['is_custom', 'INTEGER NOT NULL DEFAULT 0'], ['last_request_at', 'INTEGER'], ['last_success_at', 'INTEGER'], ['last_error', "TEXT NOT NULL DEFAULT ''"], ['last_error_at', 'INTEGER'], ['last_ping_ms', 'INTEGER'], ['created_at', 'INTEGER NOT NULL DEFAULT 0'], ['updated_at', 'INTEGER NOT NULL DEFAULT 0']]],
+    ['asset_api_mappings', [['asset_id', "TEXT NOT NULL DEFAULT ''"], ['api_source_id', "TEXT NOT NULL DEFAULT ''"], ['external_symbol', "TEXT NOT NULL DEFAULT ''"], ['priority', 'INTEGER NOT NULL DEFAULT 1'], ['is_primary', 'INTEGER NOT NULL DEFAULT 0'], ['is_enabled', 'INTEGER NOT NULL DEFAULT 1'], ['unit', "TEXT NOT NULL DEFAULT ''"], ['currency', "TEXT NOT NULL DEFAULT ''"], ['unit_size', 'REAL NOT NULL DEFAULT 1'], ['config_json', "TEXT NOT NULL DEFAULT '{}'"], ['created_at', 'INTEGER NOT NULL DEFAULT 0'], ['updated_at', 'INTEGER NOT NULL DEFAULT 0']]],
+    ['source_history_daily', [['open_price', 'REAL NOT NULL DEFAULT 0'], ['high_price', 'REAL NOT NULL DEFAULT 0'], ['low_price', 'REAL NOT NULL DEFAULT 0'], ['close_price', 'REAL NOT NULL DEFAULT 0'], ['volume', 'REAL'], ['ticks', 'INTEGER'], ['upstream_source', "TEXT NOT NULL DEFAULT ''"], ['currency', "TEXT NOT NULL DEFAULT 'IRT'"], ['unit', "TEXT NOT NULL DEFAULT 'unit'"], ['quality', "TEXT NOT NULL DEFAULT ''"], ['date_jalali', "TEXT NOT NULL DEFAULT ''"], ['imported_at', 'INTEGER NOT NULL DEFAULT 0']]],
+    ['import_jobs', [['job_type', "TEXT NOT NULL DEFAULT ''"], ['source_id', "TEXT NOT NULL DEFAULT ''"], ['status', "TEXT NOT NULL DEFAULT 'pending'"], ['total_symbols', 'INTEGER NOT NULL DEFAULT 0'], ['completed_symbols', 'INTEGER NOT NULL DEFAULT 0'], ['failed_symbols', 'INTEGER NOT NULL DEFAULT 0'], ['skipped_symbols', 'INTEGER NOT NULL DEFAULT 0'], ['downloaded_rows', 'INTEGER NOT NULL DEFAULT 0'], ['saved_rows', 'INTEGER NOT NULL DEFAULT 0'], ['duplicate_rows', 'INTEGER NOT NULL DEFAULT 0'], ['batch_size', 'INTEGER NOT NULL DEFAULT 250'], ['daily_write_budget', 'INTEGER NOT NULL DEFAULT 25000'], ['writes_used_today', 'INTEGER NOT NULL DEFAULT 0'], ['budget_day', "TEXT NOT NULL DEFAULT ''"], ['current_symbol', "TEXT NOT NULL DEFAULT ''"], ['current_cursor', "TEXT NOT NULL DEFAULT ''"], ['error_summary', "TEXT NOT NULL DEFAULT ''"], ['started_at', 'INTEGER NOT NULL DEFAULT 0'], ['updated_at', 'INTEGER NOT NULL DEFAULT 0'], ['finished_at', 'INTEGER']]],
+    ['import_progress', [['external_symbol', "TEXT NOT NULL DEFAULT ''"], ['status', "TEXT NOT NULL DEFAULT 'pending'"], ['expected_rows', 'INTEGER NOT NULL DEFAULT 0'], ['downloaded_rows', 'INTEGER NOT NULL DEFAULT 0'], ['saved_rows', 'INTEGER NOT NULL DEFAULT 0'], ['duplicate_rows', 'INTEGER NOT NULL DEFAULT 0'], ['last_cursor', "TEXT NOT NULL DEFAULT ''"], ['last_ts', 'INTEGER NOT NULL DEFAULT 0'], ['attempts', 'INTEGER NOT NULL DEFAULT 0'], ['last_error', "TEXT NOT NULL DEFAULT ''"], ['updated_at', 'INTEGER NOT NULL DEFAULT 0']]],
+    ['sync_status', [['last_attempt_at', 'INTEGER NOT NULL DEFAULT 0'], ['last_success_at', 'INTEGER NOT NULL DEFAULT 0'], ['last_source_published_at', "TEXT NOT NULL DEFAULT ''"], ['last_etag', "TEXT NOT NULL DEFAULT ''"], ['records_count', 'INTEGER NOT NULL DEFAULT 0'], ['status', "TEXT NOT NULL DEFAULT 'idle'"], ['last_error', "TEXT NOT NULL DEFAULT ''"], ['meta_json', "TEXT NOT NULL DEFAULT '{}'"], ['updated_at', 'INTEGER NOT NULL DEFAULT 0']]]
   ];
 
   const addedColumns = [];
@@ -341,7 +365,18 @@ export async function ensureDatabaseMigrations(env, opts = {}) {
     'CREATE INDEX IF NOT EXISTS idx_rate_limits_reset ON rate_limits(reset_at)',
     'CREATE INDEX IF NOT EXISTS idx_admin_roles_email ON admin_roles(email)',
     'CREATE INDEX IF NOT EXISTS idx_app_auth_codes_expires ON app_auth_codes(expires_at)',
-    'CREATE INDEX IF NOT EXISTS idx_app_auth_codes_user ON app_auth_codes(user_id)'
+    'CREATE INDEX IF NOT EXISTS idx_app_auth_codes_user ON app_auth_codes(user_id)',
+    'CREATE INDEX IF NOT EXISTS idx_assets_category ON assets(category_id)',
+    'CREATE INDEX IF NOT EXISTS idx_assets_external ON assets(external_id)',
+    'CREATE INDEX IF NOT EXISTS idx_assets_symbol ON assets(symbol)',
+    'CREATE INDEX IF NOT EXISTS idx_assets_visibility ON assets(is_active, is_public)',
+    'CREATE INDEX IF NOT EXISTS idx_api_sources_priority ON api_sources(priority)',
+    'CREATE INDEX IF NOT EXISTS idx_aam_asset ON asset_api_mappings(asset_id, priority)',
+    'CREATE INDEX IF NOT EXISTS idx_aam_source ON asset_api_mappings(api_source_id)',
+    'CREATE INDEX IF NOT EXISTS idx_shd_day ON source_history_daily(day_ts)',
+    'CREATE INDEX IF NOT EXISTS idx_shd_asset_src ON source_history_daily(asset_id, source, day_ts)',
+    'CREATE INDEX IF NOT EXISTS idx_import_jobs_status ON import_jobs(status, updated_at)',
+    'CREATE INDEX IF NOT EXISTS idx_import_progress_status ON import_progress(job_id, status)'
   ];
   for (const sql of indexDdls) {
     try {
@@ -389,6 +424,11 @@ export async function ensureDatabaseMigrations(env, opts = {}) {
     })],
     ['009_timeframe_buckets', 'Add price_history_4h, price_history_8h, and price_history_3d timeframe bucket tables aligned with chart intervals', JSON.stringify({
       file: '009_timeframe_buckets.sql',
+      verified: isHealthy,
+      destructive: false
+    })],
+    ['010_asset_catalog_and_sources', 'Add asset_categories, assets, api_sources, asset_api_mappings, source_history_daily, import_jobs, import_progress, and sync_status tables', JSON.stringify({
+      file: '010_asset_catalog_and_sources.sql',
       fingerprint: CURRENT_SCHEMA_FINGERPRINT,
       verified: isHealthy,
       addedColumns,
@@ -442,7 +482,10 @@ export async function getDatabaseMigrationStatus(env) {
     'idx_ph2_t', 'idx_phh_bucket', 'idx_ph4h_bucket', 'idx_ph8h_bucket', 'idx_phd_day', 'idx_ph3d_bucket',
     'idx_sessions_user', 'idx_sessions_expires', 'idx_otp_expires',
     'idx_oauth_expires', 'idx_alerts_user', 'idx_alerts_active', 'idx_rate_limits_reset',
-    'idx_admin_roles_email', 'idx_app_auth_codes_expires', 'idx_app_auth_codes_user'
+    'idx_admin_roles_email', 'idx_app_auth_codes_expires', 'idx_app_auth_codes_user',
+    'idx_assets_category', 'idx_assets_external', 'idx_assets_symbol', 'idx_assets_visibility',
+    'idx_api_sources_priority', 'idx_aam_asset', 'idx_aam_source',
+    'idx_shd_day', 'idx_shd_asset_src', 'idx_import_jobs_status', 'idx_import_progress_status'
   ];
 
   const errors = [];

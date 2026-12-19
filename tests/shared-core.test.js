@@ -66,7 +66,8 @@ test('1. Dependency boundaries, runtime isolation, acyclic import DAG, and compa
     icons: new Set([]),
     history: new Set(['market']),
     providers: new Set(['market', 'history']),
-    sparks: new Set(['market', 'history'])
+    sparks: new Set(['market', 'history']),
+    catalog: new Set(['market', 'security', 'providers'])
   };
 
   const graph = new Map();

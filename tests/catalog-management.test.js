@@ -1,0 +1,451 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+
+import {
+  MALET_CATEGORIES,
+  classifyTablooSymbol,
+  mapLegacyCategoryToMalet,
+  DEFAULT_API_SOURCES,
+  validateSourceInput,
+  readSafeJsonPath,
+  formatApiSourceForAdmin,
+  buildTablooMergedCatalog,
+  makeTablooInternalId
+} from '../src/shared/catalog/index.js';
+import {
+  TABLOO_SYNC_INTERVAL_SEC,
+  isTablooSyncDue,
+  isExcludedTablooCrypto,
+  parseTablooPriceRecord,
+  validateTablooOhlcCandle,
+  fetchTablooSymbols,
+  fetchTablooLatestPrices,
+  fetchTablooHistoryIndex,
+  fetchTablooSymbolHistory
+} from '../src/shared/providers/tabloo.js';
+import {
+  saveValidatedHistoryBatch,
+  createOrResumeTablooImportJob,
+  runTablooImportStep,
+  DEFAULT_D1_DAILY_WRITE_BUDGET
+} from '../src/shared/catalog/importer.js';
+import {
+  ensureCatalogSeeded,
+  listApiSources,
+  createApiSource,
+  updateApiSource,
+  toggleApiSource,
+  moveApiSourcePriority,
+  deleteApiSource,
+  testApiSourceConnection,
+  listCategoriesWithCounts,
+  listCatalogAssets,
+  upsertAssetMapping,
+  removeAssetMapping,
+  syncTablooCatalogAndPrices,
+  getActiveSourceHistoryDaily
+} from '../src/worker/services/catalog.js';
+
+function createTestEnv(extraEnv = {}) {
+  const sqlite = new DatabaseSync(':memory:');
+  const rootDir = process.cwd();
+  sqlite.exec(fs.readFileSync(path.join(rootDir, 'schema.sql'), 'utf8'));
+  sqlite.exec(fs.readFileSync(path.join(rootDir, 'migrations', '010_asset_catalog_and_sources.sql'), 'utf8'));
+
+  const wrapStmt = (sql, bound = []) => ({
+    sql,
+    bound,
+    bind(...args) { return wrapStmt(sql, args); },
+    async first(colName) {
+      const row = sqlite.prepare(sql).get(...bound);
+      if (!row) return null;
+      return colName ? (row[colName] ?? null) : row;
+    },
+    async all() {
+      const rows = sqlite.prepare(sql).all(...bound);
+      return { results: rows || [], success: true, meta: {} };
+    },
+    async run() {
+      const info = sqlite.prepare(sql).run(...bound);
+      return { success: true, meta: { changes: Number(info?.changes ?? 0), last_row_id: Number(info?.lastInsertRowid ?? 0) } };
+    }
+  });
+
+  const db = {
+    prepare(sql) { return wrapStmt(sql, []); },
+    async exec(sql) { sqlite.exec(sql); return { count: 1, duration: 0 }; },
+    async batch(stmts) {
+      const out = [];
+      sqlite.exec('BEGIN');
+      try {
+        for (const s of stmts) {
+          const isSel = /^\s*(SELECT|PRAGMA|WITH)\b/i.test(s.sql);
+          const compiled = sqlite.prepare(s.sql);
+          if (isSel) out.push({ results: compiled.all(...s.bound) || [], success: true, meta: {} });
+          else {
+            const info = compiled.run(...s.bound);
+            out.push({ success: true, meta: { changes: Number(info?.changes ?? 0), last_row_id: Number(info?.lastInsertRowid ?? 0) } });
+          }
+        }
+        sqlite.exec('COMMIT');
+        return out;
+      } catch (err) {
+        try { sqlite.exec('ROLLBACK'); } catch {}
+        throw err;
+      }
+    }
+  };
+
+  return { sqlite, env: { DB: db, ...extraEnv } };
+}
+
+describe('Malet 7 Categories & Classification Rules', () => {
+  it('defines exactly 7 canonical Malet categories', () => {
+    assert.equal(MALET_CATEGORIES.length, 7);
+    assert.deepEqual(
+      MALET_CATEGORIES.map((c) => c.id),
+      ['currency', 'crypto', 'gold_coin', 'metal', 'energy', 'index', 'other']
+    );
+    assert.deepEqual(
+      MALET_CATEGORIES.map((c) => c.nameFa),
+      ['ارز', 'ارز دیجیتال', 'طلا و سکه', 'فلز', 'انرژی', 'شاخص', 'متفرقه']
+    );
+  });
+
+  it('maps silver999 to metal, usdt to currency, and coin bubbles to gold_coin', () => {
+    assert.equal(mapLegacyCategoryToMalet('gold', 'silver999'), 'metal');
+    assert.equal(mapLegacyCategoryToMalet('crypto', 'usdt'), 'currency');
+    assert.equal(mapLegacyCategoryToMalet('gold', 'gold18'), 'gold_coin');
+    assert.equal(classifyTablooSymbol({ symbol: 'COIN_BAHAR_BUBBLE_IRR', category: 'coin', name_fa: 'حباب سکه بهار آزادی' }).categoryId, 'gold_coin');
+    assert.equal(classifyTablooSymbol({ symbol: 'XAU_USD', category: 'precious_metal', name_fa: 'انس طلا' }).categoryId, 'gold_coin');
+    assert.equal(classifyTablooSymbol({ symbol: 'SILVER_999_IRR', category: 'precious_metal', name_fa: 'نقره ۹۹۹' }).categoryId, 'metal');
+    assert.equal(classifyTablooSymbol({ symbol: 'PLATINUM', category: 'precious_metal', name_fa: 'پلاتین' }).categoryId, 'metal');
+    assert.equal(classifyTablooSymbol({ symbol: 'PALLADIUM', category: 'precious_metal', name_fa: 'پالادیوم' }).categoryId, 'metal');
+  });
+
+  it('distinguishes industrial metals from non-metal commodities and flags ambiguous items for review', () => {
+    assert.equal(classifyTablooSymbol({ symbol: 'COPPER', category: 'commodity', name_en: 'Copper' }).categoryId, 'metal');
+    assert.equal(classifyTablooSymbol({ symbol: 'ZINC', category: 'commodity', name_en: 'Zinc' }).categoryId, 'metal');
+    assert.equal(classifyTablooSymbol({ symbol: 'ALUMINUM', category: 'commodity', name_en: 'Aluminum' }).categoryId, 'metal');
+    assert.equal(classifyTablooSymbol({ symbol: 'WHEAT', category: 'commodity', name_en: 'Wheat' }).categoryId, 'other');
+    assert.equal(classifyTablooSymbol({ symbol: 'SUGAR', category: 'commodity', name_en: 'Sugar' }).categoryId, 'other');
+    assert.equal(classifyTablooSymbol({ symbol: 'BRENT_OIL', category: 'energy', name_en: 'Brent Oil' }).categoryId, 'energy');
+    assert.equal(classifyTablooSymbol({ symbol: 'TEDPIX', category: 'index', name_en: 'Tehran Index' }).categoryId, 'index');
+    const amb = classifyTablooSymbol({ symbol: 'MYSTERY_COMMODITY', category: 'commodity', name_en: 'Mystery' });
+    assert.equal(amb.categoryId, 'other');
+    assert.equal(amb.needsReview, true);
+  });
+
+  it('strictly excludes crypto symbols even if mislabeled under other', () => {
+    assert.equal(isExcludedTablooCrypto('BTC_IRR', 'crypto'), true);
+    assert.equal(isExcludedTablooCrypto('USDT_IRR', 'currency'), true);
+    assert.equal(isExcludedTablooCrypto('ETH_IRR', 'other'), true);
+    assert.equal(isExcludedTablooCrypto('XRP_IRR', 'other'), true);
+    assert.equal(isExcludedTablooCrypto('XLM_IRR', 'other'), true);
+    assert.equal(classifyTablooSymbol({ symbol: 'ETH_IRR', category: 'other' }).excludedCrypto, true);
+  });
+});
+
+describe('Tabloo Live Envelope Parsing & Validation', () => {
+  it('parses Tabloo { meta, data } envelopes and excludes crypto everywhere', async () => {
+    const mockFetch = async (url) => {
+      if (url.endsWith('symbols.json')) {
+        return {
+          meta: { published_at: '2026-12-18T21:38:50.994Z' },
+          data: [
+            { symbol: 'USD_IRR_FREE', name_fa: 'دلار', category: 'currency', currency: 'IRR', unit: 'unit' },
+            { symbol: 'BTC_IRR', name_fa: 'بیت کوین', category: 'crypto', currency: 'IRR', unit: 'unit' },
+            { symbol: 'ETH_IRR', name_fa: 'اتریوم', category: 'other', currency: 'IRR', unit: 'unit' },
+            { symbol: 'USDT_IRR', name_fa: 'تتر', category: 'currency', currency: 'IRR', unit: 'unit' },
+            { symbol: 'ZINC', name_fa: 'روی', category: 'commodity', currency: 'USD', unit: 'unit' }
+          ]
+        };
+      }
+      if (url.endsWith('latest-toman.json')) {
+        return {
+          meta: { published_at: '2026-12-18T21:38:50.994Z', unit: 'toman' },
+          data: {
+            generated_at: '2026-12-18T21:38:50.994Z',
+            categories: {
+              currency: [
+                { symbol: 'USD_IRR_FREE', price: 286500, currency: 'IRT', unit: 'unit' },
+                { symbol: 'BAD_IRR', price: 1000, currency: 'IRR', unit: 'unit' }
+              ],
+              crypto: [{ symbol: 'BTC_IRR', price: 9000000000, currency: 'IRT', unit: 'unit' }],
+              commodity: [{ symbol: 'ZINC', price: 3555.2, currency: 'USD', unit: 'unit' }]
+            }
+          }
+        };
+      }
+      if (url.endsWith('history/index.json')) {
+        return {
+          meta: { published_at: '2026-12-18T21:38:50.994Z' },
+          data: [
+            { symbol: 'USD_IRR_FREE', category: 'currency', file: 'history/USD_IRR_FREE.json', records: 2, currency: 'IRT' },
+            { symbol: 'BTC_IRR', category: 'crypto', file: 'history/BTC_IRR.json', records: 100, currency: 'IRT' }
+          ]
+        };
+      }
+      return {
+        meta: { symbol: 'USD_IRR_FREE', currency: 'IRT', unit: 'toman', source: 'TGJU', next_cursor: null },
+        data: [
+          { t: '2026-12-17T20:30:00.000Z', open: 285000, high: 287000, low: 284000, close: 286000, origin: 'source', quality: [] },
+          { t: '2026-12-18T20:30:00.000Z', open: 286000, high: 288000, low: 285500, close: 286500, origin: 'source', quality: ['stale'] },
+          { t: '2026-12-18T20:30:00.000Z', open: 286000, high: 288000, low: 285500, close: 286500, origin: 'source', quality: [] }
+        ]
+      };
+    };
+
+    const sym = await fetchTablooSymbols({ fetchJson: mockFetch });
+    assert.equal(sym.symbols.length, 2);
+    assert.equal(sym.excludedCrypto, 3);
+
+    const lat = await fetchTablooLatestPrices({ fetchJson: mockFetch });
+    assert.equal(lat.pricesBySymbol.size, 2);
+    assert.equal(lat.excludedCrypto, 1);
+    assert.equal(lat.rejectedReasons.currency_file_mismatch_irr_in_toman, 1);
+
+    const hi = await fetchTablooHistoryIndex({ fetchJson: mockFetch });
+    assert.equal(hi.entries.length, 1);
+    assert.equal(hi.excludedCrypto, 1);
+
+    const hist = await fetchTablooSymbolHistory('USD_IRR_FREE', { fetchJson: mockFetch });
+    assert.equal(hist.rawCount, 3);
+    assert.equal(hist.validCount, 2);
+    assert.equal(hist.duplicateInSource, 1);
+    assert.equal(hist.rows[0].origin, 'TGJU');
+    assert.equal(hist.rows[1].quality, 'stale');
+  });
+
+  it('rejects IRR in latest-toman.json, missing currency, and inconsistent OHLC', () => {
+    assert.equal(parseTablooPriceRecord({ symbol: 'FOO', price: 100, currency: 'IRR' }, { sourceFile: 'latest-toman.json' }).valid, false);
+    assert.equal(parseTablooPriceRecord({ symbol: 'FOO', price: 100, currency: '' }, { sourceFile: 'latest-toman.json' }).valid, false);
+    assert.equal(validateTablooOhlcCandle({ t: '2026-12-18T20:30:00Z', open: 10, high: 9, low: 8, close: 10 }).valid, false);
+    assert.equal(validateTablooOhlcCandle({ t: '2026-12-18T20:30:00Z', open: 10, high: 12, low: 9, close: -1 }).valid, false);
+    assert.equal(isTablooSyncDue(1000, 1000 + TABLOO_SYNC_INTERVAL_SEC - 10), false);
+    assert.equal(isTablooSyncDue(1000, 1000 + TABLOO_SYNC_INTERVAL_SEC + 10), true);
+  });
+
+  it('merges canonical domestic assets without duplication and marks no_price/no_history accurately', () => {
+    const existing = {
+      silver999: { id: 'silver999', categoryId: 'metal', primarySourceId: 'f_nerkhara', symbol: 'XAG_TMN', nameFa: 'نقره ۹۹۹', meta: { existingDomestic: true }, mappings: [] }
+    };
+    const merged = buildTablooMergedCatalog({
+      symbolsData: [
+        { symbol: 'SILVER_999_IRR', category: 'precious_metal', currency: 'IRR', unit: 'gram' },
+        { symbol: 'NO_DATA_ITEM', category: 'other', currency: 'IRR', unit: 'unit' },
+        { symbol: 'BTC_IRR', category: 'crypto', currency: 'IRR', unit: 'unit' }
+      ],
+      latestItemsMap: { SILVER_999_IRR: { price: 120000, currency: 'IRT', unit: 'gram', sourceTimestamp: 1766000000 } },
+      historyIndexMap: {},
+      existingAssetsMap: existing,
+      nowSec: 1766000100
+    });
+    assert.equal(merged.stats.excludedCryptoCount, 1);
+    assert.equal(merged.stats.withPriceCount, 1);
+    assert.equal(merged.stats.withoutPriceCount, 1);
+    assert.equal(merged.stats.withoutHistoryCount, 2);
+    const noData = merged.assets.find((a) => a.id === makeTablooInternalId('NO_DATA_ITEM'));
+    assert.equal(noData.priceStatus, 'no_price');
+    assert.equal(noData.historyStatus, 'no_history');
+    assert.equal(noData.isPublic, false);
+  });
+});
+
+describe('Central API Source Security & CRUD', () => {
+  it('blocks SSRF URLs, enforces secret env names, and parses JSON paths safely without eval', () => {
+    assert.equal(validateSourceInput({ name: 'Local', adapterKey: 'custom_json_rest', baseUrl: 'http://localhost:8080/api' }).ok, false);
+    assert.equal(validateSourceInput({ name: 'Priv', adapterKey: 'custom_json_rest', baseUrl: 'https://192.168.1.5/prices' }).ok, false);
+    assert.equal(validateSourceInput({ name: 'Good', adapterKey: 'custom_json_rest', baseUrl: 'https://api.example.com/v1/prices', authType: 'bearer_env', authSecretName: 'MY_API_TOKEN' }).ok, true);
+    assert.equal(validateSourceInput({ name: 'BadSecret', adapterKey: 'custom_json_rest', baseUrl: 'https://api.example.com/v1/prices', authType: 'bearer_env', authSecretName: 'sk-live-secret-123' }).ok, false);
+    assert.equal(readSafeJsonPath({ data: { items: [{ price: 4200 }] } }, 'data.items.0.price'), 4200);
+    assert.equal(readSafeJsonPath({ safe: 1 }, '__proto__.polluted'), undefined);
+
+    const formatted = formatApiSourceForAdmin(
+      { id: 'f_test', name: 'Test', authType: 'bearer_env', authSecretName: 'MY_API_TOKEN', config: { pricePath: 'a.b' } },
+      { env: { MY_API_TOKEN: 'SUPER_SECRET_VALUE' } }
+    );
+    assert.equal(JSON.stringify(formatted).includes('SUPER_SECRET_VALUE'), false);
+    assert.equal(formatted.authConfigured, true);
+  });
+
+  it('supports full API CRUD, priority move, toggle, many-to-many mapping, preserves assets/history on delete, and protects f_wallex', async () => {
+    const { env, sqlite } = createTestEnv({ TEST_API_KEY: 'top_secret_never_returned' });
+    await ensureCatalogSeeded(env);
+
+    const initial = await listApiSources(env);
+    assert.equal(initial.length, DEFAULT_API_SOURCES.length);
+    const ws = initial.find((s) => s.id === 'f_nobitex_ws');
+    assert.equal(ws.supported, false);
+    assert.equal(ws.isEnabled, false);
+    await assert.rejects(() => toggleApiSource(env, 'f_nobitex_ws'));
+
+    const created = await createApiSource(env, {
+      id: 'f_custom_demo',
+      name: 'منبع سفارشی تست',
+      adapterKey: 'custom_json_rest',
+      baseUrl: 'https://api.example.com/prices',
+      authType: 'bearer_env',
+      authSecretName: 'TEST_API_KEY',
+      config: { pricePath: 'result.usd.price' }
+    });
+    assert.equal(created.id, 'f_custom_demo');
+    assert.equal(JSON.stringify(created).includes('top_secret_never_returned'), false);
+
+    const updated = await updateApiSource(env, 'f_custom_demo', { name: 'منبع سفارشی ویرایش‌شده' });
+    assert.equal(updated.name, 'منبع سفارشی ویرایش‌شده');
+
+    await moveApiSourcePriority(env, 'f_custom_demo', 'up');
+    await testApiSourceConnection(env, 'f_custom_demo', {
+      fetchImpl: async (_url, opts) => {
+        assert.equal(opts.headers.authorization, 'Bearer top_secret_never_returned');
+        return new Response(JSON.stringify({ result: { usd: { price: 123456 } } }), { status: 200 });
+      }
+    });
+
+    // اتصال به دارایی و ذخیره یک ردیف تاریخچه تا از حفظ آن هنگام حذف منبع مطمئن شویم
+    await upsertAssetMapping(env, 'usd', { apiSourceId: 'f_custom_demo', externalSymbol: 'USD', priority: 10, isPrimary: false });
+    sqlite.prepare(`
+      INSERT INTO source_history_daily (asset_id, day_ts, open_price, high_price, low_price, close_price, source, upstream_source, currency, unit, imported_at)
+      VALUES ('usd', 1766016000, 100, 110, 95, 105, 'tabloo', 'TGJU', 'IRT', 'toman', 1766016000)
+    `).run();
+
+    await assert.rejects(() => deleteApiSource(env, 'f_wallex'));
+    const delRes = await deleteApiSource(env, 'f_custom_demo');
+    assert.equal(delRes.ok, true);
+    assert.equal(delRes.preservedAssets, 1);
+
+    const usdStillThere = sqlite.prepare("SELECT id FROM assets WHERE id = 'usd'").get();
+    assert.equal(usdStillThere?.id, 'usd');
+    const histRows = await getActiveSourceHistoryDaily(env, 'usd', 0, 'tabloo');
+    assert.equal(histRows.length, 1);
+
+    const cats = await listCategoriesWithCounts(env);
+    assert.equal(cats.length, 7);
+    const curCat = await listCatalogAssets(env, { categoryId: 'currency', search: 'usdt' });
+    assert.ok(curCat.assets.some((a) => a.id === 'usdt'));
+    await assert.rejects(() => upsertAssetMapping(env, 'usdt', { apiSourceId: 'f_tabloo', externalSymbol: 'USDT_IRR' }));
+    const metalCat = await listCatalogAssets(env, { categoryId: 'metal', search: 'silver999' });
+    assert.ok(metalCat.assets.some((a) => a.id === 'silver999'));
+    sqlite.close();
+  });
+});
+
+describe('Resumable Import, Dedup & D1 Write Budget', () => {
+  it('deduplicates against both source_history_daily and legacy iran_market rows', async () => {
+    const { env, sqlite } = createTestEnv();
+    const day1 = 1765929600; // 2025-12-17
+    const day2 = 1766016000; // 2025-12-18
+    const day3 = 1766102400; // 2025-12-19
+
+    sqlite.prepare("INSERT INTO price_history_daily (asset_id, day_ts, price, src) VALUES ('usd', ?, 100000, 'iran_market')").run(day1);
+
+    const candles = [
+      { dayTs: day1, openPrice: 100000, highPrice: 100000, lowPrice: 100000, closePrice: 100000, currency: 'IRT', unit: 'toman' },
+      { dayTs: day2, openPrice: 101000, highPrice: 102000, lowPrice: 100500, closePrice: 101500, currency: 'IRT', unit: 'toman' },
+      { dayTs: day3, openPrice: 101500, highPrice: 103000, lowPrice: 101000, closePrice: 102500, currency: 'IRT', unit: 'toman' }
+    ];
+
+    const first = await saveValidatedHistoryBatch(env.DB, { assetId: 'usd', externalSymbol: 'USD_IRR_FREE', candles });
+    assert.equal(first.saved, 2);
+    assert.equal(first.duplicates, 1);
+
+    const second = await saveValidatedHistoryBatch(env.DB, { assetId: 'usd', externalSymbol: 'USD_IRR_FREE', candles });
+    assert.equal(second.saved, 0);
+    assert.equal(second.duplicates, 3);
+    sqlite.close();
+  });
+
+  it('supports batching, D1 daily write budget pause, pause/resume, error recording, and retry', async () => {
+    const { env, sqlite } = createTestEnv();
+    await ensureCatalogSeeded(env);
+    assert.equal(DEFAULT_D1_DAILY_WRITE_BUDGET, 25000);
+
+    const entries = [
+      { symbol: 'AAA_IRR', records: 150, file: 'history/AAA_IRR.json' },
+      { symbol: 'BBB_IRR', records: 50, file: 'history/BBB_IRR.json' }
+    ];
+    const makeCandles = (count) => Array.from({ length: count }, (_, i) => ({
+      dayTs: 1704067200 + i * 86400,
+      openPrice: 100 + i,
+      highPrice: 105 + i,
+      lowPrice: 95 + i,
+      closePrice: 102 + i,
+      currency: 'IRT',
+      unit: 'toman'
+    }));
+
+    const job = await createOrResumeTablooImportJob(env.DB, {
+      batchSize: 50,
+      dailyWriteBudget: 100,
+      fetchIndexFn: async () => ({ entries })
+    });
+
+    // اجرا تا سقف بودجه (۱۰۰ write) -> باید روی budget_paused متوقف شود
+    const step1 = await runTablooImportStep(env.DB, job.id, {
+      maxSymbols: 2,
+      fetchHistoryFn: async (sym) => ({
+        rawCount: sym === 'AAA_IRR' ? 150 : 50,
+        expectedCount: sym === 'AAA_IRR' ? 150 : 50,
+        duplicateInSource: 0,
+        rows: makeCandles(sym === 'AAA_IRR' ? 150 : 50)
+      })
+    });
+    assert.equal(step1.status, 'budget_paused');
+    assert.equal(step1.pausedForBudget, true);
+    assert.equal(step1.saved, 100);
+
+    // افزایش بودجه و خطای موقت روی BBB_IRR
+    const step2 = await runTablooImportStep(env.DB, job.id, {
+      maxSymbols: 2,
+      dailyWriteBudget: 500,
+      fetchHistoryFn: async (sym) => {
+        if (sym === 'BBB_IRR') throw new Error('network_timeout');
+        return { rawCount: 150, expectedCount: 150, duplicateInSource: 0, rows: makeCandles(150) };
+      }
+    });
+    assert.equal(step2.status, 'completed_with_errors');
+    assert.equal(step2.job.failed_symbols, 1);
+
+    // Retry روی نماد ناموفق
+    const step3 = await runTablooImportStep(env.DB, job.id, {
+      maxSymbols: 2,
+      dailyWriteBudget: 500,
+      retryFailed: true,
+      fetchHistoryFn: async () => ({ rawCount: 50, expectedCount: 50, duplicateInSource: 0, rows: makeCandles(50) })
+    });
+    assert.equal(step3.status, 'completed');
+    assert.equal(step3.job.failed_symbols, 0);
+    assert.equal(step3.job.saved_rows, 200);
+    sqlite.close();
+  });
+
+  it('skips Tabloo sync when not due or when published_at is unchanged', async () => {
+    const { env, sqlite } = createTestEnv();
+    await ensureCatalogSeeded(env);
+    let fetches = 0;
+    const mockFetch = async (url) => {
+      fetches++;
+      if (url.endsWith('symbols.json')) return { meta: { published_at: 'v1' }, data: [{ symbol: 'USD_IRR_FREE', category: 'currency', currency: 'IRR', unit: 'unit' }] };
+      if (url.endsWith('latest-toman.json')) return { meta: { published_at: 'v1' }, data: { categories: { currency: [{ symbol: 'USD_IRR_FREE', price: 280000, currency: 'IRT', unit: 'unit' }] } } };
+      return { meta: { published_at: 'v1' }, data: [] };
+    };
+    const r1 = await syncTablooCatalogAndPrices(env, { force: true, nowSec: 10000, fetchJson: mockFetch });
+    assert.equal(r1.ok, true);
+    assert.equal(r1.skipped, false);
+    const fetchesAfterFirst = fetches;
+
+    const r2 = await syncTablooCatalogAndPrices(env, { force: false, nowSec: 10600, fetchJson: mockFetch });
+    assert.equal(r2.skipped, true);
+    assert.equal(r2.reason, 'not_due');
+    assert.equal(fetches, fetchesAfterFirst);
+
+    const r3 = await syncTablooCatalogAndPrices(env, { force: false, nowSec: 10000 + TABLOO_SYNC_INTERVAL_SEC + 5, fetchJson: mockFetch });
+    assert.equal(r3.skipped, true);
+    assert.equal(r3.reason, 'unchanged_published_at');
+    sqlite.close();
+  });
+});

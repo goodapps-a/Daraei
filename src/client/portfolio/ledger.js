@@ -122,7 +122,7 @@ const PORTFOLIO_UNIT_NAMES = {
   halfcoin: { label: 'نیم‌سکه', sub: 'نیم‌سکه بهار آزادی', unit: 'نیم‌سکه', cat: 'gold' },
   quartercoin: { label: 'ربع‌سکه', sub: 'ربع‌سکه بهار آزادی', unit: 'ربع‌سکه', cat: 'gold' },
   gramcoin: { label: 'سکه گرمی', sub: 'سکه یک گرمی', unit: 'سکه گرمی', cat: 'gold' },
-  silver999: { label: 'نقره ۹۹۹', sub: 'نقره ۹۹۹ (هر گرم)', unit: 'گرم نقره', cat: 'gold' }
+  silver999: { label: 'نقره ۹۹۹', sub: 'نقره ۹۹۹ (هر گرم)', unit: 'گرم نقره', cat: 'metal' }
 };
 
 function portfolioUnitInfo(unitId = state.portfolioUnit) {
@@ -597,7 +597,7 @@ function assetQtyUnit(a) {
   if (!a) return '';
   const id = String(a.id || '').toLowerCase();
   const name = String(a.name || '');
-  if (id === 'gold18' || id === 'gold24' || id === 'melted' || id.startsWith('gold') || id === 'silver999' || name.includes('عیار') || (a.cat === 'gold' && !id.includes('coin') && id !== 'bahar' && id !== 'gram')) {
+  if (id === 'gold18' || id === 'gold24' || id === 'melted' || id.startsWith('gold') || id === 'silver999' || name.includes('عیار') || ((a.cat === 'gold' || a.cat === 'gold_coin') && !id.includes('coin') && id !== 'bahar' && id !== 'gram')) {
     return 'گرم';
   }
   if (id === 'coin' || id === 'bahar' || id === 'halfcoin' || id === 'quartercoin' || id === 'gramcoin') {

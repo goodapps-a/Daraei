@@ -75,6 +75,7 @@ import {
 import { resetRefreshState } from '../market/refresh.js';
 import { clearHistoryCaches, HISTORY_BUNDLE_KEY } from '../market/history.js';
 import { runCron } from '../cron/scheduled.js';
+import { handleAdminCatalogRoute } from './admin-catalog.js';
 
 export async function handleAdminRoute(req, env, url, ctx, user) {
   const p = url.pathname;
@@ -984,6 +985,9 @@ export async function handleAdminRoute(req, env, url, ctx, user) {
     const saved = await saveAdminSettingsObj(env, nextSettings);
     return json({ ok: true, settings: saved });
   }
+
+  const catalogRes = await handleAdminCatalogRoute(req, env, url, ctx, user);
+  if (catalogRes) return catalogRes;
 
   return null;
 }

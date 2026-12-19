@@ -84,11 +84,11 @@ export const DOMESTIC_META = {
   halfcoin: { name: 'نیم‌سکه', sym: 'Half', cat: 'gold' },
   quartercoin: { name: 'ربع‌سکه', sym: 'Quarter', cat: 'gold' },
   gramcoin: { name: 'سکه گرمی', sym: 'Gram', cat: 'gold' },
-  silver999: { name: 'نقره ۹۹۹ (هر گرم)', sym: 'Silver', cat: 'gold' }
+  silver999: { name: 'نقره ۹۹۹ (هر گرم)', sym: 'Silver', cat: 'metal' }
 };
 
 export const IRAN_MARKET_MAP = {
-  usdt: ['USDT_IRR', 'تتر', 'USDT', 'crypto'],
+  usdt: ['USDT_IRR', 'تتر', 'USDT', 'currency'],
   usd: ['USD_IRR_FREE', 'دلار آمریکا', 'USD', 'currency'],
   eur: ['EUR_IRR_FREE', 'یورو', 'EUR', 'currency'],
   gbp: ['GBP_IRR_FREE', 'پوند انگلیس', 'GBP', 'currency'],
@@ -114,7 +114,7 @@ export const IRAN_MARKET_MAP = {
   halfcoin: ['COIN_HALF_IRR', 'نیم‌سکه', 'Half', 'gold'],
   quartercoin: ['COIN_QUARTER_IRR', 'ربع‌سکه', 'Quarter', 'gold'],
   gramcoin: ['COIN_GRAMI_IRR', 'سکه گرمی', 'Gram', 'gold'],
-  silver999: ['SILVER_999_IRR', 'نقره ۹۹۹ (هر گرم)', 'Silver', 'gold']
+  silver999: ['SILVER_999_IRR', 'نقره ۹۹۹ (هر گرم)', 'Silver', 'metal']
 };
 
 export const NERKH = {
@@ -147,7 +147,7 @@ export const DOMESTIC_EXTRA = {
   bahar: ['bahar', 'سکه بهار آزادی', 'Bahar', 'gold'],
   quartercoin: ['quarter', 'ربع‌سکه', 'Quarter', 'gold'],
   gramcoin: ['gram', 'سکهٔ گرمی', 'Gram', 'gold'],
-  silver999: ['silver', 'نقرهٔ ۹۹۹ (هر گرم)', 'Silver', 'gold']
+  silver999: ['silver', 'نقرهٔ ۹۹۹ (هر گرم)', 'Silver', 'metal']
 };
 
 export const CORE_ASSETS = {

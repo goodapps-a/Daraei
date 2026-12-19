@@ -29,6 +29,7 @@ import {
 } from '../auth/sessions.ts';
 import { transferPreviewUserAssets } from '../services/user-data.ts';
 import { updateAllPrices } from '../market/refresh.ts';
+import { registerAdminCatalogRoutes } from './admin-catalog.ts';
 import type { PreviewContext, StoredUser, SystemFeed } from '../types.ts';
 
 const formatFeedResponse = (f: SystemFeed) => formatFeed(f);
@@ -617,4 +618,6 @@ export function registerAdminRoutes(app: express.Express, ctx: PreviewContext) {
     ctx.broadcastMessage = String(req.body?.message || '').trim().slice(0, 500);
     res.json({ ok: true, message: ctx.broadcastMessage });
   });
+
+  registerAdminCatalogRoutes(app, ctx);
 }

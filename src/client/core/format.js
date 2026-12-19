@@ -125,6 +125,7 @@ const API_SOURCE_LABELS = {
   nerkhara: 'NerkhAra',
   bonbast: 'Bonbast',
   iran_market: 'IranMarket',
+  tabloo: 'Tabloo',
   nerkhsanj: 'NerkhSanj',
   persiantoolbox: 'PersianToolbox',
   wallex: 'Wallex',
