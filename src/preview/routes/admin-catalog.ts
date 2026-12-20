@@ -292,6 +292,17 @@ export function registerAdminCatalogRoutes(app: express.Express, ctx: PreviewCon
     }
   });
 
+  const invalidateImportedHistory = (touchedIds: unknown) => {
+    if (!Array.isArray(touchedIds) || !touchedIds.length || !ctx.historyMemCache) return;
+    for (const rawId of touchedIds) {
+      const id = String(rawId || '');
+      if (!id) continue;
+      for (const key of Array.from(ctx.historyMemCache.keys())) {
+        if (key.startsWith(`${id}:`)) ctx.historyMemCache.delete(key);
+      }
+    }
+  };
+
   app.post('/api/admin/imports/tabloo/start', async (req, res) => {
     try {
       const env = await getPreviewCatalogEnv(ctx);
@@ -299,8 +310,10 @@ export function registerAdminCatalogRoutes(app: express.Express, ctx: PreviewCon
         jobId: req.body?.jobId || null,
         maxSymbols: req.body?.maxSymbols || 5,
         batchSize: req.body?.batchSize || 200,
+        maxWritesPerRun: req.body?.maxWritesPerRun,
         dailyWriteBudget: req.body?.dailyWriteBudget
       });
+      invalidateImportedHistory(result?.stepResult?.touchedAssetIds);
       res.json(result);
     } catch (err) {
       sendError(res, err);
@@ -323,8 +336,10 @@ export function registerAdminCatalogRoutes(app: express.Express, ctx: PreviewCon
       const result = await retryFailedTablooImport(env, req.body?.jobId || null, {
         maxSymbols: req.body?.maxSymbols || 10,
         batchSize: req.body?.batchSize || 200,
+        maxWritesPerRun: req.body?.maxWritesPerRun,
         dailyWriteBudget: req.body?.dailyWriteBudget
       });
+      invalidateImportedHistory(result?.stepResult?.touchedAssetIds);
       res.json(result);
     } catch (err) {
       sendError(res, err);

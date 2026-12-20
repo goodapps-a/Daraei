@@ -1058,10 +1058,12 @@ async function renderAdmin() {
               </div>
               <div class="cat-progress-bar"><span style="width:${pct}%"></span></div>
               <div style="display:flex;gap:12px;flex-wrap:wrap;font-size:10.5px;color:var(--muted)">
+                <span>وضعیت: <strong style="color:var(--ink)">${escapeHtml(({ idle: 'آماده', pending: 'در صف', running: 'در حال اجرا', paused: 'متوقف‌شده', budget_paused: 'محدودیت بودجه روزانه', completed: 'کامل‌شده', completed_with_errors: 'کامل با خطا' })[job?.status] || job?.status || 'خودکار (Cron)')}</strong></span>
                 <span>نمادها: <strong style="color:var(--ink)">${fmt.format(pc.done || 0)} / ${fmt.format(pc.total || 0)}</strong></span>
                 <span>ذخیره‌شده: <strong style="color:var(--green)">${fmt.format(job?.saved_rows ?? job?.rows_saved ?? 0)}</strong></span>
                 <span>تکراری ردشده: <strong style="color:var(--ink)">${fmt.format(job?.duplicate_rows ?? job?.rows_duplicates ?? 0)}</strong></span>
                 <span>خطادار: <strong style="color:${(pc.failed || 0) > 0 ? 'var(--red)' : 'var(--ink)'}">${fmt.format(pc.failed || 0)}</strong></span>
+                ${job ? `<span>سهمیه نوشتن امروز: <strong style="color:var(--ink)">${fmt.format(job.writes_used_today || 0)} / ${fmt.format(job.daily_write_budget || 25000)}</strong></span>` : ''}
               </div>
             </div>
             ${renderPoolTable(nonCryptoSources)}
@@ -1362,22 +1364,58 @@ async function renderAdmin() {
             toast('خطا در همگام‌سازی Tabloo: ' + err.message);
           }
         });
-        $('#btnStartTablooImport')?.addEventListener('click', async (ev) => {
-          const btn = ev.currentTarget;
-          btn.disabled = true;
-          btn.textContent = 'در حال ایمپورت…';
+        $('#btnStartTablooImport')?.addEventListener('click', async () => {
+          if (catState.importLoopRunning) return;
+          catState.importLoopRunning = true;
+          catState.importStopRequested = false;
+          let totalSaved = 0;
+          let totalDup = 0;
+          let lastStatus = 'running';
+          let activeJobId = catState.importStatus?.activeJob?.status && !['completed', 'completed_with_errors'].includes(catState.importStatus.activeJob.status)
+            ? catState.importStatus.activeJob.id
+            : null;
           try {
-            const res = await api('/api/admin/imports/tabloo/start', { method: 'POST', body: JSON.stringify({ maxSymbols: 5, batchSize: 200 }) });
+            // اجرای متوالی دسته‌ها تا تکمیل، توقف کاربر یا رسیدن به سقف بودجه روزانه D1
+            for (let iter = 0; iter < 60; iter++) {
+              if (catState.importStopRequested) { lastStatus = 'paused'; break; }
+              const res = await api('/api/admin/imports/tabloo/start', {
+                method: 'POST',
+                body: JSON.stringify({ jobId: activeJobId, maxSymbols: 3, batchSize: 200, maxWritesPerRun: 1500 })
+              });
+              const sr = res?.stepResult || {};
+              activeJobId = res?.jobInfo?.id || sr?.job?.id || activeJobId;
+              totalSaved += Number(sr.saved || 0);
+              totalDup += Number(sr.duplicates || 0);
+              lastStatus = sr.status || 'running';
+              if (res?.status) catState.importStatus = res.status;
+              renderView();
+              const curBtn = $('#btnStartTablooImport');
+              if (curBtn && !['completed', 'completed_with_errors', 'paused', 'budget_paused'].includes(lastStatus)) {
+                curBtn.disabled = true;
+                curBtn.textContent = 'در حال انتقال…';
+              }
+              if (['completed', 'completed_with_errors', 'paused', 'budget_paused'].includes(lastStatus)) break;
+              if ((sr.processed || 0) === 0 && (sr.remainingSymbols || 0) === 0) break;
+            }
             await loadAllCatalogState();
             renderView();
-            const sr = res?.stepResult || {};
-            toast(`دسته ایمپورت اجرا شد: ${fmt.format(sr.saved || 0)} ردیف جدید · ${fmt.format(sr.duplicates || 0)} تکراری`);
+            const label = lastStatus === 'completed'
+              ? 'ایمپورت کامل شد'
+              : (lastStatus === 'budget_paused'
+                ? 'به سقف بودجه روزانه D1 رسید (فردا خودکار ادامه می‌یابد)'
+                : (lastStatus === 'paused' ? 'ایمپورت متوقف شد' : 'دسته ایمپورت اجرا شد'));
+            toast(`${label}: ${fmt.format(totalSaved)} ردیف جدید · ${fmt.format(totalDup)} تکراری`);
           } catch (err) {
-            btn.disabled = false;
+            await loadAllCatalogState().catch(() => {});
+            renderView();
             toast('خطا در ایمپورت: ' + err.message);
+          } finally {
+            catState.importLoopRunning = false;
+            catState.importStopRequested = false;
           }
         });
         $('#btnPauseTablooImport')?.addEventListener('click', async () => {
+          catState.importStopRequested = true;
           try {
             await api('/api/admin/imports/tabloo/pause', { method: 'POST' });
             await loadAllCatalogState();
@@ -1387,7 +1425,7 @@ async function renderAdmin() {
         });
         $('#btnRetryTablooImport')?.addEventListener('click', async () => {
           try {
-            const res = await api('/api/admin/imports/tabloo/retry', { method: 'POST', body: JSON.stringify({ maxSymbols: 10 }) });
+            const res = await api('/api/admin/imports/tabloo/retry', { method: 'POST', body: JSON.stringify({ maxSymbols: 5, maxWritesPerRun: 1500 }) });
             await loadAllCatalogState();
             renderView();
             toast(`تلاش مجدد انجام شد: ${fmt.format(res?.stepResult?.saved || 0)} ردیف جدید`);

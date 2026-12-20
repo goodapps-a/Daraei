@@ -1,10 +1,11 @@
 // موتور مستقل Import قابل ادامه (Batch + Resume + Budget D1 رایگان + جلوگیری از درج تکراری با IranMarket/TGJU)
 import { TABLOO_HISTORY_SOURCE_TAG, TABLOO_SOURCE_ID, makeTablooInternalId } from './tabloo.js';
-import { fetchTablooHistoryIndex, fetchTablooSymbolHistory } from '../providers/tabloo.js';
+import { fetchTablooHistoryIndex, fetchTablooSymbolHistory, isExcludedTablooCrypto } from '../providers/tabloo.js';
 
 export const DEFAULT_IMPORT_BATCH_SIZE = 250;
 export const DEFAULT_DAILY_WRITE_BUDGET = 25000; // محافظه‌کارانه برای پلن رایگان D1 (سقف ۱۰۰ هزار write/روز)
 export const DEFAULT_D1_DAILY_WRITE_BUDGET = DEFAULT_DAILY_WRITE_BUDGET;
+export const DEFAULT_CRON_MAX_WRITES_PER_RUN = 1000;
 
 export function todayUtcKey(nowSec = Math.floor(Date.now() / 1000)) {
   return new Date(Number(nowSec) * 1000).toISOString().slice(0, 10);
@@ -27,8 +28,17 @@ export async function saveValidatedHistoryBatch(db, {
     return { saved: 0, duplicates: 0, writesUsed: 0, skippedForBudget: 0, lastTs: 0 };
   }
 
-  const minTs = candles[0].dayTs;
-  const maxTs = candles[candles.length - 1].dayTs;
+  let minTs = Infinity;
+  let maxTs = -Infinity;
+  for (const c of candles) {
+    const ts = Number(c?.dayTs);
+    if (!Number.isFinite(ts)) continue;
+    if (ts < minTs) minTs = ts;
+    if (ts > maxTs) maxTs = ts;
+  }
+  if (!Number.isFinite(minTs) || !Number.isFinite(maxTs)) {
+    return { saved: 0, duplicates: 0, writesUsed: 0, skippedForBudget: 0, lastTs: 0 };
+  }
 
   // ۱. بررسی رکوردهای قبلاً ذخیره‌شده در source_history_daily برای این دارایی
   const existingMap = new Map(); // dayTs -> closePrice
@@ -58,9 +68,15 @@ export async function saveValidatedHistoryBatch(db, {
   let duplicates = 0;
   let skippedForBudget = 0;
   let lastTs = 0;
+  let hitBudget = false;
   const stmts = [];
 
   for (const c of candles) {
+    if (hitBudget) {
+      skippedForBudget++;
+      continue;
+    }
+
     const existing = existingMap.get(c.dayTs);
     if (existing) {
       duplicates++;
@@ -76,6 +92,8 @@ export async function saveValidatedHistoryBatch(db, {
     }
 
     if (stmts.length >= maxWrites) {
+      // پس از رسیدن به سقف write دیگر lastTs جلو نمی‌رود تا هیچ کندل تکراری بعدی باعث پرش روی رکورد ذخیره‌نشده نشود
+      hitBudget = true;
       skippedForBudget++;
       continue;
     }
@@ -167,13 +185,21 @@ export async function createOrResumeTablooImportJob(db, {
     return db.prepare('SELECT * FROM import_jobs WHERE id = ?').bind(job.id).first();
   }
 
-  // ساخت Job جدید از فهرست واقعی history/index.json
+  // ساخت Job جدید از فهرست واقعی history/index.json (با حذف قطعی رمزارزها و تتر)
   const indexRes = await fetchIndexFn();
   const rawIndexList = Array.isArray(indexRes?.entries) ? indexRes.entries : (Array.isArray(indexRes?.items) ? indexRes.items : []);
   const allowedSet = Array.isArray(symbolsFilter) && symbolsFilter.length
     ? new Set(symbolsFilter.map((s) => String(s || '').trim().toUpperCase()))
     : null;
-  const targetItems = rawIndexList.filter((it) => !allowedSet || allowedSet.has(it.symbol));
+  const targetItems = rawIndexList.filter((it) => {
+    const sym = String(it?.symbol || '').trim().toUpperCase();
+    if (!sym) return false;
+    if (allowedSet && !allowedSet.has(sym)) return false;
+    if (isExcludedTablooCrypto(sym, it?.category || '')) return false;
+    const aid = makeTablooInternalId(sym);
+    if (!aid || aid === 'usdt') return false;
+    return true;
+  });
 
   const newJobId = `imp_tabloo_${nowSec}`;
   await db.prepare(
@@ -202,7 +228,7 @@ export async function createOrResumeTablooImportJob(db, {
           job_id, asset_id, external_symbol, status, expected_rows, downloaded_rows, saved_rows, duplicate_rows,
           last_cursor, last_ts, attempts, last_error, updated_at
         ) VALUES (?, ?, ?, 'pending', ?, 0, 0, 0, '', 0, 0, '', ?)`
-      ).bind(newJobId, assetId, item.symbol, item.records, nowSec)
+      ).bind(newJobId, assetId, item.symbol, Number(item.records) || 0, nowSec)
     );
   }
   for (let i = 0; i < progStmts.length; i += 80) {
@@ -219,6 +245,7 @@ export async function runTablooImportStep(db, jobId, {
   maxSymbols = null,
   batchSize: overrideBatchSize = null,
   dailyWriteBudget: overrideBudget = null,
+  maxWritesPerRun = null,
   retryFailed = false,
   fetchHistoryFn = fetchTablooSymbolHistory,
   fetchJson = null,
@@ -246,34 +273,66 @@ export async function runTablooImportStep(db, jobId, {
   let writesToday = job.budget_day === dayKey ? Number(job.writes_used_today || 0) : 0;
   const budget = Math.max(100, Number(overrideBudget ?? job.daily_write_budget ?? DEFAULT_DAILY_WRITE_BUDGET));
   const batchSize = Math.max(20, Number(overrideBatchSize ?? job.batch_size ?? DEFAULT_IMPORT_BATCH_SIZE));
+  const parsedRunCap = Number(maxWritesPerRun);
+  const runWriteCap = Number.isFinite(parsedRunCap) && parsedRunCap > 0 ? Math.floor(parsedRunCap) : Infinity;
 
   const pendingRes = await db
-    .prepare("SELECT * FROM import_progress WHERE job_id = ? AND status IN ('pending', 'in_progress') ORDER BY external_symbol ASC LIMIT ?")
+    .prepare("SELECT * FROM import_progress WHERE job_id = ? AND status IN ('pending', 'in_progress') ORDER BY CASE WHEN status = 'in_progress' THEN 0 ELSE 1 END, external_symbol ASC LIMIT ?")
     .bind(jobId, effectiveLimit)
     .all();
   const queue = pendingRes?.results || [];
 
   let processed = 0;
   let pausedForBudget = false;
+  let pausedForRunLimit = false;
+  let writesUsedInRun = 0;
   let totalSavedInRun = 0;
   let totalDuplicatesInRun = 0;
   let totalDownloadedInRun = 0;
+  const touchedAssetIds = [];
 
   for (const row of queue) {
     // بررسی وضعیت توقف کنترل‌شده بین نمادها
     const latestJob = await db.prepare('SELECT status FROM import_jobs WHERE id = ?').bind(jobId).first();
     if (latestJob?.status === 'paused') {
-      return { ok: true, status: 'paused', processed, totalSavedInRun, totalDuplicatesInRun, totalDownloadedInRun };
+      return {
+        ok: true,
+        status: 'paused',
+        processed,
+        pausedForBudget,
+        pausedForRunLimit,
+        writesUsedInRun,
+        writesUsedToday: writesToday,
+        dailyWriteBudget: budget,
+        touchedAssetIds,
+        saved: totalSavedInRun,
+        duplicates: totalDuplicatesInRun,
+        downloaded: totalDownloadedInRun,
+        totalSavedInRun,
+        totalDuplicatesInRun,
+        totalDownloadedInRun
+      };
     }
 
-    const remainingBudget = budget - writesToday;
-    if (remainingBudget <= 0) {
+    if (budget - writesToday <= 0) {
       pausedForBudget = true;
       break;
     }
+    if (runWriteCap - writesUsedInRun <= 0) {
+      pausedForRunLimit = true;
+      break;
+    }
+
+    if (row.asset_id === 'usdt' || isExcludedTablooCrypto(row.external_symbol, '')) {
+      await db.prepare(
+        "UPDATE import_progress SET status = 'skipped', last_error = 'excluded_crypto_or_usdt', updated_at = ? WHERE job_id = ? AND asset_id = ?"
+      ).bind(nowFn(), jobId, row.asset_id).run();
+      processed++;
+      continue;
+    }
 
     await db
-      .prepare("UPDATE import_jobs SET current_symbol = ?, updated_at = ? WHERE id = ?")
+      .prepare('UPDATE import_jobs SET current_symbol = ?, updated_at = ? WHERE id = ?')
       .bind(row.external_symbol, nowFn(), jobId)
       .run();
 
@@ -283,25 +342,30 @@ export async function runTablooImportStep(db, jobId, {
         cursor: row.last_cursor || null,
         ...(fetchJson ? { fetchJson } : {})
       });
-      const allCandles = Array.isArray(hist?.rows) ? hist.rows : (Array.isArray(hist?.candles) ? hist.candles : []);
+      const allCandles = (Array.isArray(hist?.rows) ? hist.rows : (Array.isArray(hist?.candles) ? hist.candles : []))
+        .slice()
+        .sort((a, b) => Number(a.dayTs) - Number(b.dayTs));
       const dlCount = Number(hist?.rawCount ?? hist?.downloadedCount ?? allCandles.length) || 0;
       const expectedCount = Number(hist?.expectedCount ?? hist?.validCount ?? row.expected_rows) || 0;
-      const dupInSource = Number(hist?.duplicateInSource ?? hist?.duplicateInFile ?? 0) || 0;
+      const dupInSource = Number(row.last_ts || 0) > 0 ? 0 : (Number(hist?.duplicateInSource ?? hist?.duplicateInFile ?? 0) || 0);
       const isComplete = hist?.complete !== false;
-      const candles = row.last_ts > 0
-        ? allCandles.filter((c) => c.dayTs > Number(row.last_ts))
+      const candles = Number(row.last_ts || 0) > 0
+        ? allCandles.filter((c) => Number(c.dayTs) > Number(row.last_ts))
         : allCandles;
 
       let symSaved = 0;
       let symDup = dupInSource;
       let lastTs = Number(row.last_ts || 0);
-      let symBudgetHit = false;
+      let symStoppedEarly = false;
 
       for (let i = 0; i < candles.length; i += batchSize) {
-        const allow = budget - writesToday;
+        const allowDaily = budget - writesToday;
+        const allowRun = runWriteCap - writesUsedInRun;
+        const allow = Math.min(allowDaily, allowRun);
         if (allow <= 0) {
-          symBudgetHit = true;
-          pausedForBudget = true;
+          symStoppedEarly = true;
+          if (allowDaily <= 0) pausedForBudget = true;
+          else pausedForRunLimit = true;
           break;
         }
         const slice = candles.slice(i, i + batchSize);
@@ -317,18 +381,20 @@ export async function runTablooImportStep(db, jobId, {
         symSaved += batchRes.saved;
         symDup += batchRes.duplicates;
         writesToday += batchRes.writesUsed;
+        writesUsedInRun += batchRes.writesUsed;
         if (batchRes.lastTs > lastTs) lastTs = batchRes.lastTs;
         if (batchRes.skippedForBudget > 0) {
-          symBudgetHit = true;
-          pausedForBudget = true;
+          symStoppedEarly = true;
+          if (budget - writesToday <= 0) pausedForBudget = true;
+          else pausedForRunLimit = true;
           break;
         }
       }
 
-      const nextStatus = symBudgetHit || !isComplete ? 'in_progress' : 'completed';
+      const nextStatus = symStoppedEarly || !isComplete ? 'in_progress' : 'completed';
       await db.prepare(
         `UPDATE import_progress SET
-          status = ?, expected_rows = ?, downloaded_rows = downloaded_rows + ?,
+          status = ?, expected_rows = ?, downloaded_rows = MAX(downloaded_rows, ?),
           saved_rows = saved_rows + ?, duplicate_rows = duplicate_rows + ?,
           last_cursor = ?, last_ts = ?, attempts = attempts + 1, last_error = '', updated_at = ?
         WHERE job_id = ? AND asset_id = ?`
@@ -344,6 +410,10 @@ export async function runTablooImportStep(db, jobId, {
         jobId,
         row.asset_id
       ).run();
+
+      if (symSaved > 0) {
+        touchedAssetIds.push(row.asset_id);
+      }
 
       try {
         const statRow = await db
@@ -362,7 +432,7 @@ export async function runTablooImportStep(db, jobId, {
       totalDuplicatesInRun += symDup;
       totalDownloadedInRun += dlCount;
       processed++;
-      if (pausedForBudget) break;
+      if (pausedForBudget || pausedForRunLimit) break;
     } catch (err) {
       await db.prepare(
         `UPDATE import_progress SET
@@ -424,6 +494,13 @@ export async function runTablooImportStep(db, jobId, {
     status: nextJobStatus,
     processed,
     pausedForBudget,
+    pausedForRunLimit,
+    writesUsedInRun,
+    writesUsedToday: writesToday,
+    dailyWriteBudget: budget,
+    remainingSymbols: remaining,
+    remainingBudgetToday: Math.max(0, budget - writesToday),
+    touchedAssetIds,
     saved: totalSavedInRun,
     duplicates: totalDuplicatesInRun,
     downloaded: totalDownloadedInRun,

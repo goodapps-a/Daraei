@@ -235,6 +235,7 @@ export async function handleAdminCatalogRoute(req, env, url, ctx) {
       jobId: body?.jobId || null,
       maxSymbols: body?.maxSymbols || 5,
       batchSize: body?.batchSize || 200,
+      maxWritesPerRun: body?.maxWritesPerRun,
       dailyWriteBudget: body?.dailyWriteBudget
     });
     return json(result);
@@ -251,6 +252,7 @@ export async function handleAdminCatalogRoute(req, env, url, ctx) {
     const result = await retryFailedTablooImport(env, body?.jobId || null, {
       maxSymbols: body?.maxSymbols || 10,
       batchSize: body?.batchSize || 200,
+      maxWritesPerRun: body?.maxWritesPerRun,
       dailyWriteBudget: body?.dailyWriteBudget
     });
     return json(result);

@@ -46,6 +46,8 @@ import {
   upsertAssetMapping,
   removeAssetMapping,
   syncTablooCatalogAndPrices,
+  advanceTablooHistoryImportCron,
+  pauseTablooImport,
   getActiveSourceHistoryDaily
 } from '../src/worker/services/catalog.js';
 
@@ -449,6 +451,157 @@ describe('Resumable Import, Dedup & D1 Write Budget', () => {
     const r3 = await syncTablooCatalogAndPrices(env, { force: false, nowSec: 10000 + TABLOO_SYNC_INTERVAL_SEC + 5, fetchJson: mockFetch });
     assert.equal(r3.skipped, true);
     assert.equal(r3.reason, 'unchanged_published_at');
+    sqlite.close();
+  });
+
+  it('does not advance lastTs past budget-skipped rows when later candles are duplicates', async () => {
+    const { env, sqlite } = createTestEnv();
+    const d1 = 1765929600;
+    const d2 = 1766016000;
+    const d3 = 1766102400;
+    // d3 already exists in source_history_daily; d1 and d2 are new
+    sqlite.prepare(
+      "INSERT INTO source_history_daily (asset_id, day_ts, open_price, high_price, low_price, close_price, source, currency, unit, imported_at) VALUES ('usd', ?, 102000, 102000, 102000, 102000, 'tabloo', 'IRT', 'toman', 1)"
+    ).run(d3);
+
+    const candles = [
+      { dayTs: d1, openPrice: 100000, highPrice: 100000, lowPrice: 100000, closePrice: 100000, currency: 'IRT', unit: 'toman' },
+      { dayTs: d2, openPrice: 101000, highPrice: 101000, lowPrice: 101000, closePrice: 101000, currency: 'IRT', unit: 'toman' },
+      { dayTs: d3, openPrice: 102000, highPrice: 102000, lowPrice: 102000, closePrice: 102000, currency: 'IRT', unit: 'toman' }
+    ];
+
+    const res = await saveValidatedHistoryBatch(env.DB, {
+      assetId: 'usd',
+      externalSymbol: 'USD_IRR_FREE',
+      candles,
+      maxWrites: 1
+    });
+    assert.equal(res.saved, 1);
+    assert.equal(res.skippedForBudget, 2);
+    // Crucial: lastTs must stop at d1 (NOT jump to duplicate d3!)
+    assert.equal(res.lastTs, d1);
+    sqlite.close();
+  });
+
+  it('auto-imports Tabloo history incrementally via cron, respects maxWritesPerRun, admin pause, completion, and daily budget', async () => {
+    const { env, sqlite } = createTestEnv();
+    await ensureCatalogSeeded(env);
+
+    const entries = [
+      { symbol: 'USDT_IRR', category: 'other', records: 10, file: 'history/USDT_IRR.json' },
+      { symbol: 'BTC_IRR', category: 'crypto', records: 10, file: 'history/BTC_IRR.json' },
+      { symbol: 'USD_IRR_FREE', category: 'currency', records: 120, file: 'history/USD_IRR_FREE.json' }
+    ];
+    const makeRows = (n) => Array.from({ length: n }, (_, i) => ({
+      dayTs: 1704067200 + i * 86400,
+      openPrice: 100 + i,
+      highPrice: 105 + i,
+      lowPrice: 95 + i,
+      closePrice: 102 + i,
+      currency: 'IRT',
+      unit: 'toman'
+    }));
+
+    let indexCalls = 0;
+    let histCalls = 0;
+    const fetchIndexFn = async () => { indexCalls++; return { entries }; };
+    const fetchHistoryFn = async () => {
+      histCalls++;
+      return { rawCount: 120, expectedCount: 120, duplicateInSource: 0, rows: makeRows(120) };
+    };
+
+    const day1Ts = 1766000000;
+    // Tick 1: creates job excluding USDT/BTC and stops at maxWritesPerRun=50 (status stays running)
+    const t1 = await advanceTablooHistoryImportCron(env, {
+      nowSec: day1Ts,
+      maxSymbols: 1,
+      batchSize: 50,
+      maxWritesPerRun: 50,
+      dailyWriteBudget: 100,
+      fetchIndexFn,
+      fetchHistoryFn
+    });
+    assert.equal(t1.ok, true);
+    assert.equal(t1.skipped, false);
+    assert.equal(t1.status, 'running');
+    assert.equal(t1.pausedForRunLimit, true);
+    assert.equal(t1.saved, 50);
+    assert.equal(t1.job.total_symbols, 1); // USDT_IRR and BTC_IRR excluded!
+    assert.equal(t1.job.downloaded_rows, 120);
+
+    // Tick 2: hits dailyWriteBudget=100 -> budget_paused, downloaded_rows NOT double-counted
+    const t2 = await advanceTablooHistoryImportCron(env, {
+      nowSec: day1Ts + 300,
+      maxSymbols: 1,
+      batchSize: 50,
+      maxWritesPerRun: 80,
+      dailyWriteBudget: 100,
+      fetchIndexFn,
+      fetchHistoryFn
+    });
+    assert.equal(t2.status, 'budget_paused');
+    assert.equal(t2.saved, 50);
+    assert.equal(t2.job.saved_rows, 100);
+    assert.equal(t2.job.downloaded_rows, 120);
+
+    // Tick 3 (same UTC day): skips with zero extra fetches
+    const callsBeforeSkip = histCalls;
+    const t3 = await advanceTablooHistoryImportCron(env, {
+      nowSec: day1Ts + 600,
+      maxSymbols: 1,
+      batchSize: 50,
+      maxWritesPerRun: 80,
+      dailyWriteBudget: 100,
+      fetchIndexFn,
+      fetchHistoryFn
+    });
+    assert.equal(t3.skipped, true);
+    assert.equal(t3.reason, 'daily_budget_exhausted');
+    assert.equal(histCalls, callsBeforeSkip);
+
+    // Tick 4 (admin pause respected)
+    await pauseTablooImport(env, t1.jobId);
+    const t4 = await advanceTablooHistoryImportCron(env, {
+      nowSec: day1Ts + 90000,
+      fetchIndexFn,
+      fetchHistoryFn
+    });
+    assert.equal(t4.skipped, true);
+    assert.equal(t4.reason, 'paused_by_admin');
+
+    // Resume into next UTC day -> completes remaining 20 rows
+    sqlite.prepare("UPDATE import_jobs SET status = 'budget_paused' WHERE id = ?").run(t1.jobId);
+    const t5 = await advanceTablooHistoryImportCron(env, {
+      nowSec: day1Ts + 90000,
+      maxSymbols: 1,
+      batchSize: 50,
+      maxWritesPerRun: 80,
+      dailyWriteBudget: 100,
+      fetchIndexFn,
+      fetchHistoryFn
+    });
+    assert.equal(t5.status, 'completed');
+    assert.equal(t5.saved, 20);
+    assert.equal(t5.job.saved_rows, 120);
+    assert.equal(t5.job.downloaded_rows, 120);
+    assert.equal(indexCalls, 1);
+
+    // Tick 6: already completed -> zero extra network calls
+    const callsAfterComplete = histCalls;
+    const t6 = await advanceTablooHistoryImportCron(env, {
+      nowSec: day1Ts + 95000,
+      fetchIndexFn,
+      fetchHistoryFn
+    });
+    assert.equal(t6.skipped, true);
+    assert.equal(t6.reason, 'already_completed');
+    assert.equal(histCalls, callsAfterComplete);
+
+    const rowCount = sqlite.prepare("SELECT COUNT(*) AS cnt FROM source_history_daily WHERE asset_id = 'usd' AND source = 'tabloo'").get();
+    assert.equal(rowCount.cnt, 120);
+    const syncRow = sqlite.prepare("SELECT status, records_count FROM sync_status WHERE source_id = 'f_tabloo' AND scope = 'history'").get();
+    assert.equal(syncRow.status, 'ok');
+    assert.equal(syncRow.records_count, 120);
     sqlite.close();
   });
 });

@@ -22,6 +22,7 @@ import {
   syncTablooCatalogAndPrices as sharedSyncTabloo,
   getImportStatusSummary as sharedGetImportStatusSummary,
   startOrResumeTablooImport as sharedStartOrResumeTablooImport,
+  advanceTablooHistoryImportCron as sharedAdvanceTablooHistoryImportCron,
   pauseTablooImport as sharedPauseTablooImport,
   retryFailedTablooImport as sharedRetryFailedTablooImport,
   getActiveSourceHistoryDaily as sharedGetActiveSourceHistoryDaily
@@ -69,6 +70,7 @@ export const getCatalogSummary = wrap(sharedGetCatalogSummary);
 export const syncTablooCatalogAndPrices = wrap(sharedSyncTabloo);
 export const getImportStatusSummary = wrap(sharedGetImportStatusSummary);
 export const startOrResumeTablooImport = wrap(sharedStartOrResumeTablooImport);
+export const advanceTablooHistoryImportCron = wrap(sharedAdvanceTablooHistoryImportCron);
 export const pauseTablooImport = wrap(sharedPauseTablooImport);
 export const retryFailedTablooImport = wrap(sharedRetryFailedTablooImport);
 export const getActiveSourceHistoryDaily = wrap(sharedGetActiveSourceHistoryDaily);

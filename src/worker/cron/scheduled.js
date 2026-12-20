@@ -26,7 +26,7 @@ import { refreshPrices } from '../market/refresh.js';
 import { buildAndPersistServerSparks } from '../market/sparks.js';
 import { buildAndPersistServerHistoryBundle } from '../market/history.js';
 import { rollupAndPrunePriceHistory, runHourlyIncrementalRollup } from '../market/history-rollup.js';
-import { syncTablooCatalogAndPrices } from '../services/catalog.js';
+import { syncTablooCatalogAndPrices, advanceTablooHistoryImportCron } from '../services/catalog.js';
 
 export async function runCron(env, opts = {}) {
   const t = nowS();
@@ -146,11 +146,22 @@ export async function runCron(env, opts = {}) {
   }
   const currentSparks = getIsolateSparksSnapshot();
   let tablooSync = null;
+  let tablooHistoryImport = null;
   if (env && env.DB && source === 'cron') {
     try {
       tablooSync = await syncTablooCatalogAndPrices(env, { force: false, nowSec: t, includeHistoryIndex: false });
     } catch (e) {
       console.error('tabloo periodic sync error:', e?.message);
+    }
+    try {
+      tablooHistoryImport = await advanceTablooHistoryImportCron(env, {
+        nowSec: t,
+        maxSymbols: 1,
+        batchSize: 200,
+        maxWritesPerRun: 1000
+      });
+    } catch (e) {
+      console.error('tabloo history cron import error:', e?.message);
     }
   }
   return {
@@ -164,7 +175,8 @@ export async function runCron(env, opts = {}) {
       : Object.keys(currentSparks?.sparks || {}).length,
     historyBundleId: historyBundle?.bundleId || null,
     historyBundleSeq: historyBundle?.bundleSeq || 0,
-    tablooSync
+    tablooSync,
+    tablooHistoryImport
   };
 }
 

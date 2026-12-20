@@ -22,7 +22,9 @@ import {
 import {
   createOrResumeTablooImportJob,
   runTablooImportStep,
-  DEFAULT_DAILY_WRITE_BUDGET
+  DEFAULT_DAILY_WRITE_BUDGET,
+  DEFAULT_CRON_MAX_WRITES_PER_RUN,
+  todayUtcKey
 } from './importer.js';
 import {
   isTablooSyncDue,
@@ -1302,11 +1304,119 @@ export async function startOrResumeTablooImport(env, opts = {}) {
     maxSymbols: Math.max(1, Math.min(200, Number(opts.maxSymbols) || 5)),
     batchSize: Math.max(50, Math.min(500, Number(opts.batchSize) || 200)),
     dailyWriteBudget: Math.max(100, Number(opts.dailyWriteBudget) || DEFAULT_DAILY_WRITE_BUDGET),
+    maxWritesPerRun: opts.maxWritesPerRun ?? 1500,
     fetchJson: opts.fetchJson || null,
-    retryFailed: Boolean(opts.retryFailed)
+    retryFailed: Boolean(opts.retryFailed),
+    ...(opts.fetchHistoryFn ? { fetchHistoryFn: opts.fetchHistoryFn } : {}),
+    ...(opts.nowSec ? { nowFn: () => opts.nowSec } : {})
   });
   const status = await getImportStatusSummary(env);
   return { ok: true, jobInfo, stepResult, status };
+}
+
+/**
+ * اجرای خودکار و تدریجی انتقال تاریخچه روزانه Tabloo به D1 در Cron سرور.
+ * - اگر مدیر ایمپورت را متوقف کرده باشد (`paused`)، خودسرانه از سر نمی‌گیرد.
+ * - اگر آخرین جاب کامل شده باشد (`completed` / `completed_with_errors`)، درخواست شبکه اضافه ارسال نمی‌کند.
+ * - اگر بودجه نوشتن روزانه D1 تمام شده باشد (`budget_paused` در همان روز UTC)، بدون هزینه متوقف می‌ماند و روز بعد ادامه می‌دهد.
+ * - برای جلوگیری از timeout یا عبور از محدودیت Worker Free، در هر اجرا محدود به `maxSymbols` و `maxWritesPerRun` است.
+ */
+export async function advanceTablooHistoryImportCron(env, opts = {}) {
+  const db = getDb(env);
+  if (!db) return { ok: false, skipped: true, reason: 'no_db' };
+  const autoFlag = String(env?.TABLOO_AUTO_IMPORT ?? '').trim().toLowerCase();
+  if (autoFlag === '0' || autoFlag === 'false' || autoFlag === 'off') {
+    return { ok: true, skipped: true, reason: 'disabled_by_env' };
+  }
+
+  await ensureCatalogSeeded(env, { syncLegacyFeeds: false });
+  const t = Number(opts.nowSec) || nowS();
+  const dayKey = todayUtcKey(t);
+  const dailyBudget = Math.max(100, Number(opts.dailyWriteBudget) || DEFAULT_DAILY_WRITE_BUDGET);
+  const maxSymbols = Math.max(1, Math.min(20, Number(opts.maxSymbols) || 1));
+  const batchSize = Math.max(50, Math.min(500, Number(opts.batchSize) || 200));
+  const maxWritesPerRun = Math.max(50, Math.min(5000, Number(opts.maxWritesPerRun) || DEFAULT_CRON_MAX_WRITES_PER_RUN));
+
+  const latestJob = await db
+    .prepare("SELECT * FROM import_jobs WHERE source_id = ? AND job_type = 'tabloo_history' ORDER BY started_at DESC LIMIT 1")
+    .bind(TABLOO_SOURCE_ID)
+    .first();
+
+  if (latestJob) {
+    if (latestJob.status === 'paused') {
+      return { ok: true, skipped: true, reason: 'paused_by_admin', jobId: latestJob.id };
+    }
+    if ((latestJob.status === 'completed' || latestJob.status === 'completed_with_errors') && !opts.forceNewJob) {
+      return { ok: true, skipped: true, reason: 'already_completed', jobId: latestJob.id };
+    }
+    if (
+      latestJob.status === 'budget_paused' &&
+      latestJob.budget_day === dayKey &&
+      Number(latestJob.writes_used_today || 0) >= Number(latestJob.daily_write_budget || dailyBudget)
+    ) {
+      return { ok: true, skipped: true, reason: 'daily_budget_exhausted', jobId: latestJob.id, writesUsedToday: Number(latestJob.writes_used_today || 0) };
+    }
+  }
+
+  await db.prepare(`
+    INSERT INTO sync_status (source_id, scope, last_attempt_at, status, updated_at)
+    VALUES (?, 'history', ?, 'running', ?)
+    ON CONFLICT(source_id, scope) DO UPDATE SET last_attempt_at = excluded.last_attempt_at, status = 'running', updated_at = excluded.updated_at
+  `).bind(TABLOO_SOURCE_ID, t, t).run();
+
+  try {
+    const jobInfo = await createOrResumeTablooImportJob(db, {
+      jobId: latestJob && ['pending', 'running', 'budget_paused'].includes(latestJob.status) ? latestJob.id : null,
+      dailyWriteBudget: dailyBudget,
+      batchSize,
+      ...(opts.fetchIndexFn
+        ? { fetchIndexFn: opts.fetchIndexFn }
+        : (opts.fetchJson ? { fetchIndexFn: () => fetchTablooHistoryIndex({ fetchJson: opts.fetchJson }) } : {})),
+      nowSec: t
+    });
+
+    const stepResult = await runTablooImportStep(db, jobInfo.id, {
+      maxSymbols,
+      batchSize,
+      dailyWriteBudget: dailyBudget,
+      maxWritesPerRun,
+      fetchJson: opts.fetchJson || null,
+      ...(opts.fetchHistoryFn ? { fetchHistoryFn: opts.fetchHistoryFn } : {}),
+      nowFn: () => t
+    });
+
+    const syncState = stepResult.status === 'completed' || stepResult.status === 'completed_with_errors'
+      ? 'ok'
+      : (stepResult.status === 'budget_paused' ? 'budget_paused' : 'running');
+    const totalSavedRows = Number(stepResult.job?.saved_rows || 0);
+    await db.prepare(`
+      UPDATE sync_status SET
+        last_success_at = ?, records_count = ?, status = ?, last_error = '', meta_json = ?, updated_at = ?
+      WHERE source_id = ? AND scope = 'history'
+    `).bind(
+      t,
+      totalSavedRows,
+      syncState,
+      JSON.stringify({
+        jobId: jobInfo.id,
+        jobStatus: stepResult.status,
+        savedInRun: Number(stepResult.saved || 0),
+        duplicatesInRun: Number(stepResult.duplicates || 0),
+        writesUsedInRun: Number(stepResult.writesUsedInRun || 0),
+        writesUsedToday: Number(stepResult.writesUsedToday || 0),
+        remainingSymbols: Number(stepResult.remainingSymbols ?? 0)
+      }),
+      t,
+      TABLOO_SOURCE_ID
+    ).run();
+
+    return { ok: true, skipped: false, jobId: jobInfo.id, ...stepResult };
+  } catch (err) {
+    const msg = String(err?.message || 'tabloo_history_cron_failed').slice(0, 300);
+    await db.prepare("UPDATE sync_status SET status = 'error', last_error = ?, updated_at = ? WHERE source_id = ? AND scope = 'history'")
+      .bind(msg, t, TABLOO_SOURCE_ID).run();
+    return { ok: false, skipped: false, error: msg };
+  }
 }
 
 export async function pauseTablooImport(env, jobId = null) {
@@ -1330,6 +1440,7 @@ export async function retryFailedTablooImport(env, jobId = null, opts = {}) {
     maxSymbols: Math.max(1, Math.min(100, Number(opts.maxSymbols) || 10)),
     batchSize: Math.max(50, Math.min(500, Number(opts.batchSize) || 200)),
     dailyWriteBudget: Math.max(100, Number(opts.dailyWriteBudget) || DEFAULT_DAILY_WRITE_BUDGET),
+    maxWritesPerRun: opts.maxWritesPerRun ?? 1500,
     fetchJson: opts.fetchJson || null,
     retryFailed: true
   });
