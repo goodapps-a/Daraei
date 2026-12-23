@@ -45,11 +45,11 @@ function formatEnPrice(n, maxDec) {
 
 function quoteUnit(a) {
   const cur = String(a?.currency || '').toUpperCase();
-  if (cur === 'IRT') return rialOn() ? 'ریال' : 'تومان';
-  if (a?.displayUnit) return String(a.displayUnit);
+  if (cur === 'IRT' || cur === 'IRR') return rialOn() ? 'ریال' : 'تومان';
   if (cur === 'USDT') return 'USDT';
   if (cur === 'USD') return 'USD';
-  if (cur === 'POINTS') return 'واحد';
+  if (cur === 'POINTS' || cur === 'INDEX') return 'POINTS';
+  if (a?.displayUnit && !/\/(lb|oz|barrel|bu|ton|gal)/i.test(String(a.displayUnit))) return String(a.displayUnit);
   if (cur && cur !== 'UNKNOWN') return cur;
   return 'نامشخص';
 }
@@ -158,7 +158,7 @@ const API_SOURCE_LABELS = {
 };
 function formatApiSourceName(src) {
   if (!src) return 'نامشخص';
-  const k = String(src).toLowerCase().trim();
+  const k = String(src).toLowerCase().trim().replace(/^f_/, '');
   return API_SOURCE_LABELS[k] || src;
 }
 function formatChartTooltipDateTime(ts, isDaily = false) {

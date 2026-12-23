@@ -5,7 +5,7 @@ function marketListRow(a, iconOpts) {
   const srcHtml = isAdminUser() ? `<div class="source" style="font-size:8.5px;color:var(--muted);margin-top:2px;border-top:0;padding-top:0">${escapeHtml(srcLabel(a))}</div>` : '';
   return `
     <article class="market-list-row" data-detail="${escapeHtml(a.id)}">
-      <div style="display:flex;align-items:center;gap:10px;min-width:0">
+      <div style="display:flex;align-items:center;gap:7px;min-width:0">
         ${assetIcon(a, iconOpts && typeof iconOpts === 'object' ? iconOpts : { loading: 'lazy' })}
         <div style="min-width:0;text-align:right;${t.isCrypto ? 'direction:ltr' : 'direction:rtl'}">
           <div style="font-weight:900;font-size:12.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-align:right;${t.isCrypto ? 'direction:ltr' : 'direction:rtl'}">${escapeHtml(t.title)}</div>
@@ -168,7 +168,7 @@ function renderMarket(){
 function renderWatch(){
   // Watchlist is unified with dashboard featured assets (#featuredGrid), rendered by renderFeatured().
 }
-function renderAllocation(target){if(!state.holdings.length){target.innerHTML=`<div class="empty" style="grid-column:1/-1"><b>هنوز خریدی ثبت نکردی</b><p style="margin:6px 0 0;line-height:1.7">بعد از ثبت خرید، ترکیب دارایی‌ها به شکل نمودار دایره‌ای نمایش داده می‌شود.</p><div style="margin-top:12px"><button class="btn btn-lime" data-open-buy="1">＋ ثبت خرید</button></div></div>`;return}const rows=safeLedger().positions.map(h=>({a:asset(h.assetId),val:currentValue(h)})).filter(x=>x.val>0);const byAsset=new Map();rows.forEach(x=>byAsset.set(x.a.id,{a:x.a,val:(byAsset.get(x.a.id)?.val||0)+x.val}));const items=[...byAsset.values()].sort((a,b)=>b.val-a.val);const total=items.reduce((sum,x)=>sum+x.val,0);const palette=['#d7ff61','#58c5a5','#7c6cff','#ffb45e','#4eb8e8','#ed7b9b','#d7a4ff','#e9c34a','#4f8fda','#f08d63'];let at=0;const stops=items.map((x,i)=>{const from=at;at+=x.val/total*100;return `${palette[i%palette.length]} ${from.toFixed(2)}% ${at.toFixed(2)}%`}).join(',');target.innerHTML=`<div class="allocation-donut-wrap"><div class="allocation-donut" role="img" aria-label="نمودار دایره‌ای ترکیب سبد" style="background:conic-gradient(${stops})"></div><div class="donut-center"><span>ارزش سبد</span><b>${fmt.format(items.length)} دارایی</b></div></div><div class="allocation-legend">${items.map((x,i)=>`<div class="allocation-legend-row"><span class="swatch" style="background:${palette[i%palette.length]}"></span><span>${escapeHtml(x.a.name)}</span><strong>${fmt.format(x.val/total*100)}٪</strong></div>`).join('')}</div>`}
+function renderAllocation(target){if(!state.holdings.length){target.innerHTML=`<div class="empty" style="grid-column:1/-1"><b>هنوز خریدی ثبت نکردی</b><p style="margin:6px 0 0;line-height:1.7">بعد از ثبت خرید، ترکیب دارایی‌ها به شکل نمودار دایره‌ای نمایش داده می‌شود.</p><div style="margin-top:12px"><button class="btn btn-lime" data-open-buy="1">＋ ثبت خرید</button></div></div>`;return}const rows=safeLedger().positions.map(h=>({a:asset(h.assetId),val:currentValue(h)})).filter(x=>x.val>0);const byAsset=new Map();rows.forEach(x=>byAsset.set(x.a.id,{a:x.a,val:(byAsset.get(x.a.id)?.val||0)+x.val}));const items=[...byAsset.values()].sort((a,b)=>b.val-a.val);const total=items.reduce((sum,x)=>sum+x.val,0);const palette=['#F5B921','#2F6F9F','#1F9E78','#D96B52','#6B63B5','#3B9AB2','#C48B5C','#8E6C9E','#6A9A73','#7D8B99'];let at=0;const stops=items.map((x,i)=>{const from=at;at+=x.val/total*100;return `${palette[i%palette.length]} ${from.toFixed(2)}% ${at.toFixed(2)}%`}).join(',');target.innerHTML=`<div class="allocation-donut-wrap"><div class="allocation-donut" role="img" aria-label="نمودار دایره‌ای ترکیب سبد" style="background:conic-gradient(${stops})"></div><div class="donut-center"><span>ارزش سبد</span><b>${fmt.format(items.length)} دارایی</b></div></div><div class="allocation-legend">${items.map((x,i)=>`<div class="allocation-legend-row"><span class="swatch" style="background:${palette[i%palette.length]}"></span><span>${escapeHtml(x.a.name)}</span><strong>${fmt.format(x.val/total*100)}٪</strong></div>`).join('')}</div>`}
 let lastMoversSig = '';
 function renderMarketMovers(){
   const list = assets.filter(a => a.price > 0 && Number.isFinite(a.change) && (!a.vol || a.vol >= 2e6));
@@ -269,8 +269,14 @@ function renderPortfolio(){
   const val = totalValue(), cost = totalCost(), p = val - cost, missing = hasMissingPrice();
   if ($('#portfolioValue')) $('#portfolioValue').innerHTML = missing ? 'ارزش در دسترس نیست' : formatPortfolioMoney(val, pUnit);
   if ($('#portfolioPL')) {
-    $('#portfolioPL').innerHTML = 'سود/زیان: ' + (missing ? 'نامشخص' : formatPortfolioMoney(p, pUnit));
-    $('#portfolioPL').style.color = p >= 0 ? 'var(--green)' : 'var(--red)';
+    if (missing) {
+      $('#portfolioPL').textContent = 'نامشخص';
+      $('#portfolioPL').style.color = 'var(--muted)';
+    } else {
+      const sign = p > 0 ? '+' : (p < 0 ? '−' : '');
+      $('#portfolioPL').innerHTML = `${sign}${formatPortfolioMoney(Math.abs(p), pUnit)}`;
+      $('#portfolioPL').style.color = p >= 0 ? 'var(--green)' : 'var(--red)';
+    }
   }
   if ($('#holdingCount')) $('#holdingCount').textContent = fmt.format(state.holdings.length) + ' معامله ثبت‌شده';
   if (!state.holdings.length) {

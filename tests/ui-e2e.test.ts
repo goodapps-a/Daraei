@@ -432,8 +432,8 @@ test('ui-e2e: interactive Vanilla JS frontend journeys execute end-to-end in hea
       };
     });
 
-    assert.match(homeState.title, /مالت|Maallet/);
-    assert.equal(homeState.brandTitle, 'maallet');
+    assert.match(homeState.title, /مالِت|Malet/);
+    assert.equal(homeState.brandTitle, 'مالِت');
     assert.equal(homeState.cardCount, 9);
     assert.ok(homeState.usdText.includes('293,210'), `USD card must show formatted 293,210, got: ${homeState.usdText}`);
     assert.ok(homeState.btcText.includes('47,550.5'), `BTC card must show formatted 47,550.5, got: ${homeState.btcText}`);

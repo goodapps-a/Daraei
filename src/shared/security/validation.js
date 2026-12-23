@@ -235,8 +235,8 @@ export function cleanData(b) {
       const priceOk = h.side === 'transfer' ? h.buyPrice >= 0 : h.buyPrice > 0;
       return priceOk && Number.isFinite(h.qty + h.buyPrice + h.fee);
     });
-  const watch = [...new Set(Array.isArray(raw.watch) ? raw.watch : [])].filter(known).slice(0, 50);
-  const featured = [...new Set(Array.isArray(raw.featured) ? raw.featured : [])].filter(known).slice(0, 24);
+  const watch = [...new Set(Array.isArray(raw.watch) ? raw.watch : [])].filter(known);
+  const featured = [...new Set(Array.isArray(raw.featured) ? raw.featured : [])].filter(known);
   const alerts = (Array.isArray(raw.alerts) ? raw.alerts : [])
     .slice(0, 50)
     .map((a) => a && ({

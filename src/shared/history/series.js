@@ -11,6 +11,7 @@ import {
   isTehranMarketOpen,
   isPriceItemStale
 } from '../market/index.js';
+import { applyCanonicalPriceScale, resolveCanonicalCurrency } from '../catalog/names.js';
 
 // نرمال‌سازی یکسان زمان شروع کندل (openTime) بر حسب ثانیه در همه صرافی‌ها (بایننس، کوکوین، اوکی‌ایکس، گیت)
 export function normalizeCandleOpenTimeSec(rawTs) {
@@ -51,7 +52,8 @@ export const HISTORY_RESAMPLE_BUCKET_SEC = {
   '1W': 14400,
   '1M': 28800,
   '1Y': 86400,
-  '3Y': 259200
+  '3Y': 259200,
+  'ALL': 259200
 };
 
 export const HISTORY_RESAMPLE_TARGET_POINTS = {
@@ -60,7 +62,8 @@ export const HISTORY_RESAMPLE_TARGET_POINTS = {
   '1W': 42,
   '1M': 90,
   '1Y': 365,
-  '3Y': 365
+  '3Y': 365,
+  'ALL': 420
 };
 
 export function resampleHistoryPointsForRange(points, range, opts = {}) {
@@ -72,7 +75,8 @@ export function resampleHistoryPointsForRange(points, range, opts = {}) {
     range !== '1W' &&
     range !== '1M' &&
     range !== '1Y' &&
-    range !== '3Y'
+    range !== '3Y' &&
+    range !== 'ALL'
   ) {
     return points;
   }
@@ -102,7 +106,8 @@ export const MIN_HISTORY_RANGE_SPAN_SEC = {
   '1W': 86400,    // >= ۱ روز واقعی
   '1M': 172800,   // >= ۲ روز واقعی
   '1Y': 604800,   // >= ۷ روز واقعی
-  '3Y': 604800    // >= ۷ روز واقعی
+  '3Y': 604800,   // >= ۷ روز واقعی
+  'ALL': 604800   // >= ۷ روز واقعی
 };
 
 export function hasSufficientRangeCoverage(points, range) {
@@ -130,7 +135,7 @@ export function resolveHistoryResolution(range, source, isDomestic, id = '') {
   if (range === '1W') return '4h';
   if (range === '1M') return '8h';
   if (range === '1Y') return '1d';
-  if (range === '3Y') return '3d';
+  if (range === '3Y' || range === 'ALL') return '3d';
   return (CHART_KLINE_CONFIG[range] && CHART_KLINE_CONFIG[range][0]) || '5m';
 }
 
@@ -239,7 +244,8 @@ export function splitHistoryGapSegments(points, range = '1D', isDomestic = false
     '1W': isDomestic ? 216000 : 86400,
     '1M': 432000,
     '1Y': 1814400,
-    '3Y': 5184000
+    '3Y': 5184000,
+    'ALL': 5184000
   };
   const maxGap = gapThresholds[range] || (isDomestic ? 64800 : 7200);
   const firstTs = Number(points[0]?.[0] || 0);
@@ -630,8 +636,11 @@ export function validateHistoryPoints(rawPoints, range, now, isDomestic, refPric
       ? 2 * 86400
       : range === '3Y'
         ? 4 * 86400
-        : 86400;
-  const minTs = isDomestic ? (now - span) : (now - span - cryptoBucketLead);
+        : range === 'ALL'
+          ? 7 * 86400
+          : 86400;
+  const domesticBucketLead = range === '3D' ? 3600 : (range === '1W' ? 14400 : (range === '1M' ? 28800 : 0));
+  const minTs = range === 'ALL' ? 1262304000 : (isDomestic ? (now - span - domesticBucketLead) : (now - span - cryptoBucketLead));
   const maxTs = now + (isIntraday ? 60 : 3600);
   const pts = despiked.filter((p) => p[0] >= minTs && p[0] <= maxTs);
   if (pts.length < 2) return [];
@@ -747,7 +756,8 @@ export const STOREFRONT_HISTORY_TTL_SEC = {
   '1W': 1800,
   '1M': 7200,
   '1Y': 21600,
-  '3Y': 43200
+  '3Y': 43200,
+  'ALL': 43200
 };
 export function getStorefrontHistoryTtlSec(range) {
   return STOREFRONT_HISTORY_TTL_SEC[range] || 300;
@@ -932,6 +942,7 @@ export function dedupeHistoryByTimestamp(rawPoints, {
  * با کنترل هم‌واحدبودن ارز/مقیاس و اولویت منبع اصلی (Tabloo) بدون تولید ردیف تکراری.
  */
 export function mergeUnifiedDailyHistory({
+  assetId = '',
   legacyDailyRows = [],
   sourceDailyRows = [],
   expectedCurrency = 'IRT',
@@ -939,7 +950,9 @@ export function mergeUnifiedDailyHistory({
   minTs = 1262304000,
   maxTs = Number.MAX_SAFE_INTEGER
 } = {}) {
-  const targetCur = String(expectedCurrency || 'IRT').trim().toUpperCase();
+  const targetCur = assetId
+    ? resolveCanonicalCurrency({ id: assetId, rawCurrency: expectedCurrency || 'IRT' })
+    : String(expectedCurrency || 'IRT').trim().toUpperCase();
   const combined = [];
 
   for (const r of (Array.isArray(legacyDailyRows) ? legacyDailyRows : [])) {
@@ -952,14 +965,17 @@ export function mergeUnifiedDailyHistory({
 
   for (const r of (Array.isArray(sourceDailyRows) ? sourceDailyRows : [])) {
     if (!r || typeof r !== 'object') continue;
-    const rowCur = String(r.currency || '').trim().toUpperCase();
+    const rawCur = String(r.currency || '').trim().toUpperCase();
+    const rowCur = assetId ? resolveCanonicalCurrency({ id: assetId, rawCurrency: rawCur }) : rawCur;
     // جلوگیری از اختلاط واحدهای ناسازگار (مثلاً USD یا POINTS با IRT)
     if (targetCur && targetCur !== 'UNKNOWN' && rowCur && rowCur !== 'UNKNOWN' && rowCur !== targetCur) {
       continue;
     }
+    const rawPrice = r.close_price ?? r.closePrice ?? r.price;
+    const scaledPrice = assetId ? applyCanonicalPriceScale(rawPrice, { id: assetId }) : rawPrice;
     combined.push({
       ts: r.day_ts ?? r.dayTs ?? r.t,
-      price: r.close_price ?? r.closePrice ?? r.price,
+      price: scaledPrice,
       src: r.source ?? r.src ?? 'tabloo'
     });
   }

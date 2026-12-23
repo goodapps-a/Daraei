@@ -1,7 +1,7 @@
 // @module app/bootstrap — Global event listeners, privacy/theme/backup controls, splash callback, initial data boot, refresh timers, back guard, pull-to-refresh
 function download(name,data){const blob=new Blob([JSON.stringify(data,null,2)],{type:'application/json'}),url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000)}
 // Drag and drop is implemented in the dedicated order modal; this avoids accidental card taps on mobile.
-$$('[data-page]').forEach(b=>b.addEventListener('click',()=>goto(b.dataset.page)));document.addEventListener('click',e=>{const google=e.target.closest('.google-btn');if(google){e.preventDefault();e.stopPropagation();handleGoogleSignIn($('#aEmail')?.value||'');return}const mm=e.target.closest('[data-more-market]');if(mm){marketLimit+=60;renderMarket();return}const pick=e.target.closest('[data-pick-asset]');if(pick){const hidden=pick.closest('.asset-picker')?.querySelector('input[type=hidden]');if(hidden)hidden.value=pick.dataset.pickAsset;const ap=$('#alertPrice'),pa=asset(pick.dataset.pickAsset);if(ap&&!ap.dataset.touched)ap.value=groupedValue(String((pa.price||0)*(pa.currency==='IRT'&&rialOn()?10:1)));if($('#alertUnit')&&pa)$('#alertUnit').textContent='به قیمت ('+quoteUnit(pa)+')';$$('[data-pick-asset]').forEach(b=>b.setAttribute('aria-checked',String(b===pick)));}});document.addEventListener('click',e=>{const retry=e.target.closest('[data-retry-alert]');if(retry){retry.disabled=true;api('/api/me/alerts/'+encodeURIComponent(retry.dataset.retryAlert)+'/retry',{method:'POST'}).then(()=>{const a=state.alerts.find(a=>a.id===retry.dataset.retryAlert);if(a){a.attempts=0;a.triggeredAt=null;}toast('هشدار دوباره در صف بررسی قرار گرفت.');}).catch(()=>{retry.disabled=false;toast('تلاش مجدد ثبت نشد.');});return}const go=e.target.closest('[data-goto]');if(go){goto(go.dataset.goto);return}const buy=e.target.closest('[data-open-buy]');if(buy){buyForm();return}const d=e.target.closest('[data-detail]');if(d&&!e.target.closest('[data-watch]')&&!e.target.closest('[data-featured-handle]')&&!e.target.closest('[data-unwatch]')){detail(d.dataset.detail);return}const w=e.target.closest('[data-watch]');if(w){e.stopPropagation();toggleWatch(w.dataset.watch);return}const del=e.target.closest('[data-delete-holding]');if(del){askConfirm('این خرید حذف شود؟',()=>{const id=del.dataset.deleteHolding;const next=state.holdings.filter(h=>h.id!==id);try{ledger(next)}catch(e){toast(e.message);return}state.holdings=next;persist();renderAll();toast('خرید حذف شد')});return}const edit=e.target.closest('[data-edit-holding]');if(edit){buyForm(edit.dataset.editHolding);return}const da=e.target.closest('[data-del-alert]');if(da){e.stopPropagation();state.alerts.splice(Number(da.dataset.delAlert),1);persist();renderAll();toast('هشدار حذف شد');return}const ea=e.target.closest('[data-edit-alert]');if(ea){alertForm(null,Number(ea.dataset.editAlert));return}const uw=e.target.closest('[data-unwatch]');if(uw){e.stopPropagation();toggleWatch(uw.dataset.unwatch);}});
+$$('[data-page]').forEach(b=>b.addEventListener('click',()=>goto(b.dataset.page)));document.addEventListener('click',e=>{const google=e.target.closest('.google-btn');if(google){e.preventDefault();e.stopPropagation();handleGoogleSignIn($('#aEmail')?.value||'');return}const mm=e.target.closest('[data-more-market]');if(mm){marketLimit+=60;renderMarket();return}const pick=e.target.closest('[data-pick-asset]');if(pick){const hidden=pick.closest('.asset-picker')?.querySelector('input[type=hidden]');if(hidden)hidden.value=pick.dataset.pickAsset;const ap=$('#alertPrice'),pa=asset(pick.dataset.pickAsset);if(ap&&!ap.dataset.touched)ap.value=groupedValue(String((pa.price||0)*(pa.currency==='IRT'&&rialOn()?10:1)));if($('#alertUnit')&&pa)$('#alertUnit').textContent='به قیمت ('+quoteUnit(pa)+')';$$('[data-pick-asset]').forEach(b=>b.setAttribute('aria-checked',String(b===pick)));}});document.addEventListener('click',e=>{const retry=e.target.closest('[data-retry-alert]');if(retry){retry.disabled=true;api('/api/me/alerts/'+encodeURIComponent(retry.dataset.retryAlert)+'/retry',{method:'POST'}).then(()=>{const a=state.alerts.find(a=>a.id===retry.dataset.retryAlert);if(a){a.attempts=0;a.triggeredAt=null;}toast('هشدار دوباره در صف بررسی قرار گرفت.');}).catch(()=>{retry.disabled=false;toast('تلاش مجدد ثبت نشد.');});return}const go=e.target.closest('[data-goto]');if(go){goto(go.dataset.goto);return}const buy=e.target.closest('[data-open-buy]');if(buy){buyForm();return}const d=e.target.closest('[data-detail]');if(d&&!e.target.closest('[data-watch]')&&!e.target.closest('[data-featured-handle]')&&!e.target.closest('[data-unwatch]')){if(d.tagName==='A')e.preventDefault();detail(d.dataset.detail);return}const w=e.target.closest('[data-watch]');if(w){e.stopPropagation();toggleWatch(w.dataset.watch);return}const del=e.target.closest('[data-delete-holding]');if(del){askConfirm('این خرید حذف شود؟',()=>{const id=del.dataset.deleteHolding;const next=state.holdings.filter(h=>h.id!==id);try{ledger(next)}catch(e){toast(e.message);return}state.holdings=next;persist();renderAll();toast('خرید حذف شد')});return}const edit=e.target.closest('[data-edit-holding]');if(edit){buyForm(edit.dataset.editHolding);return}const da=e.target.closest('[data-del-alert]');if(da){e.stopPropagation();state.alerts.splice(Number(da.dataset.delAlert),1);persist();renderAll();toast('هشدار حذف شد');return}const ea=e.target.closest('[data-edit-alert]');if(ea){alertForm(null,Number(ea.dataset.editAlert));return}const uw=e.target.closest('[data-unwatch]');if(uw){e.stopPropagation();toggleWatch(uw.dataset.unwatch);}});
 if ($('#editFeatured')) $('#editFeatured').onclick=featuredPicker;
 if ($('#loginBtn')) $('#loginBtn').onclick=loginForm;
 addEventListener('resize',fitHero);
@@ -13,7 +13,13 @@ if ($('#watchNewAlert')) $('#watchNewAlert').onclick=()=>alertForm();
 if ($('#portfolioRanges')) $('#portfolioRanges').addEventListener('click',e=>{const b=e.target.closest('[data-range]');if(!b)return;portfolioRange=b.dataset.range;$$('#portfolioRanges button').forEach(x=>x.classList.toggle('active',x.dataset.range===portfolioRange));renderSnapshots($('#portfolioHistoryChart'),portfolioRange);});
 if ($('#portfolioUnitBtn')) $('#portfolioUnitBtn').addEventListener('click',openPortfolioUnitModal);
 if ($('#closeModal')) $('#closeModal').onclick=closeModal;
-if ($('#modalBackdrop')) $('#modalBackdrop').addEventListener('click',e=>{if(e.target===$('#modalBackdrop'))closeModal()});
+if ($('#modalBackdrop')) $('#modalBackdrop').addEventListener('click',e=>{
+  if(e.target!==$('#modalBackdrop'))return;
+  const as=$('#buyAssetSheet'),cs=$('#buyCalendarSheet');
+  if(as&&!as.hidden){as.hidden=true;$('#assetPickerBtn')?.setAttribute('aria-expanded','false');return;}
+  if(cs&&!cs.hidden){cs.hidden=true;$('#buyDateTrigger')?.setAttribute('aria-expanded','false');return;}
+  closeModal();
+});
 document.addEventListener('keydown',e=>{if(e.key==='Escape')closeModal()});
 if ($('#marketSearch')) $('#marketSearch').addEventListener('input',e=>{state.query=e.target.value;renderMarket()});
 if ($('#marketFilters')) $('#marketFilters').addEventListener('click',e=>{const b=e.target.closest('[data-filter]');if(!b)return;state.filter=b.dataset.filter;renderMarket()});
@@ -22,12 +28,65 @@ if ($('#marketViewToggle')) $('#marketViewToggle').addEventListener('click',e=>{
 if ($('#convAmount')) $('#convAmount').addEventListener('input', calculateConversion);
 if ($('#convFromBtn')) $('#convFromBtn').onclick = () => openConverterAssetModal('from');
 if ($('#convToBtn')) $('#convToBtn').onclick = () => openConverterAssetModal('to');
-if ($('#convSwapBtn')) $('#convSwapBtn').onclick = () => {
+let convSwapAngle = 0;
+if ($('#convSwapBtn')) $('#convSwapBtn').onclick = (e) => {
+  const btn = e?.currentTarget || $('#convSwapBtn');
   const tmp = convFromId;
   convFromId = convToId;
   convToId = tmp;
   updateConverterButtonsUI();
+  convSwapAngle += 180;
+  const svg = btn?.querySelector('svg');
+  if (svg) svg.style.transform = `rotate(${convSwapAngle}deg)`;
+  if (btn) {
+    btn.classList.remove('is-swapping');
+    void btn.offsetWidth;
+    btn.classList.add('is-swapping');
+  }
+  try { btn?.blur(); } catch {}
 };
+const focusConverterFromCard = () => {
+  const inp = $('#convAmount');
+  if (!inp) return;
+  try {
+    inp.focus({ preventScroll: true });
+    const len = inp.value ? inp.value.length : 0;
+    if (typeof inp.setSelectionRange === 'function') inp.setSelectionRange(len, len);
+  } catch {
+    try { inp.focus(); } catch {}
+  }
+};
+const navigateToCalculator = (pushPath = false) => {
+  goto('market');
+  if (pushPath) {
+    try { history.pushState({ page: 'calculator' }, '', '/calculator'); } catch {}
+  }
+  document.title = 'ماشین حساب تبدیل ارز، طلا، سکه و رمزارز — مالِت';
+  setTimeout(() => {
+    const card = $('#marketConverterCard') || $('.market-converter-card');
+    if (card && typeof card.scrollIntoView === 'function') {
+      card.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+    focusConverterFromCard();
+  }, 60);
+};
+document.addEventListener('click', (e) => {
+  const calcLink = e.target.closest('[data-goto-calc]');
+  if (calcLink) {
+    e.preventDefault();
+    navigateToCalculator(true);
+    return;
+  }
+  const fromCard = e.target.closest('.conv-card-from');
+  if (fromCard && !e.target.closest('#convFromBtn') && !e.target.closest('button')) {
+    focusConverterFromCard();
+  }
+});
+let deferredInstallPrompt = null;
+window.addEventListener('beforeinstallprompt', (e) => {
+  e.preventDefault();
+  deferredInstallPrompt = e;
+});
 updateConverterButtonsUI();
 if ($('#refreshBtn')) $('#refreshBtn').onclick=syncCrypto;
 if ($('#syncNow')) $('#syncNow').onclick=syncCrypto;
@@ -68,7 +127,7 @@ function togglePrivacy(){state.privacy=!state.privacy;persist();renderAll();upda
 if ($('#privacyBtn')) $('#privacyBtn').onclick=togglePrivacy;
 if ($('#themeBtn')) $('#themeBtn').onclick=()=>{state.theme=state.theme==='dark'?'light':'dark';persist();renderAll()};
 if ($('#backupBtn')) $('#backupBtn').onclick=()=>download('darayi-backup.json',{version:6,exportedAt:new Date().toISOString(),state,snapshots});if ($('#exportBtn')) $('#exportBtn').onclick=$('#backupBtn').onclick;$('#importBtn').onclick=()=>$('#importFile').click();$('#importFile').onchange=async e=>{const f=e.target.files[0];if(!f)return;try{const d=JSON.parse(await f.text()),s=d.state||d;if(!Array.isArray(s.holdings)||!Array.isArray(s.watch))throw Error('invalid');const oldState=state;state={...state,...s,user:state.user,ownerEmail:state.ownerEmail};if(Array.isArray(s.featured))state.featuredCustomized=true;sanitizeState();try{ledger()}catch(e){state=oldState;throw e}if(Array.isArray(d.snapshots))snapshots=d.snapshots.filter(p=>Array.isArray(p)&&p.length===2&&p.every(Number.isFinite));saveSnapshotsFor(state.ownerEmail,snapshots);persist();renderAll();toast('پشتیبان بازیابی شد')}catch{toast('فایل پشتیبان معتبر نیست')}e.target.value=''};$('#clearData').onclick=()=>{askConfirm('همهٔ خریدها، هشدارها و تنظیمات ذخیره‌شده روی این دستگاه حذف شوند؟',()=>{const curEmail=state.ownerEmail||state.user?.email||null;setStoredAuthToken('');applying=true;try{localStorage.removeItem('darayi-v5');localStorage.removeItem('darayi-valuations-v1');localStorage.removeItem(GUEST_STATE_KEY);localStorage.removeItem(GUEST_SNAP_KEY);if(curEmail){localStorage.removeItem(acctStateKey(curEmail));localStorage.removeItem(acctSnapKey(curEmail));}}catch{}snapshots=[];clearTimeout(syncTimer);clearTimeout(afterLoginTimer);clearAccountPollTimer();syncDirty=false;syncConflict=false;syncBlocked=false;state={ownerEmail:null,featuredCustomized:false,pendingGuestCleanup:false,dirty:false,remoteRevision:0,syncedSig:'',holdings:[],watch:[],alerts:[],featured:DEFAULT_FEATURED.slice(),homeView:'grid',theme:'light',unit:'toman',portfolioUnit:'toman',privacy:false,filter:'all',query:'',lastSync:null};saveLocalOnly();applying=false;renderAll();toast('اطلاعات این دستگاه پاک شد')})};
-const cardObserver=new MutationObserver(()=>{hydrateSparks()});['#marketGrid','#featuredGrid','#winners','#losers'].forEach(sel=>{const el=$(sel);if(el)cardObserver.observe(el,{childList:true});});loadPriceCache();loadCryptoIconsOnce();setupFeaturedDrag();setupDragToScroll();renderAll();goto('home');
+const cardObserver=new MutationObserver(()=>{hydrateSparks()});['#marketGrid','#featuredGrid','#winners','#losers'].forEach(sel=>{const el=$(sel);if(el)cardObserver.observe(el,{childList:true});});loadPriceCache();loadCryptoIconsOnce();setupFeaturedDrag();setupDragToScroll();setupPageSwipeNavigation();renderAll();goto('home');
 let splashPending = false;
 let statusIntroTimer = 0;
 let statusIntroTriggered = false;
@@ -108,8 +167,29 @@ window.onSplashDone = function() {
   }
 };
 // دریافت متمرکز تمام قیمت‌ها و نمودارهای کوچک فقط از اسنپ‌شات مرکزی سرور (/api/prices و /api/sparks)
-loadPrices();
+function parsePriceRouteAssetId(pathname) {
+  const m = /^\/price\/([a-z0-9_]{1,64})\/?$/i.exec(String(pathname || ''));
+  return m ? m[1].toLowerCase() : null;
+}
+function isCalculatorRoute(pathname) {
+  return /^\/(calculator|converter)\/?$/i.test(String(pathname || ''));
+}
+let pendingDeepLinkId = parsePriceRouteAssetId(location.pathname);
+const tryOpenPendingDeepLink = () => {
+  if (!pendingDeepLinkId) return;
+  const targetId = pendingDeepLinkId;
+  const curA = typeof asset === 'function' ? asset(targetId) : null;
+  if (curA && curA.id) {
+    pendingDeepLinkId = null;
+    detail(targetId);
+  }
+};
+if (isCalculatorRoute(location.pathname)) {
+  navigateToCalculator(false);
+}
+loadPrices().finally(tryOpenPendingDeepLink);
 loadSparks();
+if (pendingDeepLinkId) setTimeout(tryOpenPendingDeepLink, 220);
 setTimeout(() => { if (!splashPending && !statusIntroTriggered) triggerServerStatusIntro(); }, 900);
 
 
@@ -161,6 +241,15 @@ document.addEventListener('visibilitychange',()=>{
   window.addEventListener('touchstart', armOnce, true);
   setTimeout(ensureBackGuard, 400);
   window.addEventListener('popstate', () => {
+    const deepId = parsePriceRouteAssetId(location.pathname);
+    if (deepId) {
+      if (activeDetailId !== deepId) detail(deepId);
+      return;
+    }
+    if (isCalculatorRoute(location.pathname)) {
+      navigateToCalculator(false);
+      return;
+    }
     if ($('#modalBackdrop')?.classList.contains('open')) {
       closeModal();
       ensureBackGuard();
@@ -296,3 +385,83 @@ document.addEventListener('visibilitychange',()=>{
   window.addEventListener('touchend', finishPtr, { passive: true });
   window.addEventListener('touchcancel', finishPtr, { passive: true });
 })();
+(function setupIconTooltips() {
+  const TIP_SEL = '.icon-btn,.detail-icon-btn,.market-view-btn,.nav-tab,.close,.buy-sheet-close,#convSwapBtn,#converter-swap-btn,#portfolioUnitBtn,button[aria-label]';
+  let tipEl = null;
+  let holdTimer = 0;
+  let hideTimer = 0;
+  let activeEl = null;
+  let touchStartX = 0;
+  let touchStartY = 0;
+  const ensureTip = () => {
+    if (!tipEl) {
+      tipEl = document.createElement('div');
+      tipEl.className = 'malet-tooltip';
+      tipEl.setAttribute('role', 'tooltip');
+      document.body.appendChild(tipEl);
+    }
+    return tipEl;
+  };
+  const labelFor = (el) => {
+    if (!el || !el.getAttribute) return '';
+    return String(el.getAttribute('aria-label') || el.getAttribute('title') || el.dataset.tooltip || '').trim();
+  };
+  const showTip = (el, autoHideMs = 0) => {
+    const text = labelFor(el);
+    if (!text) return;
+    const tip = ensureTip();
+    tip.textContent = text;
+    const rect = el.getBoundingClientRect();
+    const cx = Math.min(window.innerWidth - 64, Math.max(64, rect.left + rect.width / 2));
+    const placeAbove = rect.top > 56;
+    tip.style.left = `${cx}px`;
+    tip.style.top = placeAbove ? `${rect.top - 38}px` : `${rect.bottom + 8}px`;
+    tip.classList.add('show');
+    activeEl = el;
+    clearTimeout(hideTimer);
+    if (autoHideMs > 0) {
+      hideTimer = setTimeout(hideTip, autoHideMs);
+    }
+  };
+  const hideTip = () => {
+    clearTimeout(holdTimer);
+    clearTimeout(hideTimer);
+    if (tipEl) tipEl.classList.remove('show');
+    activeEl = null;
+  };
+  document.addEventListener('pointerenter', (e) => {
+    if (e.pointerType !== 'mouse') return;
+    const btn = e.target?.closest?.(TIP_SEL);
+    if (!btn || !labelFor(btn)) return;
+    if (btn.hasAttribute('title') && !btn.dataset.tooltip) {
+      btn.dataset.tooltip = btn.getAttribute('title');
+      btn.removeAttribute('title');
+    }
+    showTip(btn, 0);
+  }, true);
+  document.addEventListener('pointerleave', (e) => {
+    if (e.pointerType !== 'mouse') return;
+    if (activeEl && e.target === activeEl) hideTip();
+  }, true);
+  document.addEventListener('touchstart', (e) => {
+    if (e.touches.length !== 1) return;
+    const btn = e.target?.closest?.(TIP_SEL);
+    if (!btn || !labelFor(btn)) return;
+    touchStartX = e.touches[0].clientX;
+    touchStartY = e.touches[0].clientY;
+    clearTimeout(holdTimer);
+    holdTimer = setTimeout(() => showTip(btn, 1800), 420);
+  }, { passive: true, capture: true });
+  document.addEventListener('touchmove', (e) => {
+    if (!holdTimer || e.touches.length !== 1) return;
+    if (Math.hypot(e.touches[0].clientX - touchStartX, e.touches[0].clientY - touchStartY) > 10) {
+      clearTimeout(holdTimer);
+      holdTimer = 0;
+    }
+  }, { passive: true, capture: true });
+  document.addEventListener('touchend', () => { clearTimeout(holdTimer); holdTimer = 0; }, { passive: true, capture: true });
+  document.addEventListener('touchcancel', () => { hideTip(); }, { passive: true, capture: true });
+  document.addEventListener('scroll', hideTip, { passive: true, capture: true });
+  document.addEventListener('click', hideTip, true);
+})();
+

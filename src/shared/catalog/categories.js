@@ -140,6 +140,9 @@ export function classifyTablooSymbol(raw) {
   }
 
   if (srcCat === 'energy') {
+    if (/^COMMODITY_SOYBEAN_OIL\b|SOYBEAN_OIL|PALM_OIL|SUNFLOWER_OIL|CORN_OIL|RAPESEED_OIL|CANOLA_OIL|OLIVE_OIL/.test(symbol)) {
+      return { categoryId: 'other', excludedCrypto: false, needsReview: false, reason: 'agricultural_oil_reclassified' };
+    }
     return { categoryId: 'energy', excludedCrypto: false, needsReview: false, reason: 'source_energy' };
   }
 

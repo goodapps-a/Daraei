@@ -203,7 +203,8 @@ export const CHART_RANGES = {
   '1W': 604800,
   '1M': 2592000,
   '1Y': 31536000,
-  '3Y': 94608000
+  '3Y': 94608000,
+  'ALL': 315360000
 };
 
 export const CHART_KLINE_CONFIG = {
@@ -213,7 +214,8 @@ export const CHART_KLINE_CONFIG = {
   '1W': ['4h', 42],
   '1M': ['8h', 90],
   '1Y': ['1d', 365],
-  '3Y': ['3d', 365]
+  '3Y': ['3d', 365],
+  'ALL': ['1w', 260]
 };
 
 export const PRIORITY_SPARK_CRYPTO_IDS = [

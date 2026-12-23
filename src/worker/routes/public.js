@@ -28,7 +28,8 @@ import {
   getSparks,
   buildPublicSparksResponse
 } from '../market/snapshots.js';
-import { history } from '../market/history.js';
+import { history, resolveSingleChartPayload } from '../market/history.js';
+import { resolveAssetDayAverage } from '../../shared/history/index.js';
 
 export async function handlePublicRoute(req, env, url, ctx, { corsOrig, corsHeaders }) {
   const p = url.pathname;
@@ -263,6 +264,53 @@ export async function handlePublicRoute(req, env, url, ctx, { corsOrig, corsHead
   if (p === '/api/history' && m === 'GET') {
     await rateLimit(env, 'hist:' + clientIp(req), 450, 60);
     return await history(env, url, ctx);
+  }
+
+  if (p === '/api/history/day-average' && m === 'GET') {
+    await rateLimit(env, 'histday:' + clientIp(req), 240, 60);
+    const id = String(url.searchParams.get('id') || '').trim();
+    const date = String(url.searchParams.get('date') || '').trim();
+    if (!/^[a-z0-9_]{1,64}$/.test(id) || !/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+      return json({ ok: false, found: false, error: 'پارامتر نامعتبر است.' }, 400, corsHeaders);
+    }
+    const prices = await getPrices(env).catch(() => ({ items: {} }));
+    const liveItem = prices?.items?.[id] || null;
+    const isCrypto = Boolean(liveItem?.crypto) && id !== 'usdt';
+    const defaultCurrency = isCrypto ? 'USDT' : (liveItem?.unit === 'USDT' ? 'USDT' : 'IRT');
+    const result = await resolveAssetDayAverage({
+      db: env?.DB || null,
+      assetId: id,
+      dateIso: date,
+      nowSec: nowS(),
+      defaultCurrency,
+      archiveFetcher: async (aid, range) => {
+        const resolved = await resolveSingleChartPayload(env, {
+          id: aid,
+          range,
+          liveItem: prices?.items?.[aid] || null,
+          pricesItems: prices?.items || {},
+          nowSec: nowS()
+        });
+        return resolved?.ok ? resolved.payload : null;
+      }
+    });
+    if (result.ok && result.found && result.currency === 'USDT' && id !== 'usd') {
+      const usdAvg = await resolveAssetDayAverage({
+        db: env?.DB || null,
+        assetId: 'usd',
+        dateIso: date,
+        nowSec: nowS(),
+        defaultCurrency: 'IRT'
+      }).catch(() => null);
+      if (usdAvg?.ok && usdAvg.found && usdAvg.avgPrice > 0) {
+        result.usdRateOnDate = usdAvg.avgPrice;
+      }
+    }
+    const maxAge = result.found ? 3600 : 300;
+    return json(result, result.ok ? 200 : 400, {
+      ...corsHeaders,
+      'cache-control': `public, max-age=${maxAge}`
+    });
   }
 
   return null;

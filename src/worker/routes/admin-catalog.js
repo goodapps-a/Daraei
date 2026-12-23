@@ -22,7 +22,7 @@ import {
   startOrResumeTablooImport,
   pauseTablooImport,
   retryFailedTablooImport
-} from '../../shared/catalog/service.js';
+} from '../services/catalog.js';
 import { invalidatePricesCacheForFeeds, getPrices } from '../market/snapshots.js';
 
 async function buildWorkerLiveStatus(env) {
@@ -203,8 +203,20 @@ export async function handleAdminCatalogRoute(req, env, url, ctx) {
   if (p.startsWith('/api/admin/catalog/assets/') && p.endsWith('/mappings') && m === 'POST') {
     const assetId = decodeURIComponent(p.split('/')[5] || '');
     const body = await readJson(req);
-    const asset = await upsertAssetMapping(env, assetId, body);
-    return json({ ok: true, asset });
+    try {
+      const asset = await upsertAssetMapping(env, assetId, body);
+      return json({ ok: true, asset });
+    } catch (err) {
+      if (!(err instanceof HttpError)) {
+        console.error('upsertAssetMapping failed:', {
+          assetId,
+          apiSourceId: body?.apiSourceId || '',
+          name: err?.name || 'Error',
+          message: err?.message || 'unknown'
+        });
+      }
+      throw err;
+    }
   }
 
   if (p.startsWith('/api/admin/catalog/assets/') && p.includes('/mappings/') && m === 'DELETE') {

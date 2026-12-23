@@ -17,6 +17,39 @@ import { createFetchJson } from './http.js';
 import { fetchTablooLatestPrices, makeTablooInternalId } from './tabloo.js';
 import { fetchNobitexWsSnapshot } from './nobitex-ws.js';
 import { selectEffectiveNonCryptoSource, TABLOO_FALLBACK_AFTER_SEC } from '../market/source-policy.js';
+import { isTablooBubbleSymbol } from '../catalog/names.js';
+
+export const TABLOO_BUBBLE_TARGET_MAP = Object.freeze({
+  COIN_EMAMI_BUBBLE_IRR: { assetId: 'coin', label: 'حباب سکه امامی' },
+  COIN_BAHAR_BUBBLE_IRR: { assetId: 'bahar', label: 'حباب سکه بهار آزادی' },
+  COIN_HALF_BUBBLE_IRR: { assetId: 'halfcoin', label: 'حباب نیم سکه' },
+  COIN_QUARTER_BUBBLE_IRR: { assetId: 'quartercoin', label: 'حباب ربع سکه' },
+  COIN_GRAMI_BUBBLE_IRR: { assetId: 'gramcoin', label: 'حباب سکه گرمی' },
+  GOLD_17_TRANSFER: { assetId: 'gram', label: 'حباب آبشده' }
+});
+
+export function extractTablooBubbles(tablooRes, nowSec = Math.floor(Date.now() / 1000)) {
+  const bubbles = {};
+  const map = tablooRes?.pricesBySymbol;
+  if (!(map instanceof Map)) return bubbles;
+  for (const [extSym, spec] of Object.entries(TABLOO_BUBBLE_TARGET_MAP)) {
+    const rec = map.get(extSym);
+    if (!rec || !rec.valid) continue;
+    const rawPrice = Number(rec.price);
+    if (!Number.isFinite(rawPrice) || rawPrice === 0) continue;
+    const ts = Number(rec.sourceTimestamp || tablooRes?.publishedTs || 0);
+    if (ts > 1500000000 && ts > nowSec + 1800) continue;
+    bubbles[spec.assetId] = {
+      value: preservePricePrecision(rawPrice),
+      label: spec.label,
+      symbol: extSym,
+      unit: rec.unit || 'toman',
+      currency: rec.currency || 'IRT',
+      updatedAt: ts > 1500000000 ? Math.floor(ts) : null
+    };
+  }
+  return bubbles;
+}
 
 export function parseNerkharaLatest(naData, nowSec = Math.floor(Date.now() / 1000)) {
   const naDict = {};
@@ -61,6 +94,7 @@ export function parseTablooDomesticLatest(tablooRes, nowSec = Math.floor(Date.no
   if (!(map instanceof Map)) return dict;
   for (const [extSym, rec] of map.entries()) {
     if (!rec || !rec.valid || !(Number(rec.price) > 0)) continue;
+    if (TABLOO_BUBBLE_TARGET_MAP[extSym] || isTablooBubbleSymbol({ symbol: extSym })) continue;
     const internalId = makeTablooInternalId(extSym);
     if (!internalId || internalId === 'usdt') continue;
     const ts = Number(rec.sourceTimestamp || tablooRes?.publishedTs || 0);
@@ -315,6 +349,7 @@ export async function fetchTetherRate({
 
 export function resolvePrimaryDomesticAssets({
   tablooDict = {},
+  tablooBubbles = {},
   naDict = {},
   bbDict = {},
   imDict = {},
@@ -333,6 +368,19 @@ export function resolvePrimaryDomesticAssets({
     ? domesticFeedOrder
     : ['tabloo', 'nerkhara', 'bonbast', 'iran_market'];
 
+  const pickOhlcExtra = (item) => {
+    const out = {};
+    const h = Number(item?.high);
+    const l = Number(item?.low);
+    const o = Number(item?.open);
+    const pc = Number(item?.prevClose ?? item?.prev_close);
+    if (Number.isFinite(h) && h > 0) out.dayHigh = preservePricePrecision(h);
+    if (Number.isFinite(l) && l > 0) out.dayLow = preservePricePrecision(l);
+    if (Number.isFinite(o) && o > 0) out.dayOpen = preservePricePrecision(o);
+    if (Number.isFinite(pc) && pc > 0) out.prevClose = preservePricePrecision(pc);
+    return out;
+  };
+
   const buildTabloo = (item) => ({
     src: 'tabloo',
     price: preservePricePrecision(item.price),
@@ -343,7 +391,8 @@ export function resolvePrimaryDomesticAssets({
     extra: {
       priceType: 'published',
       displayUnit: item.unit || 'toman',
-      unitSize: Number(item.unitSize) > 0 ? Number(item.unitSize) : 1
+      unitSize: Number(item.unitSize) > 0 ? Number(item.unitSize) : 1,
+      ...pickOhlcExtra(item)
     }
   });
   const buildNerkhara = (item) => ({
@@ -428,6 +477,7 @@ export function resolvePrimaryDomesticAssets({
         ? 'metal'
         : (meta.cat === 'gold' ? 'gold_coin' : meta.cat);
       const chg = resolveDomesticChange(id, chosen.price, chosen.rawChg, prevClosesMap, prevItems?.[id]);
+      const realBubble = (tablooBubbles && tablooBubbles[id]) || null;
       records.push({
         id,
         price: chosen.price,
@@ -435,7 +485,14 @@ export function resolvePrimaryDomesticAssets({
         src: chosen.src,
         sourceTimestamp: chosen.ts,
         unit: chosen.currency || 'IRT',
-        extra: { kind: 'domestic', name: meta.name, sym: meta.sym, cat: normalizedCat, ...chosen.extra }
+        extra: {
+          kind: 'domestic',
+          name: meta.name,
+          sym: meta.sym,
+          cat: normalizedCat,
+          ...chosen.extra,
+          ...(realBubble ? { bubble: realBubble } : {})
+        }
       });
       resolvedIds.add(id);
       sourcesSummary[chosen.src] = (sourcesSummary[chosen.src] || 0) + 1;
@@ -572,6 +629,7 @@ export async function fetchDomesticAndTetherBatch({
   const bbDict = (bbResult.status === 'fulfilled' && bbResult.value && bbResult.value.dict) ? bbResult.value.dict : {};
 
   const tablooDict = parseTablooDomesticLatest(tbData, nowSec);
+  const tablooBubbles = extractTablooBubbles(tbData, nowSec);
   const naDict = parseNerkharaLatest(naData, nowSec);
   const imDict = parseIranMarketLatest(imData, nowSec);
 
@@ -587,6 +645,7 @@ export async function fetchDomesticAndTetherBatch({
 
   const primary = resolvePrimaryDomesticAssets({
     tablooDict,
+    tablooBubbles,
     naDict,
     bbDict,
     imDict,
@@ -617,6 +676,7 @@ export async function fetchDomesticAndTetherBatch({
     sourcesSummary,
     fallbackReasons: primary.fallbackReasons,
     tablooLatestCount: Object.keys(tablooDict).length,
-    tablooPublishedTs: Number(tbData?.publishedTs || 0) || null
+    tablooPublishedTs: Number(tbData?.publishedTs || 0) || null,
+    tablooBubbles
   };
 }

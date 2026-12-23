@@ -264,6 +264,7 @@ async function computePortfolioHistoryPoints(range, unitId = 'toman') {
     else if (age > 0 && age <= 3 * 86400) apiRange = '3D';
     else if (age > 0 && age <= 7 * 86400) apiRange = '1W';
     else if (age > 0 && age <= 30 * 86400) apiRange = '1M';
+    else if (age > 365 * 86400) apiRange = '3Y';
     else apiRange = '1Y';
   }
 
@@ -492,7 +493,7 @@ async function computePortfolioHistoryPoints(range, unitId = 'toman') {
     }
   }
 
-  const isDaily = apiRange === '1M' || apiRange === '1Y' || (hasDomestic && apiRange !== '1D' && apiRange !== '1H');
+  const isDaily = apiRange === '1M' || apiRange === '1Y' || apiRange === '3Y' || (hasDomestic && apiRange !== '1D' && apiRange !== '1H');
   return { status: 'ok', points: out, apiRange, isDaily, isDomestic: hasDomestic, returnPct, splitTs };
 }
 
@@ -519,7 +520,7 @@ async function getPortfolioHistoryCached(range, unitId = 'toman') {
 }
 function prefetchPortfolioRanges(unitId = state.portfolioUnit || 'toman', activeRange = portfolioRange) {
   if (!state.holdings.length || hasMissingPrice()) return;
-  const ranges = ['1D', '3D', '1W', '1M', '1Y', 'ALL'];
+  const ranges = ['1D', '3D', '1W', '1M', '1Y', '3Y', 'ALL'];
   for (const r of ranges) {
     if (r === activeRange) continue;
     getPortfolioHistoryCached(r, unitId).catch(() => {});

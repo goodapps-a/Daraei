@@ -13,6 +13,13 @@ import {
   validateTablooOhlcCandle
 } from '../providers/tabloo.js';
 import { classifyTablooSymbol, mapLegacyCategoryToMalet } from './categories.js';
+import { isTablooBubbleSymbol, resolveCanonicalAssetNames, stripMarketSuffix } from './names.js';
+
+// نمادهای واقعی نفت/گاز Tabloo با قیمت لحظه‌ای فعال (حتی اگر تاریخچه بلندمدت نداشته باشند)
+const EXTRA_PUBLIC_ENERGY_SYMBOLS = new Set([
+  'AZERI_LIGHT', 'DME_OMAN', 'LOUISIANA_LIGHT_OIL', 'URALS', 'CENTRAL_ALBERTA',
+  'COKING_COAL', 'NAPHTHA', 'PROPANE', 'METHANOL'
+]);
 
 export {
   TABLOO_SYNC_INTERVAL_SEC,
@@ -89,12 +96,20 @@ export function buildExistingDomesticCatalogSeeds(nowSec = Math.floor(Date.now()
     }
     mappings.push({ apiSourceId: 'f_nerkhsanj', externalSymbol: id, priority: prio++, isPrimary: false, isEnabled: true, unit: 'toman', currency: 'IRT', unitSize: 1 });
 
+    const names = resolveCanonicalAssetNames({
+      id,
+      externalSymbol: externalId,
+      symbol: meta.sym,
+      rawNameFa: meta.name,
+      rawNameEn: ''
+    });
+
     out.push({
       id,
       externalId,
-      symbol: meta.sym,
-      nameFa: meta.name,
-      nameEn: meta.sym,
+      symbol: names.symbol || meta.sym,
+      nameFa: stripMarketSuffix(names.nameFa),
+      nameEn: names.nameEn,
       categoryId,
       sourceCategory: meta.cat,
       baseCurrency: 'IRT',
@@ -130,14 +145,17 @@ export function buildTablooMergedCatalog({
   const seenInternalIds = new Set();
   const assets = [];
   const excludedCrypto = [];
+  const excludedBubble = [];
   const stats = {
     totalRaw: 0,
     excludedCryptoCount: 0,
+    excludedBubbleCount: 0,
     nonCryptoCount: 0,
     withPriceCount: 0,
     withoutPriceCount: 0,
     withHistoryCount: 0,
     withoutHistoryCount: 0,
+    activatedHistoryCount: 0,
     needsReviewCount: 0,
     byCategory: {}
   };
@@ -149,14 +167,25 @@ export function buildTablooMergedCatalog({
     if (!externalSymbol) continue;
 
     const classification = classifyTablooSymbol(raw);
-    if (classification.excludedCrypto || externalSymbol === 'USDT_IRR') {
+    if (classification.excludedCrypto || /^(USDT|TETHER|USDT_IRR|USDT_IRT)$/i.test(externalSymbol)) {
       stats.excludedCryptoCount++;
       excludedCrypto.push(externalSymbol);
       continue;
     }
 
+    if (isTablooBubbleSymbol(raw)) {
+      stats.excludedBubbleCount++;
+      excludedBubble.push(externalSymbol);
+      continue;
+    }
+
     const internalId = makeTablooInternalId(externalSymbol);
     if (!internalId || seenInternalIds.has(internalId)) continue;
+    if (internalId === 'usdt') {
+      stats.excludedCryptoCount++;
+      excludedCrypto.push(externalSymbol);
+      continue;
+    }
     seenInternalIds.add(internalId);
 
     const existing = existingAssetsMap[internalId] || null;
@@ -164,7 +193,8 @@ export function buildTablooMergedCatalog({
     const histRec = historyIndexMap[externalSymbol] || null;
 
     const hasPrice = Boolean(latestRec && Number(latestRec.price) > 0);
-    const hasHistory = Boolean(histRec && Number(histRec.records ?? histRec.count ?? 0) > 0);
+    const historyRecords = Number(histRec?.records ?? histRec?.count ?? 0);
+    const hasHistory = Boolean(histRec && historyRecords > 0);
     const unitMeta = normalizeAssetCurrencyAndUnit({
       currency: latestRec?.currency || raw.currency || existing?.baseCurrency || '',
       unit: latestRec?.unit || raw.unit || existing?.unit || 'unit',
@@ -176,9 +206,18 @@ export function buildTablooMergedCatalog({
       ? existing.categoryId // حفظ دسته‌بندی اصلاح‌شده دارایی‌های داخلی (silver999 -> metal)
       : classification.categoryId;
 
+    const isEligibleHistoryAsset = hasHistory && categoryId !== 'crypto' && internalId !== 'usdt';
+    const isExtraEnergyShowcase = hasPrice && EXTRA_PUBLIC_ENERGY_SYMBOLS.has(externalSymbol) && categoryId === 'energy';
+    const visibilityCustomized = Boolean(existing?.meta?.visibilityCustomized);
+    const isActive = isExistingDomestic ? true : ((isEligibleHistoryAsset || isExtraEnergyShowcase) ? true : hasPrice);
+    const isPublic = isExistingDomestic
+      ? (visibilityCustomized ? Boolean(existing.isPublic) : true)
+      : (visibilityCustomized ? Boolean(existing.isPublic) : (isEligibleHistoryAsset || isExtraEnergyShowcase));
+
     stats.nonCryptoCount++;
     if (hasPrice) stats.withPriceCount++; else stats.withoutPriceCount++;
     if (hasHistory) stats.withHistoryCount++; else stats.withoutHistoryCount++;
+    if (isEligibleHistoryAsset) stats.activatedHistoryCount++;
     if (classification.needsReview && !isExistingDomestic) stats.needsReviewCount++;
     stats.byCategory[categoryId] = (stats.byCategory[categoryId] || 0) + 1;
 
@@ -188,12 +227,23 @@ export function buildTablooMergedCatalog({
         ? externalSymbol.slice(0, 3).toLowerCase()
         : `cat:${categoryId}`);
 
+    const names = resolveCanonicalAssetNames({
+      id: internalId,
+      externalSymbol,
+      symbol: existing?.symbol || externalSymbol,
+      rawNameFa: raw.name_fa || raw.name || '',
+      rawNameEn: raw.name_en || '',
+      existingNameFa: existing?.nameFa || '',
+      existingNameEn: existing?.nameEn || '',
+      existingMeta: existing?.meta || null
+    });
+
     assets.push({
       id: internalId,
       externalId: externalSymbol,
-      symbol: existing?.symbol || externalSymbol,
-      nameFa: existing?.nameFa || String(raw.name_fa || raw.name || externalSymbol).trim(),
-      nameEn: existing?.nameEn || String(raw.name_en || externalSymbol).trim(),
+      symbol: names.symbol || existing?.symbol || externalSymbol,
+      nameFa: names.nameFa,
+      nameEn: names.nameEn,
       categoryId,
       sourceCategory: String(raw.category || existing?.sourceCategory || '').toLowerCase(),
       baseCurrency: unitMeta.valid ? unitMeta.currency : (existing?.baseCurrency || 'UNKNOWN'),
@@ -201,8 +251,8 @@ export function buildTablooMergedCatalog({
       unitSize: unitMeta.unitSize,
       priceStatus: hasPrice ? 'active' : 'no_price',
       historyStatus: hasHistory ? 'active' : 'no_history',
-      isActive: isExistingDomestic ? true : hasPrice,
-      isPublic: isExistingDomestic ? true : false, // نمایش عمومی دارایی‌های جدید با انتخاب مدیر کنترل می‌شود
+      isActive,
+      isPublic,
       icon,
       needsReview: isExistingDomestic ? false : Boolean(classification.needsReview),
       primarySourceId: isExistingDomestic ? existing.primarySourceId : TABLOO_SOURCE_ID,
@@ -212,9 +262,10 @@ export function buildTablooMergedCatalog({
       meta: {
         ...(existing?.meta || {}),
         tablooSynced: true,
+        tablooHistoryActivated: isEligibleHistoryAsset ? true : Boolean(existing?.meta?.tablooHistoryActivated),
         classificationReason: classification.reason,
         market: raw.market || latestRec?.market || null,
-        expectedHistoryRows: hasHistory ? Number(histRec.records ?? histRec.count ?? 0) : 0,
+        expectedHistoryRows: hasHistory ? historyRecords : 0,
         historyFrom: histRec?.from || null,
         historyTo: histRec?.to || null,
         currencyValid: unitMeta.valid
@@ -238,5 +289,5 @@ export function buildTablooMergedCatalog({
     });
   }
 
-  return { assets, excludedCrypto, stats };
+  return { assets, excludedCrypto, excludedBubble, stats };
 }

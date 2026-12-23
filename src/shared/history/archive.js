@@ -91,13 +91,14 @@ export function extractIranMarketMultiDay(jIm, { minTs, nowSec, maxSlice }) {
   const isToman = jIm?.meta?.unit === 'toman' || jIm?.meta?.currency === 'IRT';
   const div = isToman ? 1 : 10;
   if (!Array.isArray(records) || records.length < 2) return [];
+  const effMinTs = minTs > 1500000000 ? Math.floor(minTs / 86400) * 86400 : minTs;
   const parsedOut = [];
   for (const rec of records) {
     const closeRaw = Number(rec.close);
     if (!(closeRaw > 0)) continue;
     const closeToman = preservePricePrecision(closeRaw / div);
     const baseTs = parseArchiveRecTs(rec);
-    if (baseTs >= minTs && baseTs <= nowSec) {
+    if (baseTs >= effMinTs && baseTs <= nowSec) {
       parsedOut.push([baseTs, closeToman]);
     }
   }
@@ -109,6 +110,7 @@ export function extractNerkharaMultiDay(nj, { minTs, nowSec, maxSlice }) {
   if (!nj) return [];
   const pts = nj?.points;
   if (!Array.isArray(pts) || pts.length < 2) return [];
+  const effMinTs = minTs > 1500000000 ? Math.floor(minTs / 86400) * 86400 : minTs;
   const parsedOut = [];
   for (const row of pts) {
     if (!Array.isArray(row) || row.length < 2) continue;
@@ -116,7 +118,7 @@ export function extractNerkharaMultiDay(nj, { minTs, nowSec, maxSlice }) {
     const val = preservePricePrecision(row[1]);
     if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr) || !(val > 0)) continue;
     const ts = Math.floor(Date.parse(`${dateStr}T12:00:00Z`) / 1000);
-    if (Number.isFinite(ts) && ts >= minTs && ts <= nowSec) {
+    if (Number.isFinite(ts) && ts >= effMinTs && ts <= nowSec) {
       parsedOut.push([ts, val]);
     }
   }
@@ -134,13 +136,14 @@ export function extractNerkhsanjMultiDay(ratesText, key, { minTs, nowSec, maxSli
   if (daysIdx === -1 || endDaysIdx === -1) return [];
   try {
     const days = JSON.parse(ratesText.slice(daysIdx + 7, endDaysIdx + 2));
+    const effMinTs = minTs > 1500000000 ? Math.floor(minTs / 86400) * 86400 : minTs;
     const parsedOut = [];
     for (const [d, v] of days) {
       const m = /^(\d{4})\/(\d{2})\/(\d{2})$/.exec(d);
       if (!m || !(v > 0)) continue;
       const [gy, gm, gd] = jalaliToGregorian(+m[1], +m[2], +m[3]);
       const ts = Math.floor(Date.UTC(gy, gm - 1, gd, 12) / 1000) - 12600;
-      if (ts >= minTs && ts <= nowSec) {
+      if (ts >= effMinTs && ts <= nowSec) {
         parsedOut.push([ts, Number(v)]);
       }
     }
@@ -242,8 +245,8 @@ export async function resolveArchiveHistory({
   const checkLive = policies.isLivePointCompatibleWithChart || isLivePointCompatibleWithChart;
 
   const span = CHART_RANGES[range] || 86400;
-  const minTs = nowSec - span;
-  const maxSlice = range === '3D' ? 72 : range === '1W' ? 48 : range === '1M' ? 90 : range === '3Y' ? 1200 : 400;
+  const minTs = range === 'ALL' ? 1262304000 : (nowSec - span);
+  const maxSlice = range === '3D' ? 72 : range === '1W' ? 48 : range === '1M' ? 90 : range === '3Y' ? 1200 : range === 'ALL' ? 3650 : 400;
   const liveSrc = normalizeHistorySourceTag(liveItem?.src);
   const curPrice = (liveItem && Number(liveItem.price) > 0 && !isPriceItemStale(liveItem, id, nowSec))
     ? preservePricePrecision(liveItem.price)
@@ -439,9 +442,9 @@ export async function resolveArchiveHistory({
     return resampleHistoryPointsForRange(pts, range);
   };
 
-  // ۲. برای بازه‌های چندروزه و بلندمدت (3D, 1W, 1M, 1Y, 3Y): ابتدا اولویت با تاریخچه سه‌لایه D1 مرحله ۳ در صورت پوشش کافی بازه (صفر درخواست خارجی اضافه)
+  // ۲. برای بازه‌های چندروزه و بلندمدت (3D, 1W, 1M, 1Y, 3Y, ALL): ابتدا اولویت با تاریخچه سه‌لایه D1 مرحله ۳ در صورت پوشش کافی بازه (صفر درخواست خارجی اضافه)
   let preloadedD1Fallback = null;
-  if ((range === '3D' || range === '1W' || range === '1M' || range === '1Y' || range === '3Y') && typeof adapters.getMultiDayFallbackPoints === 'function') {
+  if ((range === '3D' || range === '1W' || range === '1M' || range === '1Y' || range === '3Y' || range === 'ALL') && typeof adapters.getMultiDayFallbackPoints === 'function') {
     const rawFallbackRes = await adapters.getMultiDayFallbackPoints(id, minTs, nowSec, range);
     const rawFallback = Array.isArray(rawFallbackRes)
       ? rawFallbackRes
@@ -524,8 +527,12 @@ export async function resolveArchiveHistory({
           ? 5 * 86400
           : range === '1Y'
             ? 45 * 86400
-            : 120 * 86400;
-    const coversFull = firstTs > 1500000000 && firstTs <= minTs + fullStartGrace;
+            : range === 'ALL'
+              ? 365 * 86400
+              : 120 * 86400;
+    const coversFull = range === 'ALL'
+      ? (firstTs > 1262304000 && spanSec >= 400 * 86400)
+      : (firstTs > 1500000000 && firstTs <= minTs + fullStartGrace);
     return { spanSec, coversFull, firstTs, lastTs, len: pts.length };
   };
 
@@ -602,5 +609,6 @@ export function hasSufficientD1MultiDayCoverage(points, range, nowSec = Math.flo
   if (range === '1M') return points.length >= 15 && firstTs <= nowSec - 25 * 86400;
   if (range === '1Y') return points.length >= 15 && firstTs <= nowSec - 300 * 86400;
   if (range === '3Y') return points.length >= 15 && firstTs <= nowSec - 400 * 86400;
+  if (range === 'ALL') return points.length >= 20 && firstTs <= nowSec - 700 * 86400;
   return false;
 }

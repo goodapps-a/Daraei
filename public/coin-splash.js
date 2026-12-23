@@ -1,5 +1,5 @@
 /* CoinSplash v3 — 3D coin toss + letter/word reveal title. Raw WebGL, zero dependencies.
-   CoinSplash.run({face:'coin-face.png', fallback:'icon-512.png', text:'maallet', onDone:fn}) */
+   CoinSplash.run({face:'coin-face.png', fallback:'icon-512.png', text:'malet', onDone:fn}) */
 (function(w){'use strict';
 var R=1,T=.6737,H=T/2,B=.03,FOV=14*Math.PI/180,E=.5714,sE=Math.sin(E),cE=Math.cos(E),TH=Math.tan(FOV/2),END=3,DT=1/240,PI=Math.PI;
 function mul(a,b){var o=new Float32Array(16),i,j,k,s;for(i=0;i<4;i++)for(j=0;j<4;j++){s=0;for(k=0;k<4;k++)s+=a[k*4+j]*b[i*4+k];o[i*4+j]=s}return o}
@@ -63,8 +63,8 @@ function run(o){o=o||{};var SP=o.speed||1.25;var dark=o.mode==='dark'||(o.mode==
  try{cv=document.createElement('canvas');cv.style.cssText='position:absolute;inset:0;width:100%;height:100%;display:block';
   gl=cv.getContext('webgl',{antialias:false,alpha:false,powerPreference:'low-power'});if(!gl)throw 0;ov.appendChild(cv)}catch(e){return still()}
  ov.addEventListener('click',done);
- /* title: supports letter-by-letter LTR reveal (default 'maallet') or word-by-word RTL reveal */
- var rawText=o.text!=null?String(o.text):(!o.words?'maallet':''),isChar=!!rawText,parts=isChar?Array.from(rawText):(o.words||['مالت']);
+ /* title: supports letter-by-letter LTR reveal (default 'malet') or word-by-word RTL reveal */
+ var rawText=o.text!=null?String(o.text):(!o.words?'malet':''),isChar=!!rawText,parts=isChar?Array.from(rawText):(o.words||['مالِت']);
  txt=document.createElement('div');txt.style.cssText='position:absolute;left:0;right:0;text-align:center;direction:'+(isChar?'ltr':'rtl')+';'+(isChar?'letter-spacing:.02em;':'')+'color:'+inkC+';font-family:Vazirmatn,Vazir,Tahoma,system-ui,sans-serif;font-weight:900;-webkit-text-stroke:.025em '+inkC+';line-height:1.5;white-space:nowrap;pointer-events:none';
  parts.forEach(function(t){var m=document.createElement('span'),e=document.createElement('span');m.style.cssText=isChar?'display:inline-block;overflow:hidden;vertical-align:top;padding:.25em .03em;margin:-.25em -.01em':'display:inline-block;overflow:hidden;vertical-align:top;padding:.25em .08em;margin:-.25em .12em';e.textContent=t===' '?'\u00A0':t;e.style.cssText='display:inline-block;transform:translateY(150%);will-change:transform';m.appendChild(e);txt.appendChild(m);spans.push(e)});ov.appendChild(txt);
  function show(e){e.style.transition='transform '+((isChar?.55:.8)/SP)+'s cubic-bezier(.16,1,.3,1)';e.style.transform='none'}

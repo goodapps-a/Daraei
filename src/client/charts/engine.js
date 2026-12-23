@@ -124,7 +124,7 @@ function getMissingLeftHistoryInfo(points, opts = {}) {
   if (pts.length < 2) return { hasMissingLeft: false, rangeStartTs: 0, rangeEndTs: 0 };
   const range = String(opts.range || '1D');
   const isDom = Boolean(opts.isDomestic);
-  const rangeMap = (typeof CLIENT_RANGES !== 'undefined' && CLIENT_RANGES) ? CLIENT_RANGES : { '1H': 3600, '1D': 86400, '3D': 259200, '1W': 604800, '1M': 2592000, '1Y': 31536000, '3Y': 94608000 };
+  const rangeMap = (typeof CLIENT_RANGES !== 'undefined' && CLIENT_RANGES) ? CLIENT_RANGES : { '1H': 3600, '1D': 86400, '3D': 259200, '1W': 604800, '1M': 2592000, '1Y': 31536000, '3Y': 94608000, 'ALL': 315360000 };
   const rangeSpan = Number(opts.rangeSpan) || Number(rangeMap[range]) || 0;
   const rawStart = Number(opts.rangeStartTs);
   const rawEnd = Number(opts.rangeEndTs);
@@ -261,6 +261,8 @@ function paintChart(box, points, color, formatter, opts = {}) {
   let glowDot = box.querySelector(':scope > .chart-glow-dot');
   const prevMissingLabel = box.querySelector(':scope > .chart-missing-history-label');
   if (prevMissingLabel) prevMissingLabel.remove();
+  const prevTicks = box.querySelector(':scope > .chart-price-ticks');
+  if (prevTicks) prevTicks.remove();
   const existingSvg = box.querySelector(':scope > svg');
   const splitTs = Number.isFinite(opts.splitTs) && opts.splitTs > 0 ? opts.splitTs : null;
   const rangeStr = opts.range || '1D';
@@ -296,7 +298,25 @@ function paintChart(box, points, color, formatter, opts = {}) {
   }
 
   glowDot.style.setProperty('--dot-color', color);
-  glowDot.style.setProperty('--dot-halo', color === '#d84b55' || color === '#fb7185' || color === '#f43f5e' ? 'rgba(244,63,94,0.24)' : 'rgba(16,185,129,0.24)');
+  glowDot.style.setProperty('--dot-halo', color === '#d84b55' || color === '#fb7185' || color === '#f43f5e' || color === '#F6465D' ? 'rgba(246,70,93,0.24)' : 'rgba(14,203,129,0.24)');
+
+  if (box.id === 'detailChart') {
+    const vals = points.map(p => p[1]);
+    const minV = Math.min(...vals);
+    const maxV = Math.max(...vals);
+    const midV = (minV + maxV) / 2;
+    const fmtTick = typeof opts.tickFormatter === 'function'
+      ? opts.tickFormatter
+      : (v) => (v >= 1000 ? Math.round(v).toLocaleString('en-US') : Number(v.toPrecision(4)).toString());
+    const ticksEl = document.createElement('div');
+    ticksEl.className = 'chart-price-ticks';
+    ticksEl.setAttribute('aria-hidden', 'true');
+    ticksEl.innerHTML =
+      `<span>${escapeHtml(fmtTick(maxV))}</span>` +
+      `<span>${escapeHtml(fmtTick(midV))}</span>` +
+      `<span>${escapeHtml(fmtTick(minV))}</span>`;
+    box.appendChild(ticksEl);
+  }
 
   const geom = chartGeometry(points, geomBounds), svg = box.querySelector('svg'), cross = box.querySelector('.crosshair');
   if (missingInfo.hasMissingLeft && geom.length && geom[0][0] > 12) {
@@ -308,15 +328,15 @@ function paintChart(box, points, color, formatter, opts = {}) {
     const missingLabel = document.createElement('div');
     missingLabel.className = 'chart-missing-history-label';
     missingLabel.textContent = 'تاریخچه موجود نیست';
-    missingLabel.style.left = leftPct + '%';
-    missingLabel.style.top = topPct + '%';
+    missingLabel.style.left = `clamp(116px, ${leftPct.toFixed(2)}%, calc(100% - 68px))`;
+    missingLabel.style.top = `clamp(18px, calc(${topPct.toFixed(2)}% - 14px), calc(100% - 18px))`;
     box.appendChild(missingLabel);
   }
   box.tabIndex = 0;
 
   const isModalChart = box.id === 'detailChart';
   const modalLives = isModalChart
-    ? [...document.querySelectorAll('#modalBody [data-detail-live], #modalBody .detail-price')].map(el => ({ el, orig: el.innerHTML }))
+    ? [...document.querySelectorAll('#modalBody [data-detail-live], #modalBody .detail-price, #modalBody .detail-hero-price')].map(el => ({ el, orig: el.innerHTML }))
     : [];
   const portLiveEl = (box.id === 'portfolioHistoryChart') ? document.querySelector('#portfolioValue') : ((box.id === 'homeChart') ? document.querySelector('#homeValue') : null);
   const origPortText = portLiveEl ? portLiveEl.innerHTML : '';

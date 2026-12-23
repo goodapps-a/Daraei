@@ -18,6 +18,9 @@ import {
   upsertAssetMapping as sharedUpsertAssetMapping,
   removeAssetMapping as sharedRemoveAssetMapping,
   bulkAssignAssetSource as sharedBulkAssignAssetSource,
+  bulkSetAssetsPublic as sharedBulkSetAssetsPublic,
+  listPublicPricedCatalogAssets as sharedListPublicPricedCatalogAssets,
+  annotateSourcesWithPool,
   getCatalogSummary as sharedGetCatalogSummary,
   syncTablooCatalogAndPrices as sharedSyncTabloo,
   getImportStatusSummary as sharedGetImportStatusSummary,
@@ -66,6 +69,9 @@ export const updateCatalogAsset = wrap(sharedUpdateCatalogAsset);
 export const upsertAssetMapping = wrap(sharedUpsertAssetMapping);
 export const removeAssetMapping = wrap(sharedRemoveAssetMapping);
 export const bulkAssignAssetSource = wrap(sharedBulkAssignAssetSource);
+export const bulkSetAssetsPublic = wrap(sharedBulkSetAssetsPublic);
+export const listPublicPricedCatalogAssets = wrap(sharedListPublicPricedCatalogAssets);
+export { annotateSourcesWithPool };
 export const getCatalogSummary = wrap(sharedGetCatalogSummary);
 export const syncTablooCatalogAndPrices = wrap(sharedSyncTabloo);
 export const getImportStatusSummary = wrap(sharedGetImportStatusSummary);

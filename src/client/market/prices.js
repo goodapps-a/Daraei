@@ -56,6 +56,7 @@ function applyPrices(items){let n=0,added=0,sig=0;const now=Math.floor(Date.now(
         change:nextChange,
         currency:i.currency || a.currency || 'UNKNOWN',
         displayUnit:i.displayUnit || a.displayUnit || null,
+        specUnitFa:i.specUnitFa || a.specUnitFa || null,
         unitSize:i.unitSize || a.unitSize || null,
         updatedAt:itemTs,
         sourceTimestamp:Number(i.sourceTimestamp)>0?Number(i.sourceTimestamp):null,
@@ -70,7 +71,12 @@ function applyPrices(items){let n=0,added=0,sig=0;const now=Math.floor(Date.now(
         stale:!!i.stale,
         vol:i.volume||0,
         pair:i.pair,
-        source:i.source||'live'
+        source:i.source||'live',
+        dayHigh:Number(i.dayHigh)>0?Number(i.dayHigh):(a.dayHigh||null),
+        dayLow:Number(i.dayLow)>0?Number(i.dayLow):(a.dayLow||null),
+        dayOpen:Number(i.dayOpen)>0?Number(i.dayOpen):(a.dayOpen||null),
+        prevClose:Number(i.prevClose)>0?Number(i.prevClose):(a.prevClose||null),
+        bubble:(i.bubble&&Number.isFinite(Number(i.bubble.value)))?i.bubble:(a.bubble||null)
       });
       a.stale = isStale(a);
       n++;
@@ -102,7 +108,16 @@ function savePriceCache(items){
         const hasRealSrcTs = Number(i.sourceTimestamp) > 0;
         const ts = hasRealSrcTs ? Number(i.sourceTimestamp) : (Number(i.updatedAt || i.receivedAt) || 0);
         if (!(ts > 0)) continue;
-        o[id] = [i.price, chg, ts, i.currency, i.kind, i.name, i.symbol, i.cat, i.volume, i.pair, i.priceType || 'quoted', i.source || 'cache', hasRealSrcTs ? 1 : 0];
+        const extras = (i.bubble || i.dayHigh || i.dayLow || i.dayOpen || i.prevClose) ? {
+          ...(i.dayHigh > 0 ? { dh: i.dayHigh } : {}),
+          ...(i.dayLow > 0 ? { dl: i.dayLow } : {}),
+          ...(i.dayOpen > 0 ? { do: i.dayOpen } : {}),
+          ...(i.prevClose > 0 ? { pc: i.prevClose } : {}),
+          ...(i.bubble ? { b: i.bubble } : {})
+        } : null;
+        o[id] = extras
+          ? [i.price, chg, ts, i.currency, i.kind, i.name, i.symbol, i.cat, i.volume, i.pair, i.priceType || 'quoted', i.source || 'cache', hasRealSrcTs ? 1 : 0, extras]
+          : [i.price, chg, ts, i.currency, i.kind, i.name, i.symbol, i.cat, i.volume, i.pair, i.priceType || 'quoted', i.source || 'cache', hasRealSrcTs ? 1 : 0];
       }
     }
     localStorage.setItem(PRICE_CACHE, JSON.stringify(o));
@@ -116,6 +131,7 @@ function loadPriceCache(){
     const items = {};
     for(const [id,v] of Object.entries(o)){
       if (Array.isArray(v) && v[0] > 0 && v[2] > 0) {
+        const ext = (v[13] && typeof v[13] === 'object') ? v[13] : null;
         items[id] = {
           price:v[0],
           change:v[1],
@@ -129,7 +145,12 @@ function loadPriceCache(){
           volume:v[8],
           pair:v[9],
           priceType:v[10]||'quoted',
-          source:v[11]||'cache'
+          source:v[11]||'cache',
+          ...(ext?.dh > 0 ? { dayHigh: ext.dh } : {}),
+          ...(ext?.dl > 0 ? { dayLow: ext.dl } : {}),
+          ...(ext?.do > 0 ? { dayOpen: ext.do } : {}),
+          ...(ext?.pc > 0 ? { prevClose: ext.pc } : {}),
+          ...(ext?.b ? { bubble: ext.b } : {})
         };
       }
     }

@@ -10,6 +10,8 @@ import {
 import { currentUser } from '../auth/session.js';
 import { appAuthCallbackPage, androidAssetLinksResponse } from '../auth/oauth.js';
 import { staticResponse, htmlResponse } from './static.js';
+import { buildSitemapXml } from '../../shared/seo.js';
+import { KV_SNAPSHOT_KEY, isValidAssetId } from '../../shared/market/index.js';
 import { handlePublicRoute, handleBroadcastRoute } from './public.js';
 import { handleAuthRoute, handleUserRoute } from './auth.js';
 import { handleAdminRoute } from './admin.js';
@@ -129,6 +131,40 @@ export async function handleFetch(req, env, ctx, bundleAssets = {}) {
 
   if (isAssetPath) {
     return new Response('Not Found', { status: 404, headers: { 'content-type': 'text/plain; charset=utf-8' } });
+  }
+
+  if (url.pathname === '/sitemap.xml') {
+    let items = {};
+    try {
+      const snap = env?.PRICES_KV ? await env.PRICES_KV.get(KV_SNAPSHOT_KEY, 'json') : null;
+      if (snap && snap.items && typeof snap.items === 'object') items = snap.items;
+    } catch {}
+    const xml = buildSitemapXml(url.origin, items);
+    return new Response(xml, {
+      headers: {
+        'content-type': 'application/xml; charset=utf-8',
+        'cache-control': 'public, max-age=3600'
+      }
+    });
+  }
+
+  const priceMatch = /^\/price\/([a-z0-9_]{1,64})\/?$/i.exec(url.pathname);
+  if (priceMatch && isValidAssetId(priceMatch[1].toLowerCase())) {
+    const assetId = priceMatch[1].toLowerCase();
+    let item = null;
+    try {
+      const snap = env?.PRICES_KV ? await env.PRICES_KV.get(KV_SNAPSHOT_KEY, 'json') : null;
+      if (snap && snap.items) {
+        item = Array.isArray(snap.items)
+          ? (snap.items.find((x) => x && String(x.id || '').toLowerCase() === assetId) || null)
+          : (typeof snap.items === 'object' ? (snap.items[assetId] || null) : null);
+      }
+    } catch {}
+    return htmlResponse(bundleAssets, { assetId, item, origin: url.origin });
+  }
+
+  if (/^\/(calculator|converter)\/?$/i.test(url.pathname)) {
+    return htmlResponse(bundleAssets, { page: 'calculator', origin: url.origin });
   }
 
   // سرو صفحه اصلی PWA

@@ -96,24 +96,56 @@
   padding: 15px 14px 13px !important;
   aspect-ratio: 1 / 1;
   min-height: 168px !important;
+  min-width: 0 !important;
+  overflow: hidden !important;
 }
 .market-card .card-top {
-  gap: 10px !important;
+  gap: 7px !important;
   min-height: 44px !important;
+  min-width: 0 !important;
+  overflow: hidden !important;
+}
+.ticker-top {
+  gap: 7px !important;
+}
+.market-card .card-top > div,
+.market-card .card-top .asset-copy {
+  min-width: 0 !important;
+  flex: 1 1 auto !important;
+  overflow: hidden !important;
 }
 .market-card .asset-icon {
   width: 40px !important;
   height: 40px !important;
+  min-width: 40px !important;
+  max-width: 40px !important;
+  min-height: 40px !important;
+  max-height: 40px !important;
+}
+.market-card .asset-icon-badge {
+  font-size: 13px !important;
+}
+.market-card .asset-icon-badge svg {
+  width: 21px !important;
+  height: 21px !important;
 }
 .market-card .asset-name,
 #featuredGrid .market-card .asset-name {
   font-size: clamp(13px, 3.4vw, 15px) !important;
   font-weight: 900 !important;
   line-height: 1.35 !important;
+  overflow: hidden !important;
+  text-overflow: ellipsis !important;
 }
 .market-card .asset-symbol,
 #featuredGrid .market-card .asset-symbol {
   font-size: 10.5px !important;
+  max-width: 100% !important;
+  overflow: hidden !important;
+  text-overflow: ellipsis !important;
+  white-space: nowrap !important;
+  direction: ltr !important;
+  text-align: right !important;
 }
 .market-card .price,
 #featuredGrid .market-card .price {
@@ -316,13 +348,13 @@
   box-shadow: 0 4px 12px rgba(15, 23, 42, 0.08);
 }
 #homeTopbar.is-status-expanded .brand-status-pill.is-online {
-  border-color: rgba(16, 185, 129, 0.32);
+  border-color: rgba(14, 203, 129, 0.35);
 }
 #homeTopbar.is-status-expanded .brand-status-pill.is-offline {
   border-color: rgba(249, 115, 22, 0.36);
 }
 #homeTopbar.is-status-expanded .brand-status-pill.is-refreshing {
-  border-color: rgba(16, 185, 129, 0.42);
+  border-color: rgba(14, 203, 129, 0.45);
 }
 .brand-status-pill.is-refreshing .server-status-dot {
   background: var(--green);

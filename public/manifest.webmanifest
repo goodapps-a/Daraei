@@ -1,16 +1,16 @@
 {
   "id": "/",
-  "name": "Maallet",
-  "short_name": "Maallet",
-  "description": "مالت (malet.ir) — پیگیری قیمت طلا، ارز و رمزارز و مدیریت سبد سرمایه‌گذاری",
+  "name": "Malet",
+  "short_name": "Malet",
+  "description": "مالِت (malet.ir) — پیگیری قیمت طلا، ارز و رمزارز و مدیریت سبد سرمایه‌گذاری",
   "lang": "fa",
   "dir": "rtl",
   "start_url": "/?source=pwa",
   "scope": "/",
   "display": "standalone",
   "orientation": "portrait-primary",
-  "background_color": "#0b0d11",
-  "theme_color": "#0b0d11",
+  "background_color": "#0B0E11",
+  "theme_color": "#0B0E11",
   "icons": [
     {
       "src": "/icons/icon-192.png",

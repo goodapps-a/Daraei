@@ -254,6 +254,7 @@ export async function refreshPricesLocal(env, force = false, skipSideEffects = f
               if (items[pa.id]) {
                 items[pa.id].cat = pa.categoryId;
                 if (pa.displayUnit) items[pa.id].displayUnit = pa.displayUnit;
+                if (pa.specUnitFa) items[pa.id].specUnitFa = pa.specUnitFa;
                 if (pa.unitSize && pa.unitSize !== 1) items[pa.id].unitSize = pa.unitSize;
               }
               continue;
@@ -264,6 +265,7 @@ export async function refreshPricesLocal(env, force = false, skipSideEffects = f
               sym: pa.symbol,
               cat: pa.categoryId,
               displayUnit: pa.displayUnit,
+              specUnitFa: pa.specUnitFa || '',
               unitSize: pa.unitSize,
               icon: pa.icon || undefined
             });

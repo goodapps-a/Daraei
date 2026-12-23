@@ -675,6 +675,10 @@ test('7. Exchange crypto history (Binance primary, 1Y avoids OKX first + fallbac
   assert.equal(mergedBucketed.at(-1)[1], 49123);
   assert.equal(sparks.hasSparkSeriesGap(mergedBucketed, now + 60), false);
 
+  const tailOnlySpark = [];
+  for (let i = 0; i < 40; i++) tailOnlySpark.push([now - 23400 + i * 600, 91800 + i]);
+  assert.equal(sparks.hasSparkSeriesGap(tailOnlySpark, now, { maxHeadGapSec: 7200 }), true, 'Must detect missing left-window coverage even when tail ticks are dense');
+
   const tried = [];
   const exHit = await history.resolveExchangeCryptoHistory({
     id: 'btc',
@@ -746,6 +750,53 @@ test('7. Exchange crypto history (Binance primary, 1Y avoids OKX first + fallbac
   assert.equal(built.snapshot.sparks.usdt.u, 'wallex');
   assert.equal(built.snapshot.sparks.btc.u, 'kucoin');
   assert.equal(built.snapshot.sparks.btc.p.at(-1)[1], 95200);
+
+  // USDT: 40 short intraday ticks covering 6.5h must NOT overwrite a 24h Wallex spark
+  const fullWallex24h = Array.from({ length: 24 }, (_, i) => [now - (23 - i) * 3600, 91500 + i * 20]);
+  const shortTail40 = Array.from({ length: 40 }, (_, i) => [now - 23400 + i * 585, 91900 + i, 'nerkhara']);
+  let wallexHealCalled = 0;
+  const preservedUsdt = await sparks.buildSparksSnapshot({
+    prevSnap: {
+      ...sparks.emptySparksSnapshot(),
+      sparks: {
+        usdt: { r: '1D', p: fullWallex24h, s: 'wallex', u: 'wallex' }
+      }
+    },
+    items: { usdt: { price: 92000, src: 'nerkhara', unit: 'IRT', t: now - 30, sourceTimestamp: now - 30 } },
+    nowSec: now,
+    domesticSeriesMap: new Map([['usdt', shortTail40]]),
+    adapters: {
+      fetchUsdt1DWallex: async () => {
+        wallexHealCalled++;
+        return fullWallex24h;
+      }
+    }
+  });
+  assert.equal(wallexHealCalled, 0);
+  assert.equal(preservedUsdt.snapshot.sparks.usdt.u, 'wallex');
+  assert.ok(preservedUsdt.snapshot.sparks.usdt.p[0][0] <= now - 82800);
+
+  // USDT: if spark was already truncated to 6.5h, hasSparkSeriesGap triggers Wallex backfill to restore 24h
+  const healedUsdt = await sparks.buildSparksSnapshot({
+    prevSnap: {
+      ...sparks.emptySparksSnapshot(),
+      sparks: {
+        usdt: { r: '1D', p: shortTail40.map(([ts, v]) => [ts, v]), s: 'wallex', u: 'nerkhara' }
+      }
+    },
+    items: { usdt: { price: 92000, src: 'nerkhara', unit: 'IRT', t: now - 30, sourceTimestamp: now - 30 } },
+    nowSec: now,
+    domesticSeriesMap: new Map([['usdt', shortTail40]]),
+    adapters: {
+      fetchUsdt1DWallex: async () => {
+        wallexHealCalled++;
+        return fullWallex24h;
+      }
+    }
+  });
+  assert.equal(wallexHealCalled, 1);
+  assert.equal(healedUsdt.snapshot.sparks.usdt.u, 'wallex');
+  assert.ok(healedUsdt.snapshot.sparks.usdt.p[0][0] <= now - 82800);
 
   // Epoch abort prevents mutating snapshot
   const aborted = await sparks.buildSparksSnapshot({

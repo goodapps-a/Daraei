@@ -457,7 +457,7 @@ function buildMultiTierD1ResultFromArrays({
   nowSec,
   range
 }) {
-  if (range === '3Y') {
+  if (range === '3Y' || range === 'ALL') {
     const min3d = Math.floor(minTs / 259200) * 259200;
     const minD = Math.floor(minTs / 86400) * 86400;
     const filtered3d = b3d.filter((p) => p[0] >= min3d && p[0] <= nowSec + 3600);
@@ -480,7 +480,7 @@ function buildMultiTierD1ResultFromArrays({
     }
   }
 
-  if (range === '1Y' || range === '3Y') {
+  if (range === '1Y' || range === '3Y' || range === 'ALL') {
     const filteredDaily = daily.filter((p) => p[0] >= Math.floor(minTs / 86400) * 86400 && p[0] <= nowSec + 3600);
     const lastDailyEnd = filteredDaily.length ? filteredDaily[filteredDaily.length - 1][0] + 86400 : minTs;
     const tailHourly = lastDailyEnd <= nowSec
@@ -618,12 +618,13 @@ function buildMultiTierD1ResultFromArrays({
 async function resolveMultiTierD1Fallback(env, assetId, minTs, nowSec, range) {
   if (!env || !env.DB || !assetId) return { points: [], source: 'd1_intraday' };
 
-  if (range === '3Y') {
-    const min3d = Math.floor(minTs / 259200) * 259200;
-    const minD = Math.floor(minTs / 86400) * 86400;
+  if (range === '3Y' || range === 'ALL') {
+    const effectiveMinTs = range === 'ALL' ? 1262304000 : minTs;
+    const min3d = Math.floor(effectiveMinTs / 259200) * 259200;
+    const minD = Math.floor(effectiveMinTs / 86400) * 86400;
     const [b3d, daily] = await Promise.all([
-      queryD1_3dHistoryRaw(env, assetId, min3d, 450),
-      queryD1DailyHistoryRaw(env, assetId, minD, 1200)
+      queryD1_3dHistoryRaw(env, assetId, min3d, range === 'ALL' ? 1500 : 450),
+      queryD1DailyHistoryRaw(env, assetId, minD, range === 'ALL' ? 3650 : 1200)
     ]);
     const lastBucketEnd = b3d.length
       ? b3d[b3d.length - 1][0] + 259200
@@ -1698,7 +1699,9 @@ export async function history(env, url, ctx = null) {
       const sparkEntry = sparksSnap?.sparks?.[id];
       const sparksAt = Number(sparksSnap?.checkedAt || sparksSnap?.updatedAt || 0);
       const sparkFreshLimit = Math.max(ttlSec, getSnapshotStaleS(env));
-      if (sparkEntry && (sparkEntry.r || '1D') === '1D' && Array.isArray(sparkEntry.p) && sparkEntry.p.length >= 2) {
+      const sparkFirstTs = Number(sparkEntry?.p?.[0]?.[0] || 0);
+      const usdtSparkMissingLeft = id === 'usdt' && sparkFirstTs > t - 86400 + 10800;
+      if (sparkEntry && (sparkEntry.r || '1D') === '1D' && Array.isArray(sparkEntry.p) && sparkEntry.p.length >= 2 && !usdtSparkMissingLeft) {
         const pricesSnap = getIsolatePricesSnapshot() || (await getPrices(env, { skipCoordinator: !useCoordinator }).catch(() => null));
         const liveItem = pricesSnap?.items?.[id] || null;
         const sparkPayload = buildHistoryPayloadFromSparkEntry({

@@ -210,18 +210,22 @@ function openConverterAssetModal(side) {
   }));
 
   openModal(side === 'from' ? 'انتخاب ارز مبدأ' : 'انتخاب ارز مقصد', `
-    <div class="asset-picker" style="border:0;padding:0;background:transparent">
+    <div class="asset-picker conv-picker-tall" style="border:0;padding:0;background:transparent">
       <input id="convPickerSearch" class="asset-picker-search" type="search" placeholder="جست‌وجوی ارز، رمزارز یا طلا…" autocomplete="off" aria-label="جست‌وجوی دارایی">
       
-      <div class="filter-row" id="convPickerFilter" style="margin-bottom:10px;justify-content:flex-start">
-        <button class="filter active" data-cp-cat="all">همه</button>
-        <button class="filter" data-cp-cat="crypto">رمزارزها</button>
-        <button class="filter" data-cp-cat="gold">طلا و سکه</button>
-        <button class="filter" data-cp-cat="currency">ارزها</button>
-        <button class="filter" data-cp-cat="domestic">ریالی و تومان</button>
+      <div class="filter-row picker-cat-row" id="convPickerFilter" style="margin-bottom:10px;justify-content:flex-start">
+        <button type="button" class="filter active" data-cp-cat="all">همه</button>
+        <button type="button" class="filter" data-cp-cat="currency">ارز</button>
+        <button type="button" class="filter" data-cp-cat="crypto">ارز دیجیتال</button>
+        <button type="button" class="filter" data-cp-cat="gold_coin">طلا و سکه</button>
+        <button type="button" class="filter" data-cp-cat="metal">فلز</button>
+        <button type="button" class="filter" data-cp-cat="energy">انرژی</button>
+        <button type="button" class="filter" data-cp-cat="index">شاخص</button>
+        <button type="button" class="filter" data-cp-cat="other">متفرقه</button>
+        <button type="button" class="filter" data-cp-cat="domestic">ریال/تومان</button>
       </div>
 
-      <div class="asset-picker-list" id="convPickerList" role="radiogroup" style="max-height:340px;gap:5px"></div>
+      <div class="asset-picker-list" id="convPickerList" role="radiogroup" style="gap:5px"></div>
     </div>
   `);
 
@@ -262,7 +266,10 @@ function openConverterAssetModal(side) {
     const words = q.split(/\s+/).filter(Boolean);
     filtered = (words.length || currentCat !== 'all')
       ? searchEntries.filter(e => {
-          const matchCat = words.length ? true : (currentCat === 'all' || e.it.cat === currentCat);
+          const ec = String(e.it.cat || '').toLowerCase();
+          const matchCat = words.length
+            ? true
+            : (currentCat === 'all' || (currentCat === 'gold_coin' ? (ec === 'gold_coin' || ec === 'gold' || ec === 'coin') : ec === currentCat));
           const matchQ = !words.length || words.every(w => e.s.includes(w));
           return matchCat && matchQ;
         }).map(e => e.it)
@@ -345,8 +352,30 @@ function calculateConversion() {
   }
 
   const valEl = $('#convValue');
+  const fromSubEl = $('#convFromSub');
+  const toSubEl = $('#convToSub');
+  const rateLineEl = $('#convRateLine');
   const isDomesticTarget = toId === 'toman' || toId === 'rial';
+  const fromShortUnit = fromId === 'toman' ? 'تومان' : (fromId === 'rial' ? 'ریال' : String(fromA.symbol || fromId).toUpperCase());
+  const toShortUnit = toId === 'toman' ? 'تومان' : (toId === 'rial' ? 'ریال' : String(targetUnit || toId).toUpperCase());
+
+  if (amtInput && !(typeof CSS !== 'undefined' && CSS.supports && CSS.supports('field-sizing', 'content'))) {
+    const sample = rawStr || amtInput.placeholder || '0';
+    const narrowCount = (sample.match(/[.,]/g) || []).length;
+    const ch = Math.max(1, sample.length - narrowCount * 0.45 + 0.25);
+    amtInput.style.width = `${ch}ch`;
+  }
+  if (fromSubEl) fromSubEl.textContent = fromShortUnit;
+  if (toSubEl) toSubEl.textContent = toShortUnit;
   if (valEl) {
     valEl.textContent = formatEnPrice(targetVal, isDomesticTarget ? 0 : undefined);
+  }
+  if (rateLineEl) {
+    if (unitRateVal > 0 && Number.isFinite(unitRateVal)) {
+      const rateFmt = formatEnPrice(unitRateVal, isDomesticTarget ? 0 : undefined);
+      rateLineEl.innerHTML = `<span dir="ltr">1 <bdi>${escapeHtml(fromShortUnit)}</bdi> = ${escapeHtml(rateFmt)} <bdi>${escapeHtml(toShortUnit)}</bdi></span>`;
+    } else {
+      rateLineEl.textContent = '—';
+    }
   }
 }

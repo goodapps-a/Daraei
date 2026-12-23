@@ -765,7 +765,7 @@ async function renderAdmin() {
         const sm = catState.summary || { assets: {} };
         const q = catState.visQuery;
         const data = catState.visCache;
-        const rows = data?.assets || [];
+        const rows = (data?.assets || []).slice().sort((a, b) => Number(Boolean(b?.isPublic)) - Number(Boolean(a?.isPublic)));
         const total = Number(data?.total) || 0;
         const pageNum = Math.floor((q.offset || 0) / (q.limit || 40)) + 1;
         const pageCount = Math.max(1, Math.ceil(total / (q.limit || 40)));

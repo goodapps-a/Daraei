@@ -11,13 +11,28 @@ import {
   createTetherWsMonitor
 } from '../../shared/providers/index.js';
 import { upsertDomesticIntradayTick } from '../../shared/history/index.js';
-import { listPublicPricedCatalogAssets } from '../../shared/catalog/service.js';
+import { listPublicPricedCatalogAssets, syncTablooCatalogAndPrices } from '../../shared/catalog/service.js';
 import { savePricesCacheToDisk, flushIntradayHistoryToDisk } from '../storage/local-store.ts';
 import { evaluateAllStoredAlerts } from '../services/alerts.ts';
 import { getPreviewCatalogEnv } from '../services/catalog-store.ts';
 import { getDomesticPrevCloses } from './history.ts';
 import { updateServerSparks, scheduleRemainingServerSparksWarmup } from './sparks.ts';
 import type { PreviewContext } from '../types.ts';
+
+let tablooSyncPromise: Promise<any> | null = null;
+function ensureTablooSyncedInPreview(catalogEnv: any, nowSec: number): Promise<any> {
+  if (tablooSyncPromise) return tablooSyncPromise;
+  tablooSyncPromise = syncTablooCatalogAndPrices(catalogEnv, {
+    force: false,
+    nowSec,
+    includeHistoryIndex: true
+  })
+    .catch(() => null)
+    .finally(() => {
+      tablooSyncPromise = null;
+    });
+  return tablooSyncPromise;
+}
 
 function ensureTetherWsMonitor(ctx: PreviewContext) {
   if (!ctx.tetherWsMonitor) {
@@ -172,9 +187,12 @@ export async function updateAllPrices(ctx: PreviewContext, _force = false) {
         };
       }
 
-      // Bake public non-crypto catalog assets directly into storefront snapshot (zero per-user DB reads)
+      // Sync due Tabloo catalog assets automatically (coalesced, 30m gated) and bake public non-crypto assets into storefront snapshot
       try {
         const catalogEnv = await getPreviewCatalogEnv(ctx);
+        try {
+          await ensureTablooSyncedInPreview(catalogEnv, now);
+        } catch {}
         const pubAssets = await listPublicPricedCatalogAssets(catalogEnv);
         for (const pa of pubAssets) {
           if (!pa || !(pa.price > 0) || pa.categoryId === 'crypto') continue;
@@ -182,7 +200,10 @@ export async function updateAllPrices(ctx: PreviewContext, _force = false) {
           if (persistedDomesticIds.has(pa.id) || (pa.id === 'usdt' && usdtResolved)) {
             if (items[pa.id]) {
               items[pa.id].cat = pa.categoryId;
-              if (pa.displayUnit) items[pa.id].displayUnit = pa.displayUnit;
+              items[pa.id].displayUnit = pa.displayUnit || '';
+              if (pa.nameFa) items[pa.id].name = pa.nameFa;
+              if (pa.symbol) items[pa.id].sym = pa.symbol;
+              if (pa.specUnitFa) items[pa.id].specUnitFa = pa.specUnitFa;
               if (pa.unitSize && pa.unitSize !== 1) items[pa.id].unitSize = pa.unitSize;
             }
             continue;
@@ -192,7 +213,8 @@ export async function updateAllPrices(ctx: PreviewContext, _force = false) {
             name: pa.nameFa,
             sym: pa.symbol,
             cat: pa.categoryId,
-            displayUnit: pa.displayUnit,
+            displayUnit: pa.displayUnit || '',
+            specUnitFa: pa.specUnitFa || '',
             unitSize: pa.unitSize,
             icon: pa.icon || undefined
           });

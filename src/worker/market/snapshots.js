@@ -842,6 +842,7 @@ export function publicPrices(p, env = null, nowOverride = null) {
       estimated: false,
       currency: i.unit || 'UNKNOWN',
       ...(i.displayUnit ? { displayUnit: i.displayUnit } : {}),
+      ...(i.specUnitFa ? { specUnitFa: i.specUnitFa } : {}),
       ...(Number.isFinite(i.unitSize) && i.unitSize !== 1 ? { unitSize: i.unitSize } : {}),
       ...(i.icon ? { icon: i.icon } : {}),
       source: i.src || i.source || null,
@@ -853,6 +854,11 @@ export function publicPrices(p, env = null, nowOverride = null) {
       ...(i.switchReason ? { switchReason: i.switchReason } : {}),
       ...(Number.isFinite(i.spreadPct) ? { spreadPct: i.spreadPct } : {}),
       ...(Number.isFinite(i.sourcesCount) ? { sourcesCount: i.sourcesCount } : {}),
+      ...(Number.isFinite(i.dayHigh) && i.dayHigh > 0 ? { dayHigh: i.dayHigh } : {}),
+      ...(Number.isFinite(i.dayLow) && i.dayLow > 0 ? { dayLow: i.dayLow } : {}),
+      ...(Number.isFinite(i.dayOpen) && i.dayOpen > 0 ? { dayOpen: i.dayOpen } : {}),
+      ...(Number.isFinite(i.prevClose) && i.prevClose > 0 ? { prevClose: i.prevClose } : {}),
+      ...(i.bubble && Number.isFinite(Number(i.bubble.value)) ? { bubble: i.bubble } : {}),
       ...(i.crypto
         ? { kind: 'crypto', name: i.name, symbol: i.sym, volume: i.vol || 0, pair: i.pair }
         : i.kind === 'domestic'

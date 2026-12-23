@@ -245,6 +245,22 @@ function getCryptoFullName(a) {
   return sym;
 }
 
+function formatShortSymbol(rawSym, id) {
+  let s = String(rawSym || id || '').trim();
+  if (!s) return '';
+  if (s.includes('/') || (s.length <= 12 && !s.includes('_'))) return s;
+  if (s.includes('_') || String(id || '').startsWith('tb_')) {
+    s = s
+      .replace(/^tb_/i, '')
+      .replace(/^(?:ENERGY|METAL|METALS|IND|INDEX|AGRI|COMMODITY|COMM|CRYPTO|FX|CURRENCY)_/i, '')
+      .replace(/_(?:IRR_FREE|IRR_NIMA|IRR_SANA|IRR_GOV|IRR|IRT|USD|EUR|GBP|SPOT|FREE)$/i, '')
+      .replace(/_/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+  return s || String(rawSym || id || '');
+}
+
 function assetTitles(a) {
   if (!a) return { title: '', sub: '', isCrypto: false };
   const isCrypto = a.cat === 'crypto';
@@ -260,9 +276,10 @@ function assetTitles(a) {
       isCrypto: true
     };
   }
+  const cleanTitle = String(a.name || a.id || '').replace(/\s*\(\s*بازار\s+آزاد\s*\)\s*/g, ' ').replace(/\s{2,}/g, ' ').trim();
   return {
-    title: a.name || a.id,
-    sub: a.symbol || a.id,
+    title: cleanTitle || a.id,
+    sub: formatShortSymbol(a.symbol, a.id),
     isCrypto: false
   };
 }
@@ -510,8 +527,16 @@ function getFlagCountryCode(symOrId) {
   let key = String(symOrId).toLowerCase().trim();
   if (!key) return null;
   if (COUNTRY_FLAGS[key]) return COUNTRY_FLAGS[key];
-  const baseKey = key.replace(/(?:_irr_free|_irr|-irr)$/i, '');
+  let baseKey = key
+    .replace(/^tb_/, '')
+    .replace(/(?:_irr_free|_irr_nima|_irr_sana|_irr_gov|_irr|-irr|_usd|_eur|_gbp|_free|_spot|_transfer|_sell|_buy)$/i, '');
   if (baseKey && COUNTRY_FLAGS[baseKey]) return COUNTRY_FLAGS[baseKey];
+  if (baseKey.startsWith('diff_')) {
+    const pairLead = baseKey.slice(5).split('_')[0];
+    if (pairLead && COUNTRY_FLAGS[pairLead]) return COUNTRY_FLAGS[pairLead];
+  }
+  const firstTok = baseKey.split('_')[0];
+  if (firstTok && COUNTRY_FLAGS[firstTok]) return COUNTRY_FLAGS[firstTok];
   if (/^[a-z]{2}$/.test(baseKey) && hasLocalFlagCode(baseKey)) return baseKey;
   return null;
 }
@@ -593,39 +618,117 @@ function euFlagSvg() {
   return `<svg width="30" height="30" viewBox="0 0 32 32" class="country-flag-img" style="border-radius:50%;display:block;flex:none" aria-label="پرچم اتحادیه اروپا"><circle cx="16" cy="16" r="16" fill="#003399"/><polygon points="16,4.9 16.38,5.97 17.52,6.01 16.62,6.7 16.94,7.79 16,7.15 15.06,7.79 15.38,6.7 14.48,6.01 15.62,5.97" fill="#ffcc00"/><polygon points="20.75,6.17 21.13,7.24 22.27,7.28 21.37,7.97 21.69,9.06 20.75,8.42 19.81,9.06 20.13,7.97 19.23,7.28 20.37,7.24" fill="#ffcc00"/><polygon points="24.23,9.65 24.61,10.72 25.75,10.76 24.85,11.45 25.17,12.54 24.23,11.9 23.29,12.54 23.61,11.45 22.71,10.76 23.85,10.72" fill="#ffcc00"/><polygon points="25.5,14.4 25.88,15.47 27.02,15.51 26.12,16.2 26.44,17.29 25.5,16.65 24.56,17.29 24.88,16.2 23.98,15.51 25.12,15.47" fill="#ffcc00"/><polygon points="24.23,19.15 24.61,20.22 25.75,20.26 24.85,20.95 25.17,22.04 24.23,21.4 23.29,22.04 23.61,20.95 22.71,20.26 23.85,20.22" fill="#ffcc00"/><polygon points="20.75,22.63 21.13,23.7 22.27,23.74 21.37,24.43 21.69,25.52 20.75,24.88 19.81,25.52 20.13,24.43 19.23,23.74 20.37,23.7" fill="#ffcc00"/><polygon points="16,23.9 16.38,24.97 17.52,25.01 16.62,25.7 16.94,26.79 16,26.15 15.06,26.79 15.38,25.7 14.48,25.01 15.62,24.97" fill="#ffcc00"/><polygon points="11.25,22.63 11.63,23.7 12.77,23.74 11.87,24.43 12.19,25.52 11.25,24.88 10.31,25.52 10.63,24.43 9.73,23.74 10.87,23.7" fill="#ffcc00"/><polygon points="7.77,19.15 8.15,20.22 9.29,20.26 8.39,20.95 8.71,22.04 7.77,21.4 6.83,22.04 7.15,20.95 6.25,20.26 7.39,20.22" fill="#ffcc00"/><polygon points="6.5,14.4 6.88,15.47 8.02,15.51 7.12,16.2 7.44,17.29 6.5,16.65 5.56,17.29 5.88,16.2 4.98,15.51 6.12,15.47" fill="#ffcc00"/><polygon points="7.77,9.65 8.15,10.72 9.29,10.76 8.39,11.45 8.71,12.54 7.77,11.9 6.83,12.54 7.15,11.45 6.25,10.76 7.39,10.72" fill="#ffcc00"/><polygon points="11.25,6.17 11.63,7.24 12.77,7.28 11.87,7.97 12.19,9.06 11.25,8.42 10.31,9.06 10.63,7.97 9.73,7.28 10.87,7.24" fill="#ffcc00"/></svg>`;
 }
 
+function categoryIconSvg(kind, id = '') {
+  const s = `${id}`.toLowerCase();
+  if (kind === 'energy') {
+    const isGas = s.includes('gas') || s.includes('lng');
+    const bg = isGas ? '#0284C7' : '#EA580C';
+    const path = isGas
+      ? '<path d="M12 3.5c2.2 3.4 5 5.7 5 9.2a5 5 0 1 1-10 0c0-2.1 1.1-3.9 2.2-5.4.1 1.3.8 2.1 1.5 2.4-.2-2 .3-4.2 1.3-6.2Z" fill="#fff"/>'
+      : '<path d="M12 3.6C9.5 7.4 6.5 10.6 6.5 14.3a5.5 5.5 0 0 0 11 0c0-3.7-3-6.9-5.5-10.7Z" fill="#fff"/><path d="M10.2 15.2a2.2 2.2 0 0 0 2.1 2.2" stroke="#EA580C" stroke-width="1.4" stroke-linecap="round"/>';
+    return `<span class="asset-icon asset-icon-badge" style="background:${bg};color:#fff"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">${path}</svg></span>`;
+  }
+  if (kind === 'index') {
+    return `<span class="asset-icon asset-icon-badge" style="background:#1E2329;color:#FCD535;border:1px solid rgba(240,185,11,0.35)"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 17 9 11 13 15 21 7"/><polyline points="15 7 21 7 21 13"/></svg></span>`;
+  }
+  if (kind === 'metal') {
+    let label = 'Me';
+    let cTop = '#CBD5E1', cMid = '#64748B', cBot = '#334155', edge = '#E2E8F0', txt = '#FFFFFF';
+    if (s.includes('copper') || s === 'cu') { label = 'Cu'; cTop = '#F59E0B'; cMid = '#B45309'; cBot = '#78350F'; edge = '#FDE68A'; }
+    else if (s.includes('alumin') || s === 'al') { label = 'Al'; cTop = '#E2E8F0'; cMid = '#94A3B8'; cBot = '#475569'; edge = '#F8FAFC'; txt = '#0F172A'; }
+    else if (s.includes('iron') || s.includes('steel')) { label = s.includes('steel') ? 'ST' : 'Fe'; cTop = '#94A3B8'; cMid = '#475569'; cBot = '#1E293B'; edge = '#CBD5E1'; }
+    else if (s.includes('nickel') || s === 'ni') { label = 'Ni'; cTop = '#A3E635'; cMid = '#4D7C0F'; cBot = '#365314'; edge = '#ECFCCB'; txt = '#0F172A'; }
+    else if (s.includes('zinc') || s === 'zn') { label = 'Zn'; cTop = '#93C5FD'; cMid = '#2563EB'; cBot = '#1E3A8A'; edge = '#DBEAFE'; }
+    else if (s.includes('lead') || s === 'pb') { label = 'Pb'; cTop = '#9CA3AF'; cMid = '#4B5563'; cBot = '#1F2937'; edge = '#E5E7EB'; }
+    else if (s.includes('platinum') || s === 'xpt') { label = 'Pt'; cTop = '#F1F5F9'; cMid = '#94A3B8'; cBot = '#334155'; edge = '#FFFFFF'; txt = '#0F172A'; }
+    else if (s.includes('pallad') || s === 'xpd') { label = 'Pd'; cTop = '#E2E8F0'; cMid = '#64748B'; cBot = '#1E293B'; edge = '#F8FAFC'; }
+    else if (s.includes('silver') || s === 'xag') { label = 'Ag'; cTop = '#F8FAFC'; cMid = '#94A3B8'; cBot = '#475569'; edge = '#FFFFFF'; txt = '#0F172A'; }
+    else if (/(^|[_\s-])tin($|[_\s-])/.test(s) || s === 'sn') { label = 'Sn'; cTop = '#D4D4D8'; cMid = '#71717A'; cBot = '#3F3F46'; edge = '#F4F4F5'; txt = '#18181B'; }
+    const uid = 'mt_' + label.toLowerCase() + '_' + Math.random().toString(36).slice(2, 6);
+    return `<span class="asset-icon asset-icon-metal"><div class="asset-metal-wrap"><svg width="34" height="34" viewBox="0 0 36 36" fill="none" style="display:block" aria-hidden="true">
+      <defs>
+        <linearGradient id="${uid}_bg" x1="4" y1="2" x2="32" y2="34" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stop-color="${cTop}"/>
+          <stop offset="52%" stop-color="${cMid}"/>
+          <stop offset="100%" stop-color="${cBot}"/>
+        </linearGradient>
+        <linearGradient id="${uid}_sh" x1="6" y1="4" x2="26" y2="20" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.52"/>
+          <stop offset="55%" stop-color="#FFFFFF" stop-opacity="0.06"/>
+          <stop offset="100%" stop-color="#000000" stop-opacity="0.18"/>
+        </linearGradient>
+      </defs>
+      <polygon points="18,2.5 31.5,10.2 31.5,25.8 18,33.5 4.5,25.8 4.5,10.2" fill="url(#${uid}_bg)" stroke="${edge}" stroke-opacity="0.65" stroke-width="1.15"/>
+      <polygon points="18,5.2 29,11.5 29,24.5 18,30.8 7,24.5 7,11.5" fill="url(#${uid}_sh)" stroke="rgba(255,255,255,0.28)" stroke-width="0.7"/>
+      <path d="M7.5 11.8 L18 17.4 L28.5 11.8" stroke="rgba(255,255,255,0.32)" stroke-width="0.8"/>
+      <text x="18" y="21.5" font-family="'Vazirmatn', system-ui, sans-serif" font-size="10.2" font-weight="900" fill="${txt}" text-anchor="middle" letter-spacing="0.2">${escapeHtml(label)}</text>
+    </svg></div></span>`;
+  }
+  // Commodity / other tailored icons
+  if (s.includes('coffee') || s.includes('cocoa') || s.includes('tea')) {
+    const bg = s.includes('tea') ? '#15803D' : '#78350F';
+    return `<span class="asset-icon asset-icon-badge" style="background:${bg};color:#FEF3C7"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 8h1a4 4 0 1 1 0 8h-1"/><path d="M3 8h14v9a4 4 0 0 1-4 4H7a4 4 0 0 1-4-4Z"/><line x1="6" y1="2" x2="6" y2="4"/><line x1="10" y1="2" x2="10" y2="4"/><line x1="14" y1="2" x2="14" y2="4"/></svg></span>`;
+  }
+  if (s.includes('wheat') || s.includes('corn') || s.includes('rice') || s.includes('oat') || s.includes('barley') || s.includes('soy')) {
+    return `<span class="asset-icon asset-icon-badge" style="background:#CA8A04;color:#FFFBEB"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22V8"/><path d="M12 12c-3 0-5-2-5-5 3 0 5 2 5 5Z"/><path d="M12 12c3 0 5-2 5-5-3 0-5 2-5 5Z"/><path d="M12 17c-3 0-5-2-5-5 3 0 5 2 5 5Z"/><path d="M12 17c3 0 5-2 5-5-3 0-5 2-5 5Z"/></svg></span>`;
+  }
+  if (s.includes('sugar') || s.includes('orange') || s.includes('cotton') || s.includes('lumber') || s.includes('cattle')) {
+    const bg = s.includes('orange') ? '#EA580C' : s.includes('cattle') ? '#9A3412' : s.includes('lumber') ? '#92400E' : '#0E7490';
+    return `<span class="asset-icon asset-icon-badge" style="background:${bg};color:#fff"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m7.5 4.27 9 5.15"/><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/></svg></span>`;
+  }
+  return `<span class="asset-icon asset-icon-badge" style="background:#334155;color:#FCD535"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg></span>`;
+}
+
 function assetIcon(a, opts = {}) {
   if (!a) return `<span class="asset-icon">?</span>`;
   const id = String(a.id || '').toLowerCase().trim();
   const sym = String(a.symbol || '').toLowerCase().trim();
+  const cat = String(a.cat || '').toLowerCase().trim();
   const loading = opts && opts.loading === 'eager' ? 'eager' : 'lazy';
 
   // 1. Gold Bars & Gold Coins
-  if (a.cat === 'gold' || a.cat === 'gold_coin' || id.includes('gold') || id.includes('coin') || id === 'gram' || id.includes('silver') || id === 'bahar' || id === 'quarter' || id === 'quartercoin' || id === 'rob' || id === 'mesghal') {
-    if (id === 'coin' || id === 'bahar') {
+  if (cat === 'gold' || cat === 'gold_coin' || id.includes('gold') || id.includes('coin') || id === 'gram' || id === 'bahar' || id === 'quarter' || id === 'quartercoin' || id === 'rob' || id === 'mesghal') {
+    if (id === 'coin' || id === 'bahar' || id.includes('emami') || id.includes('azadi') || id.includes('bahar')) {
       return `<span class="asset-icon asset-icon-metal"><div class="asset-metal-wrap">${goldCoinSvg()}</div></span>`;
     }
-    if (id === 'halfcoin') {
+    if (id === 'halfcoin' || id.includes('half')) {
       return `<span class="asset-icon asset-icon-metal"><div class="asset-metal-wrap">${goldCoinSvg('½')}</div></span>`;
     }
-    if (id === 'quartercoin' || id === 'quarter' || id === 'rob') {
+    if (id === 'quartercoin' || id === 'quarter' || id === 'rob' || id.includes('quarter')) {
       return `<span class="asset-icon asset-icon-metal"><div class="asset-metal-wrap">${goldCoinSvg('¼')}</div></span>`;
     }
-    if (id === 'gramcoin') {
+    if (id === 'gramcoin' || id.includes('grami')) {
       return `<span class="asset-icon asset-icon-metal"><div class="asset-metal-wrap">${goldCoinSvg('1g')}</div></span>`;
     }
-    if (id === 'silver999' || id.includes('silver')) {
-      return `<span class="asset-icon asset-icon-metal"><div class="asset-metal-wrap">${goldBarSvg('999', true)}</div></span>`;
-    }
-    if (id === 'gold18') {
+    if (id === 'gold18' || id.includes('18k')) {
       return `<span class="asset-icon asset-icon-metal"><div class="asset-metal-wrap">${goldBarSvg('18K')}</div></span>`;
     }
-    if (id === 'gold24') {
+    if (id === 'gold24' || id.includes('24k')) {
       return `<span class="asset-icon asset-icon-metal"><div class="asset-metal-wrap">${goldBarSvg('24K')}</div></span>`;
+    }
+    if (id.includes('melted') || id.includes('17')) {
+      return `<span class="asset-icon asset-icon-metal"><div class="asset-metal-wrap">${goldBarSvg('آب')}</div></span>`;
     }
     return `<span class="asset-icon asset-icon-metal"><div class="asset-metal-wrap">${goldBarSvg(id === 'mesghal' ? 'مثقال' : 'طلا')}</div></span>`;
   }
 
-  // 2. Circular country flags for fiat currencies (resolved strictly from local public/logos/flags/*.svg)
+  // 2. Industrial & precious metals (silver, copper, aluminium, steel, nickel, etc.)
+  if (cat === 'metal' || id === 'silver999' || id.includes('silver')) {
+    if (id === 'silver999' || id.includes('silver')) {
+      return `<span class="asset-icon asset-icon-metal"><div class="asset-metal-wrap">${goldBarSvg('999', true)}</div></span>`;
+    }
+    return categoryIconSvg('metal', id || sym);
+  }
+
+  // 3. Energy & Indices
+  if (cat === 'energy' || id.includes('oil') || id.includes('brent') || id.includes('wti')) {
+    return categoryIconSvg('energy', id || sym);
+  }
+  if (cat === 'index') {
+    return categoryIconSvg('index', id || sym);
+  }
+
+  // 4. Circular country flags for fiat currencies (resolved strictly from local public/logos/flags/*.svg)
   if (id !== 'usdt') {
     const flagCode = getFlagCountryCode(id) || getFlagCountryCode(sym);
     const flagUrl = safeImgUrl(getCountryFlag(id) || getCountryFlag(sym));
@@ -633,13 +736,13 @@ function assetIcon(a, opts = {}) {
       const fb = escapeHtml(a.icon || a.symbol || a.id);
       return `<span class="asset-icon asset-icon-flag"><img src="${escapeHtml(flagUrl)}" alt="${escapeHtml(a.name || a.symbol || a.id)}" width="30" height="30" class="country-flag-img" referrerpolicy="no-referrer" loading="${loading}" decoding="async" data-flag="${escapeHtml(flagCode || '')}" data-fb="${fb}"></span>`;
     }
-    if (a.cat === 'currency' || a.cat === 'domestic') {
+    if (cat === 'currency' || cat === 'domestic') {
       return cryptoCoinBadge(a.symbol || sym || a.id, a.name, id);
     }
   }
 
-  // 3. Cryptocurrencies official logos resolved by unique asset ID (including Tether USDT)
-  if (a.cat === 'crypto' || id === 'usdt') {
+  // 5. Cryptocurrencies official logos resolved by unique asset ID (including Tether USDT)
+  if (cat === 'crypto' || id === 'usdt') {
     const iconUrl = safeImgUrl(getCryptoIcon(a));
     const badgeText = (a.symbol || sym || a.name || '?').slice(0, 3).toUpperCase();
     const [c1, c2] = getBadgeColors(badgeText);
@@ -648,6 +751,11 @@ function assetIcon(a, opts = {}) {
     }
   }
 
-  // 4. Default badge for any other item
+  // 6. Commodities & other non-crypto assets
+  if (cat === 'other' || id.startsWith('tb_')) {
+    return categoryIconSvg('other', id || sym);
+  }
+
+  // 7. Default badge for any other item
   return cryptoCoinBadge(a.symbol || sym || a.id, a.name, id);
 }

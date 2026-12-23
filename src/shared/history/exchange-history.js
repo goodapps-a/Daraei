@@ -12,7 +12,7 @@ export function formatExchangePair(exchangeName, base, liveItem = null) {
 }
 
 export function resolveExchangeHistoryOrder(range, liveSrc = null) {
-  if (range === '1Y' || range === '3Y') {
+  if (range === '1Y' || range === '3Y' || range === 'ALL') {
     return [...new Set([liveSrc && liveSrc !== 'okx' ? liveSrc : null, 'binance', 'kucoin', 'gate', 'okx'].filter(Boolean))];
   }
   return [...new Set([liveSrc || null, 'binance', 'kucoin', 'okx', 'gate'].filter(Boolean))];

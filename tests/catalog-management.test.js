@@ -13,8 +13,19 @@ import {
   readSafeJsonPath,
   formatApiSourceForAdmin,
   buildTablooMergedCatalog,
-  makeTablooInternalId
+  makeTablooInternalId,
+  isTablooBubbleSymbol,
+  resolveCanonicalAssetNames
 } from '../src/shared/catalog/index.js';
+import {
+  ASSET_UNIT_NOTES,
+  getAssetUnitSpec,
+  resolveCanonicalCurrency,
+  applyCanonicalPriceScale,
+  applyCanonicalOhlcScale
+} from '../src/shared/catalog/names.js';
+import { mergeUnifiedDailyHistory } from '../src/shared/history/series.js';
+import { preservePricePrecision } from '../src/shared/market/index.js';
 import {
   TABLOO_SYNC_INTERVAL_SEC,
   isTablooSyncDue,
@@ -43,6 +54,7 @@ import {
   testApiSourceConnection,
   listCategoriesWithCounts,
   listCatalogAssets,
+  updateCatalogAsset,
   upsertAssetMapping,
   removeAssetMapping,
   syncTablooCatalogAndPrices,
@@ -50,6 +62,8 @@ import {
   pauseTablooImport,
   getActiveSourceHistoryDaily
 } from '../src/worker/services/catalog.js';
+import { handleAdminCatalogRoute } from '../src/worker/routes/admin-catalog.js';
+import { HttpError as WorkerHttpError } from '../src/worker/http.js';
 
 function createTestEnv(extraEnv = {}) {
   const sqlite = new DatabaseSync(':memory:');
@@ -605,3 +619,252 @@ describe('Resumable Import, Dedup & D1 Write Budget', () => {
     sqlite.close();
   });
 });
+
+describe('Tabloo Bubble Exclusion, Bulk Activation, Naming & Mapping Hardening', () => {
+  it('excludes real coin bubbles while keeping GOLD_17 (ex-bubble) and real coins', () => {
+    assert.equal(isTablooBubbleSymbol({ symbol: 'COIN_EMAMI_BUBBLE_IRR', name_fa: 'حباب سکه امامی' }), true);
+    assert.equal(isTablooBubbleSymbol({ symbol: 'COIN_BAHAR_BUBBLE_IRR', name_fa: 'حباب سکه بهار آزادی' }), true);
+    assert.equal(isTablooBubbleSymbol({ symbol: 'GOLD_17', name_fa: 'مثقال / بدون حباب', name_en: 'Mesghal / Global Gold' }), false);
+    assert.equal(isTablooBubbleSymbol({ symbol: 'COIN_EMAMI_IRR', name_fa: 'سکه امامی', name_en: 'Emami gold coin' }), false);
+  });
+
+  it('auto-activates eligible non-crypto Tabloo history assets, skips bubbles/cryptos/usdt, keeps unpriced honestly no_price, and upgrades bad names without overwriting admin edits', async () => {
+    const { env, sqlite } = createTestEnv();
+    await ensureCatalogSeeded(env, { syncLegacyFeeds: false });
+
+    // Pre-insert a bad technical name and a customized name using real tb_ Tabloo IDs
+    const now = Math.floor(Date.now() / 1000);
+    const tinId = makeTablooInternalId('BASE_GLOBAL_TIN');
+    const cornId = makeTablooInternalId('COMMODITY_CORN');
+    sqlite.prepare(`
+      INSERT OR REPLACE INTO assets (id, external_id, symbol, name_fa, name_en, category_id, source_category, base_currency, unit, unit_size, price_status, history_status, is_active, is_public, icon, needs_review, primary_source_id, meta_json, created_at, updated_at)
+      VALUES (?, 'BASE_GLOBAL_TIN', 'BASE_GLOBAL_TIN', 'base_global_tin', '', 'metal', 'commodity', 'USD', 'ton', 1, 'no_price', 'active', 0, 0, 'cat:metal', 0, 'f_tabloo', '{}', ?, ?)
+    `).run(tinId, now, now);
+
+    // Custom admin edit on COMMODITY_CORN
+    sqlite.prepare(`
+      INSERT OR REPLACE INTO assets (id, external_id, symbol, name_fa, name_en, category_id, source_category, base_currency, unit, unit_size, price_status, history_status, is_active, is_public, icon, needs_review, primary_source_id, meta_json, created_at, updated_at)
+      VALUES (?, 'COMMODITY_CORN', 'COMMODITY_CORN', 'ذرت سفارشی مدیر', 'Admin Corn', 'other', 'commodity', 'USD', 'unit', 1, 'no_price', 'active', 1, 1, 'cat:other', 0, 'f_tabloo', '{"nameFaCustomized":true,"nameEnCustomized":true}', ?, ?)
+    `).run(cornId, now, now);
+
+    const mockFetch = async (url) => {
+      if (url.endsWith('/symbols.json')) {
+        return {
+          published_at: '2026-12-23T12:00:00Z',
+          data: [
+            { symbol: 'OIL', category: 'energy', currency: 'USD', name_fa: null, name_en: null },
+            { symbol: 'GOLD_17', category: 'gold', currency: 'IRT', name_fa: 'مثقال / بدون حباب', name_en: 'Mesghal / Global Gold' },
+            { symbol: 'COIN_EMAMI_BUBBLE_IRR', category: 'coin', currency: 'IRT', name_fa: 'حباب سکه امامی', name_en: 'Emami coin bubble' },
+            { symbol: 'COMMODITY_SOYBEAN_OIL', category: 'energy', currency: 'USD', name_fa: 'روغن سویا', name_en: 'US Soybean Oil' },
+            { symbol: 'BASE_GLOBAL_TIN', category: 'commodity', currency: 'USD', name_fa: 'base_global_tin', name_en: 'Tin' },
+            { symbol: 'COMMODITY_CORN', category: 'commodity', currency: 'USD', name_fa: 'ذرت', name_en: 'Corn' },
+            { symbol: 'DIFF_EUR_USD', category: 'index', currency: 'POINTS', name_fa: 'EUR/USD', name_en: null },
+            { symbol: 'BTC_IRR', category: 'other', currency: 'IRT', name_fa: 'بیت کوین', name_en: 'Bitcoin' },
+            { symbol: 'USDT_IRR', category: 'currency', currency: 'IRT', name_fa: 'تتر', name_en: 'Tether' }
+          ]
+        };
+      }
+      if (url.endsWith('/latest-toman.json')) {
+        return {
+          published_at: '2026-12-23T12:00:00Z',
+          data: [
+            // OIL intentionally has NO live price to test honest no_price activation
+            { symbol: 'GOLD_17', category: 'gold', currency: 'IRT', price: 24500000, updated_at: '2026-12-23T12:00:00Z' },
+            { symbol: 'COMMODITY_SOYBEAN_OIL', category: 'energy', currency: 'USD', price: 48.5, updated_at: '2026-12-23T12:00:00Z' },
+            { symbol: 'COIN_EMAMI_BUBBLE_IRR', category: 'coin', currency: 'IRT', price: 9500000, updated_at: '2026-12-23T12:00:00Z' }
+          ]
+        };
+      }
+      if (url.endsWith('/history/index.json')) {
+        return {
+          data: [
+            { symbol: 'OIL', records: 4426 },
+            { symbol: 'GOLD_17', records: 2557 },
+            { symbol: 'COIN_EMAMI_BUBBLE_IRR', records: 2074 },
+            { symbol: 'COMMODITY_SOYBEAN_OIL', records: 4051 },
+            { symbol: 'BASE_GLOBAL_TIN', records: 3953 },
+            { symbol: 'COMMODITY_CORN', records: 4050 },
+            { symbol: 'DIFF_EUR_USD', records: 5126 },
+            { symbol: 'BTC_IRR', records: 1200 },
+            { symbol: 'USDT_IRR', records: 1200 }
+          ]
+        };
+      }
+      throw new Error('Unexpected URL ' + url);
+    };
+
+    const r1 = await syncTablooCatalogAndPrices(env, { force: true, fetchJson: mockFetch, nowSec: now + 10 });
+    assert.equal(r1.ok, true);
+
+    // Bubble excluded, crypto & usdt excluded, GOLD_17 kept
+    assert.equal(sqlite.prepare("SELECT id FROM assets WHERE external_id = 'COIN_EMAMI_BUBBLE_IRR'").get(), undefined);
+    assert.equal(sqlite.prepare("SELECT id FROM assets WHERE external_id = 'BTC_IRR'").get(), undefined);
+
+    const gold17 = sqlite.prepare("SELECT * FROM assets WHERE external_id = 'GOLD_17'").get();
+    assert.equal(gold17.is_active, 1);
+    assert.equal(gold17.is_public, 1);
+    assert.equal(gold17.category_id, 'gold_coin');
+
+    const oil = sqlite.prepare("SELECT * FROM assets WHERE external_id = 'OIL'").get();
+    assert.equal(oil.is_active, 1);
+    assert.equal(oil.is_public, 1);
+    assert.equal(oil.price_status, 'no_price');
+    assert.equal(oil.last_price, null);
+    assert.equal(oil.name_fa, 'نفت خام');
+    assert.equal(oil.name_en, 'Crude Oil');
+
+    const soyOil = sqlite.prepare("SELECT * FROM assets WHERE external_id = 'COMMODITY_SOYBEAN_OIL'").get();
+    assert.equal(soyOil.category_id, 'other');
+
+    const tin = sqlite.prepare('SELECT * FROM assets WHERE id = ?').get(tinId);
+    assert.equal(tin.name_fa, 'قلع');
+    assert.equal(tin.name_en, 'Tin');
+    assert.equal(tin.is_active, 1);
+    assert.equal(tin.is_public, 1);
+
+    const corn = sqlite.prepare('SELECT * FROM assets WHERE id = ?').get(cornId);
+    assert.equal(corn.name_fa, 'ذرت سفارشی مدیر');
+    assert.equal(corn.name_en, 'Admin Corn');
+
+    const eurUsd = sqlite.prepare("SELECT * FROM assets WHERE external_id = 'DIFF_EUR_USD'").get();
+    assert.equal(eurUsd.name_fa, 'یورو به دلار');
+    assert.equal(eurUsd.name_en, 'Euro / US Dollar');
+
+    // Admin hides OIL -> re-sync preserves hidden flag and existing mapping
+    await updateCatalogAsset(env, oil.id, { isPublic: false });
+    await syncTablooCatalogAndPrices(env, { force: true, fetchJson: mockFetch, nowSec: now + 2000 });
+    assert.equal(sqlite.prepare('SELECT is_public FROM assets WHERE id = ?').get(oil.id).is_public, 0);
+
+    // Checked-first sort: public assets always precede hidden assets
+    const listed = await listCatalogAssets(env, { limit: 50 });
+    let seenHidden = false;
+    for (const a of listed.assets) {
+      if (!a.isPublic) seenHidden = true;
+      else assert.equal(seenHidden, false, `Public asset ${a.id} appeared after hidden asset`);
+    }
+
+    // Domestic seed has real English names rather than duplicating code
+    const usd = sqlite.prepare("SELECT name_en FROM assets WHERE id = 'usd'").get();
+    assert.equal(usd.name_en, 'US Dollar');
+
+    // Canonical fallback check
+    assert.deepEqual(
+      resolveCanonicalAssetNames({ externalSymbol: 'COMMODITY_LONDON_WHEAT', rawNameFa: 'گندم', rawNameEn: 'London Wheat' }),
+      { nameFa: 'گندم لندن', nameEn: 'London Wheat', symbol: 'WHEAT-LDN' }
+    );
+
+    sqlite.close();
+  });
+
+  it('converts catalog validation errors to Worker HttpError (400/404, never 500) and keeps upsertAssetMapping atomic', async () => {
+    const { env, sqlite } = createTestEnv();
+    await ensureCatalogSeeded(env, { syncLegacyFeeds: false });
+
+    const callPost = (assetId, body) =>
+      handleAdminCatalogRoute(
+        new Request(`https://malet.test/api/admin/catalog/assets/${assetId}/mappings`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(body)
+        }),
+        env,
+        new URL(`https://malet.test/api/admin/catalog/assets/${assetId}/mappings`),
+        {}
+      );
+
+    await assert.rejects(
+      () => callPost('usd', { apiSourceId: '' }),
+      (err) => err instanceof WorkerHttpError && err.status === 400
+    );
+    await assert.rejects(
+      () => callPost('missing_asset_xyz', { apiSourceId: 'f_nerkhara' }),
+      (err) => err instanceof WorkerHttpError && err.status === 404
+    );
+    await assert.rejects(
+      () => callPost('usdt', { apiSourceId: 'f_tabloo' }),
+      (err) => err instanceof WorkerHttpError && err.status === 400
+    );
+
+    // Atomic rollback if batch fails mid-primary-switch
+    const before = sqlite.prepare("SELECT primary_source_id FROM assets WHERE id = 'usd'").get();
+    const brokenEnv = {
+      ...env,
+      DB: {
+        ...env.DB,
+        async batch() {
+          throw new Error('SIMULATED_D1_BATCH_FAILURE');
+        }
+      }
+    };
+    await assert.rejects(
+      () => upsertAssetMapping(brokenEnv, 'usd', { apiSourceId: 'f_bonbast', externalSymbol: 'usd', isPrimary: true }),
+      /SIMULATED_D1_BATCH_FAILURE/
+    );
+    const after = sqlite.prepare("SELECT primary_source_id FROM assets WHERE id = 'usd'").get();
+    assert.equal(after.primary_source_id, before.primary_source_id);
+
+    sqlite.close();
+  });
+
+  it('applies exact canonical unit/currency metadata and identical live vs history scaling for all 16 Tabloo commodities and JPY_IRR_FREE', () => {
+    const expected = [
+      // 11 US¢ futures -> / 100, USD, verified
+      { sym: 'COMMODITY_US_COFFEE_C', cur: 'USD', unit: 'lb', factor: 0.01, status: 'verified', raw: 305.6 },
+      { sym: 'COMMODITY_US_SUGAR_NO11', cur: 'USD', unit: 'lb', factor: 0.01, status: 'verified', raw: 20.85 },
+      { sym: 'COMMODITY_CORN', cur: 'USD', unit: 'bushel', factor: 0.01, status: 'verified', raw: 474.25 },
+      { sym: 'COMMODITY_US_WHEAT', cur: 'USD', unit: 'bushel', factor: 0.01, status: 'verified', raw: 660.5 },
+      { sym: 'COMMODITY_SOYBEANS', cur: 'USD', unit: 'bushel', factor: 0.01, status: 'verified', raw: 1261.25 },
+      { sym: 'COMMODITY_COTTON', cur: 'USD', unit: 'lb', factor: 0.01, status: 'verified', raw: 80 },
+      { sym: 'COMMODITY_OATS', cur: 'USD', unit: 'bushel', factor: 0.01, status: 'verified', raw: 397.75 },
+      { sym: 'COMMODITY_ORANGE_JUICE', cur: 'USD', unit: 'lb', factor: 0.01, status: 'verified', raw: 141.4 },
+      { sym: 'COMMODITY_SOYBEAN_OIL', cur: 'USD', unit: 'lb', factor: 0.01, status: 'verified', raw: 67.1 },
+      { sym: 'COMMODITY_LIVE_CATTLE', cur: 'USD', unit: 'lb', factor: 0.01, status: 'verified', raw: 227.55 },
+      { sym: 'COMMODITY_FEED_CATTLE', cur: 'USD', unit: 'lb', factor: 0.01, status: 'verified', raw: 343.625 },
+      // 4 confirmed non-USD -> factor 1, unscaled, verified
+      { sym: 'COMMODITY_BARLEY', cur: 'INR', unit: 'metric_ton', factor: 1, status: 'verified', raw: 3252 },
+      { sym: 'COMMODITY_TEA', cur: 'INR', unit: 'kg', factor: 1, status: 'verified', raw: 202.02 },
+      { sym: 'BASE_GLOBAL_IRON_ORE', cur: 'CNY', unit: 'metric_ton', factor: 1, status: 'verified', raw: 672.5 },
+      { sym: 'COMMODITY_LONDON_COCOA', cur: 'GBP', unit: 'metric_ton', factor: 1, status: 'verified', raw: 4389.5 },
+      // 1 provisional -> GBP, factor 1, unscaled, provisional
+      { sym: 'COMMODITY_LONDON_WHEAT', cur: 'GBP', unit: 'unverified', factor: 1, status: 'provisional', raw: 204.4 },
+      // JPY_IRR_FREE stays / 100
+      { sym: 'JPY_IRR_FREE', cur: 'IRT', unit: '1_jpy', factor: 0.01, status: 'verified', raw: 172320 }
+    ];
+
+    for (const item of expected) {
+      assert.ok(ASSET_UNIT_NOTES[item.sym], `Missing ASSET_UNIT_NOTES entry for ${item.sym}`);
+      const id = `tb_${item.sym.toLowerCase()}`;
+      const spec = getAssetUnitSpec({ id, externalSymbol: item.sym, rawCurrency: 'USD' });
+      assert.equal(spec.pricingCurrency, item.cur, `${item.sym} pricingCurrency`);
+      assert.equal(spec.baseUnit, item.unit, `${item.sym} baseUnit`);
+      assert.equal(spec.conversionFactor, item.factor, `${item.sym} conversionFactor`);
+      assert.equal(spec.verificationStatus, item.status, `${item.sym} verificationStatus`);
+      assert.equal(resolveCanonicalCurrency({ id, externalSymbol: item.sym, rawCurrency: 'USD' }), item.cur, `${item.sym} resolveCanonicalCurrency`);
+
+      const liveScaled = applyCanonicalPriceScale(item.raw, { id, externalSymbol: item.sym });
+      const expectedScaled = Number((item.raw * item.factor).toPrecision(12));
+      assert.equal(liveScaled, expectedScaled, `${item.sym} live price scale`);
+
+      const rawOhlc = {
+        open_price: item.raw,
+        high_price: item.raw * 1.02,
+        low_price: item.raw * 0.98,
+        close_price: item.raw
+      };
+      const ohlcScaled = applyCanonicalOhlcScale(rawOhlc, { id, externalSymbol: item.sym });
+      assert.equal(ohlcScaled.close_price, liveScaled, `${item.sym} OHLC close matches live price`);
+      assert.equal(ohlcScaled.open_price, liveScaled, `${item.sym} OHLC open matches live price`);
+      // Raw object must remain unmutated
+      assert.equal(rawOhlc.close_price, item.raw, `${item.sym} raw OHLC unmutated`);
+
+      const merged = mergeUnifiedDailyHistory({
+        assetId: id,
+        sourceDailyRows: [{ day_ts: 1700000000, close_price: item.raw, currency: 'USD', source: 'tabloo' }],
+        expectedCurrency: 'USD'
+      });
+      assert.equal(merged.length, 1);
+      assert.equal(merged[0][1], preservePricePrecision(liveScaled), `${item.sym} merged history matches precision-normalized live scaled price`);
+    }
+  });
+});
+

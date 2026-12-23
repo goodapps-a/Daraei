@@ -936,7 +936,7 @@ test('client-modules: missing left history draws flat dashed line, Arabic/Persia
   assert.ok(engineSrc.includes('if (missingInfo.hasMissingLeft && rawX < minX - 4)'), 'Scrubbing into missing left zone must hide tooltip and crosshair');
 });
 
-test('client-modules: Maallet rebrand, Dashboard header title, PWA manifest name, and LTR letter-by-letter splash', () => {
+test('client-modules: Malet rebrand, Dashboard header title, PWA manifest name, and LTR letter-by-letter splash', () => {
   const htmlSrc = fs.readFileSync(path.join(ROOT_DIR, 'src/index.html'), 'utf8');
   const splashSrc = fs.readFileSync(path.join(ROOT_DIR, 'src/client/splash/coin-splash.js'), 'utf8');
   const publicSplashSrc = fs.readFileSync(path.join(ROOT_DIR, 'public/coin-splash.js'), 'utf8');
@@ -946,14 +946,14 @@ test('client-modules: Maallet rebrand, Dashboard header title, PWA manifest name
   const darkCss = fs.readFileSync(path.join(ROOT_DIR, 'src/client/styles/theme-dark.css'), 'utf8');
   const navModalsSrc = fs.readFileSync(path.join(ROOT_DIR, 'src/client/ui/navigation-modals.js'), 'utf8');
 
-  assert.ok(htmlSrc.includes('<title>مالت | Maallet</title>'));
-  assert.ok(htmlSrc.includes('name="apple-mobile-web-app-title" content="Maallet"'));
-  assert.ok(htmlSrc.includes('<span class="brand-title">maallet</span>'));
-  assert.ok(htmlSrc.includes("text: 'Maallet'"));
-  assert.equal(webManifest.name, 'Maallet');
-  assert.equal(webManifest.short_name, 'Maallet');
+  assert.ok(htmlSrc.includes('<title>مالِت | Malet</title>'));
+  assert.ok(htmlSrc.includes('name="apple-mobile-web-app-title" content="Malet"'));
+  assert.ok(htmlSrc.includes('<span class="brand-title">مالِت</span>'));
+  assert.ok(htmlSrc.includes("text: 'Malet'"));
+  assert.equal(webManifest.name, 'Malet');
+  assert.equal(webManifest.short_name, 'Malet');
   assert.equal(splashSrc, publicSplashSrc, 'src/client/splash/coin-splash.js and public/coin-splash.js must match byte-for-byte');
-  assert.ok(splashSrc.includes("direction:'+(isChar?'ltr':'rtl')"), 'Splash wordmark must render LTR for English maallet');
+  assert.ok(splashSrc.includes("direction:'+(isChar?'ltr':'rtl')"), 'Splash wordmark must render LTR for English malet');
   assert.ok(splashSrc.includes("Array.from(rawText)"), 'Splash wordmark must animate letter-by-letter');
   assert.ok(navModalsSrc.includes('class="btn btn-lime detail-buy-btn" id="detailBuy"') || navModalsSrc.includes('id="detailBuy"'));
   assert.ok(navModalsSrc.includes('aria-label="ثبت هشدار قیمت"'));

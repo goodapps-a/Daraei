@@ -320,6 +320,7 @@ export async function queryD1DailyHistoryRaw(env, id, sinceTs, limit = 1500, exp
   if (!sourceRows.length) return legacyRows;
   if (!legacyRows.length) {
     return mergeUnifiedDailyHistory({
+      assetId: id,
       legacyDailyRows: [],
       sourceDailyRows: sourceRows,
       expectedCurrency,
@@ -327,6 +328,7 @@ export async function queryD1DailyHistoryRaw(env, id, sinceTs, limit = 1500, exp
     }).slice(-cap);
   }
   return mergeUnifiedDailyHistory({
+    assetId: id,
     legacyDailyRows: legacyRows,
     sourceDailyRows: sourceRows,
     expectedCurrency,

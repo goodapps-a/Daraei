@@ -6,6 +6,15 @@ import { fetchNobitexWsSnapshot, NOBITEX_WS_SOURCE_ID } from '../providers/nobit
 import { TABLOO_FALLBACK_AFTER_SEC, getSourcePool } from './source-policy.js';
 import { MALET_CATEGORIES, normalizeCategoryFilter } from './categories.js';
 import {
+  getCanonicalAssetEntry,
+  stripMarketSuffix,
+  displayUnitForCurrency,
+  getAssetUnitSpec,
+  resolveCanonicalCurrency,
+  applyCanonicalPriceScale,
+  getAssetSpecUnitFa
+} from './names.js';
+import {
   DEFAULT_API_SOURCES,
   ADAPTER_REGISTRY,
   validateSourceInput,
@@ -28,6 +37,7 @@ import {
 } from './importer.js';
 import {
   isTablooSyncDue,
+  isExcludedTablooCrypto,
   fetchTablooSymbols,
   fetchTablooLatestPrices,
   fetchTablooHistoryIndex
@@ -799,6 +809,7 @@ export async function listCatalogAssets(env, query = {}) {
     SELECT a.* FROM assets a
     ${whereSql}
     ORDER BY
+      CASE WHEN a.is_public = 1 THEN 0 ELSE 1 END,
       CASE WHEN a.id IN ('usdt', 'usd', 'eur', 'gold18', 'gold24', 'coin', 'silver999') THEN 0 ELSE 1 END,
       CASE WHEN a.price_status IN ('active', 'priced') OR a.last_price > 0 THEN 0 ELSE 1 END,
       CASE WHEN a.history_status = 'active' THEN 0 ELSE 1 END,
@@ -882,35 +893,62 @@ export async function updateCatalogAsset(env, assetId, patch) {
   }
 
   const nameFa = patch.nameFa !== undefined ? String(patch.nameFa || '').trim().slice(0, 120) : existing.name_fa;
+  const nameEn = patch.nameEn !== undefined ? String(patch.nameEn || '').trim().slice(0, 120) : existing.name_en;
   const icon = patch.icon !== undefined ? String(patch.icon || '').trim().slice(0, 120) : existing.icon;
   const isActive = patch.isActive !== undefined ? (patch.isActive ? 1 : 0) : existing.is_active;
   const isPublic = patch.isPublic !== undefined ? (patch.isPublic ? 1 : 0) : existing.is_public;
   const needsReview = patch.needsReview !== undefined ? (patch.needsReview ? 1 : 0) : existing.needs_review;
 
+  const metaObj = safeJsonParse(existing.meta_json, {});
+  if (patch.nameFa !== undefined && nameFa) metaObj.nameFaCustomized = true;
+  if (patch.nameEn !== undefined && nameEn) metaObj.nameEnCustomized = true;
+  if (patch.isPublic !== undefined) metaObj.visibilityCustomized = true;
+
   await getDb(env).prepare(`
     UPDATE assets SET
-      category_id = ?, name_fa = ?, icon = ?, is_active = ?, is_public = ?, needs_review = ?, updated_at = ?
+      category_id = ?, name_fa = ?, name_en = ?, icon = ?, is_active = ?, is_public = ?, needs_review = ?, meta_json = ?, updated_at = ?
     WHERE id = ?
-  `).bind(nextCat, nameFa || existing.name_fa, icon, isActive, isPublic, needsReview, nowS(), assetId).run();
+  `).bind(
+    nextCat,
+    nameFa || existing.name_fa,
+    nameEn || existing.name_en,
+    icon,
+    isActive,
+    isPublic,
+    needsReview,
+    JSON.stringify(metaObj),
+    nowS(),
+    assetId
+  ).run();
 
   const updated = await listCatalogAssets(env, { search: assetId, limit: 10 });
   return updated.assets.find((a) => a.id === assetId) || null;
 }
 
-export async function upsertAssetMapping(env, assetId, input) {
+export async function upsertAssetMapping(env, assetId, input = {}) {
   await ensureCatalogSeeded(env, { syncLegacyFeeds: false });
-  const asset = await getDb(env).prepare('SELECT id, category_id, base_currency, unit FROM assets WHERE id = ?').bind(assetId).first();
+  const cleanAssetId = String(assetId || '').trim();
+  if (!cleanAssetId) throw new HttpError(400, 'شناسه دارایی نامعتبر است.');
+
+  const db = getDb(env);
+  const asset = await db.prepare('SELECT id, external_id, category_id, base_currency, unit FROM assets WHERE id = ?').bind(cleanAssetId).first();
   if (!asset) throw new HttpError(404, 'دارایی یافت نشد.');
 
-  const apiSourceId = String(input.apiSourceId || '').trim();
-  const src = await getDb(env).prepare('SELECT id, supported, source_type FROM api_sources WHERE id = ?').bind(apiSourceId).first();
+  const apiSourceId = String(input?.apiSourceId || '').trim();
+  if (!apiSourceId) throw new HttpError(400, 'انتخاب منبع API الزامی است.');
+
+  const src = await db.prepare('SELECT id, supported, source_type FROM api_sources WHERE id = ?').bind(apiSourceId).first();
   if (!src) throw new HttpError(404, 'منبع API انتخاب‌شده یافت نشد.');
 
-  if ((assetId === 'usdt' || asset.category_id === 'crypto') && apiSourceId === TABLOO_SOURCE_ID) {
+  if (
+    (cleanAssetId === 'usdt' || asset.category_id === 'crypto' || isExcludedTablooCrypto(asset.external_id || cleanAssetId, asset.category_id)) &&
+    apiSourceId === TABLOO_SOURCE_ID
+  ) {
     throw new HttpError(400, 'تتر و رمزارزها نباید به منبع Tabloo متصل شوند.');
   }
 
-  const externalSymbol = String(input.externalSymbol || assetId).trim().slice(0, 80);
+  const externalSymbol = String(input.externalSymbol || cleanAssetId).trim().slice(0, 80);
+  if (!externalSymbol) throw new HttpError(400, 'نماد خارجی نامعتبر است.');
   const priority = Math.max(1, Math.min(99, Math.floor(Number(input.priority) || 1)));
   const isPrimary = Boolean(input.isPrimary);
   const isEnabled = input.isEnabled !== false;
@@ -918,12 +956,12 @@ export async function upsertAssetMapping(env, assetId, input) {
   const currency = String(input.currency || asset.base_currency || 'IRT').trim().toUpperCase().slice(0, 16);
   const t = nowS();
 
+  const stmts = [];
   if (isPrimary) {
-    await getDb(env).prepare('UPDATE asset_api_mappings SET is_primary = 0, updated_at = ? WHERE asset_id = ?').bind(t, assetId).run();
-    await getDb(env).prepare('UPDATE assets SET primary_source_id = ?, updated_at = ? WHERE id = ?').bind(apiSourceId, t, assetId).run();
+    stmts.push(db.prepare('UPDATE asset_api_mappings SET is_primary = 0, updated_at = ? WHERE asset_id = ?').bind(t, cleanAssetId));
+    stmts.push(db.prepare('UPDATE assets SET primary_source_id = ?, updated_at = ? WHERE id = ?').bind(apiSourceId, t, cleanAssetId));
   }
-
-  await getDb(env).prepare(`
+  stmts.push(db.prepare(`
     INSERT INTO asset_api_mappings (
       id, asset_id, api_source_id, external_symbol, priority, is_primary, is_enabled,
       unit, currency, unit_size, config_json, created_at, updated_at
@@ -936,10 +974,16 @@ export async function upsertAssetMapping(env, assetId, input) {
       unit = excluded.unit,
       currency = excluded.currency,
       updated_at = excluded.updated_at
-  `).bind(makeMappingId(assetId, apiSourceId), assetId, apiSourceId, externalSymbol, priority, isPrimary ? 1 : 0, isEnabled ? 1 : 0, unit, currency, t, t).run();
+  `).bind(makeMappingId(cleanAssetId, apiSourceId), cleanAssetId, apiSourceId, externalSymbol, priority, isPrimary ? 1 : 0, isEnabled ? 1 : 0, unit, currency, t, t));
 
-  const list = await listCatalogAssets(env, { search: assetId, limit: 10 });
-  return list.assets.find((a) => a.id === assetId) || null;
+  if (typeof db.batch === 'function') {
+    await db.batch(stmts);
+  } else {
+    for (const s of stmts) await s.run();
+  }
+
+  const list = await listCatalogAssets(env, { search: cleanAssetId, limit: 10 });
+  return list.assets.find((a) => a.id === cleanAssetId) || null;
 }
 
 export async function removeAssetMapping(env, assetId, mappingId) {
@@ -1152,7 +1196,11 @@ export async function syncTablooCatalogAndPrices(env, {
           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(id) DO UPDATE SET
             external_id = CASE WHEN assets.external_id = '' THEN excluded.external_id ELSE assets.external_id END,
-            name_en = CASE WHEN assets.name_en = '' THEN excluded.name_en ELSE assets.name_en END,
+            name_fa = excluded.name_fa,
+            name_en = excluded.name_en,
+            category_id = CASE WHEN ? = 1 THEN assets.category_id ELSE excluded.category_id END,
+            is_active = CASE WHEN excluded.is_active = 1 THEN 1 ELSE assets.is_active END,
+            is_public = excluded.is_public,
             last_price = COALESCE(excluded.last_price, assets.last_price),
             last_price_at = COALESCE(excluded.last_price_at, assets.last_price_at),
             last_sync_at = excluded.last_sync_at,
@@ -1193,6 +1241,7 @@ export async function syncTablooCatalogAndPrices(env, {
           JSON.stringify(a.meta || {}),
           nowSec,
           nowSec,
+          isDomesticCore ? 1 : 0,
           isDomesticCore ? 1 : 0
         )
       );
@@ -1222,7 +1271,7 @@ export async function syncTablooCatalogAndPrices(env, {
       }
     }
 
-    await execBatchChunked(db, stmts, 40);
+    await execBatchChunked(db, stmts, 25);
 
     const summaryMeta = {
       publishedVersion,
@@ -1230,6 +1279,8 @@ export async function syncTablooCatalogAndPrices(env, {
       excludedCryptoSymbols: symRes.excludedCrypto,
       excludedCryptoPrices: priceRes.excludedCrypto,
       excludedCryptoHistory: histRes.excludedCrypto || 0,
+      excludedBubbleCount: merged.stats.excludedBubbleCount || 0,
+      excludedBubbles: merged.excludedBubble || [],
       historyIndexCount: (histRes.entries || []).length,
       totalNonCryptoAssets: merged.stats.nonCryptoCount,
       ...merged.stats
@@ -1452,13 +1503,17 @@ export async function retryFailedTablooImport(env, jobId = null, opts = {}) {
 export async function getActiveSourceHistoryDaily(env, assetId, sinceTs = 0, source = TABLOO_HISTORY_SOURCE_TAG) {
   if (!getDb(env) || !assetId) return [];
   try {
+    const aid = String(assetId);
     const res = await getDb(env).prepare(`
       SELECT day_ts, open_price, high_price, low_price, close_price, currency, unit
       FROM source_history_daily
       WHERE asset_id = ? AND source = ? AND day_ts >= ?
       ORDER BY day_ts ASC
-    `).bind(String(assetId), String(source), Math.max(0, Math.floor(Number(sinceTs) || 0))).all();
-    return (res?.results || []).map((r) => [Number(r.day_ts), Number(r.close_price)]);
+    `).bind(aid, String(source), Math.max(0, Math.floor(Number(sinceTs) || 0))).all();
+    return (res?.results || []).map((r) => [
+      Number(r.day_ts),
+      applyCanonicalPriceScale(Number(r.close_price), { id: aid })
+    ]);
   } catch {
     return [];
   }
@@ -1468,19 +1523,21 @@ export async function getActiveSourceHistoryDailyDetailed(env, assetId, sinceTs 
   const db = getDb(env);
   if (!db || !assetId) return [];
   try {
+    const aid = String(assetId);
     const ts = Math.max(0, Math.floor(Number(sinceTs) || 0));
     const sql = source
       ? `SELECT day_ts, close_price, source, currency, unit FROM source_history_daily WHERE asset_id = ? AND source = ? AND day_ts >= ? ORDER BY day_ts ASC`
       : `SELECT day_ts, close_price, source, currency, unit FROM source_history_daily WHERE asset_id = ? AND day_ts >= ? ORDER BY day_ts ASC`;
     const res = source
-      ? await db.prepare(sql).bind(String(assetId), String(source), ts).all()
-      : await db.prepare(sql).bind(String(assetId), ts).all();
+      ? await db.prepare(sql).bind(aid, String(source), ts).all()
+      : await db.prepare(sql).bind(aid, ts).all();
+    const spec = getAssetUnitSpec({ id: aid });
     return (res?.results || []).map((r) => ({
       ts: Number(r.day_ts),
-      price: Number(r.close_price),
+      price: applyCanonicalPriceScale(Number(r.close_price), { id: aid }),
       src: String(r.source || ''),
-      currency: String(r.currency || ''),
-      unit: String(r.unit || '')
+      currency: resolveCanonicalCurrency({ id: aid, rawCurrency: r.currency }),
+      unit: spec.baseUnit || String(r.unit || '')
     }));
   } catch {
     return [];
@@ -1493,13 +1550,15 @@ export async function bulkSetAssetsPublic(env, { assetIds = null, categoryId = n
   const pubVal = isPublic ? 1 : 0;
   const t = nowS();
 
+  const metaExpr = "json_set(CASE WHEN json_valid(meta_json) THEN meta_json ELSE '{}' END, '$.visibilityCustomized', json('true'))";
+
   if (Array.isArray(assetIds) && assetIds.length > 0) {
     const cleanIds = assetIds.map((x) => String(x || '').trim()).filter(Boolean).slice(0, 500);
     if (!cleanIds.length) throw new HttpError(400, 'هیچ دارایی معتبری انتخاب نشده است.');
     const stmts = cleanIds.map((id) =>
-      db.prepare('UPDATE assets SET is_public = ?, updated_at = ? WHERE id = ?').bind(pubVal, t, id)
+      db.prepare(`UPDATE assets SET is_public = ?, meta_json = ${metaExpr}, updated_at = ? WHERE id = ?`).bind(pubVal, t, id)
     );
-    await execBatchChunked(db, stmts, 40);
+    await execBatchChunked(db, stmts, 25);
     return { ok: true, updated: cleanIds.length, isPublic: Boolean(isPublic) };
   }
 
@@ -1526,7 +1585,7 @@ export async function bulkSetAssetsPublic(env, { assetIds = null, categoryId = n
   }
 
   const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
-  const info = await db.prepare(`UPDATE assets SET is_public = ?, updated_at = ? ${whereSql}`).bind(pubVal, t, ...binds).run();
+  const info = await db.prepare(`UPDATE assets SET is_public = ?, meta_json = ${metaExpr}, updated_at = ? ${whereSql}`).bind(pubVal, t, ...binds).run();
   return { ok: true, updated: Number(info?.meta?.changes || 0), isPublic: Boolean(isPublic) };
 }
 
@@ -1542,21 +1601,52 @@ export async function listPublicPricedCatalogAssets(env) {
       ORDER BY category_id ASC, name_fa ASC
       LIMIT 400
     `).all();
-    return (res?.results || []).map((r) => ({
-      id: r.id,
-      symbol: r.symbol || r.external_id || r.id.toUpperCase(),
-      nameFa: r.name_fa || r.id,
-      nameEn: r.name_en || '',
-      categoryId: normalizeCategoryFilter(r.category_id || 'other'),
-      currency: String(r.base_currency || 'UNKNOWN').toUpperCase(),
-      displayUnit: String(r.unit || ''),
-      unitSize: Number(r.unit_size) || 1,
-      price: Number(r.last_price),
-      priceTimestamp: Number(r.last_price_at) || null,
-      primarySourceId: r.primary_source_id || 'tabloo',
-      icon: r.icon || '',
-      meta: safeJsonParse(r.meta_json, {})
-    }));
+    return (res?.results || []).map((r) => {
+      const meta = safeJsonParse(r.meta_json, {});
+      const canonical = getCanonicalAssetEntry({ id: r.id, externalSymbol: r.external_id, symbol: r.symbol });
+      const unitSpec = getAssetUnitSpec({ id: r.id, externalSymbol: r.external_id, unitSize: r.unit_size, rawCurrency: r.base_currency });
+      const cur = resolveCanonicalCurrency({ id: r.id, externalSymbol: r.external_id, rawCurrency: r.base_currency });
+      const customizedName = Boolean(meta?.nameFaCustomized || meta?.nameCustomized);
+      const rawNameFa = customizedName ? (r.name_fa || r.id) : (canonical?.nameFa || stripMarketSuffix(r.name_fa || r.id));
+      const cleanSym = canonical?.sym || String(r.symbol || r.external_id || r.id.toUpperCase()).trim();
+      const scaledPrice = applyCanonicalPriceScale(Number(r.last_price), { id: r.id, externalSymbol: r.external_id, unitSize: r.unit_size });
+      const specUnitFa = getAssetSpecUnitFa({
+        id: r.id,
+        externalSymbol: r.external_id,
+        categoryId: r.category_id,
+        currency: cur,
+        unit: unitSpec.baseUnit || r.unit
+      });
+      return {
+        id: r.id,
+        symbol: cleanSym,
+        nameFa: stripMarketSuffix(rawNameFa),
+        nameEn: r.name_en || canonical?.nameEn || '',
+        categoryId: normalizeCategoryFilter(r.category_id || 'other'),
+        currency: cur,
+        displayUnit: displayUnitForCurrency(cur),
+        specUnitFa,
+        unitSize: unitSpec.scaleDivisor > 1 ? 1 : (Number(r.unit_size) || 1),
+        price: scaledPrice,
+        priceTimestamp: Number(r.last_price_at) || null,
+        primarySourceId: r.primary_source_id || 'tabloo',
+        icon: r.icon || '',
+        meta: {
+          ...meta,
+          ...(unitSpec.verificationStatus && unitSpec.verificationStatus !== 'default'
+            ? {
+                unitSpec: {
+                  pricingCurrency: unitSpec.pricingCurrency,
+                  baseUnit: unitSpec.baseUnit,
+                  rawScale: unitSpec.rawScale,
+                  conversionFactor: unitSpec.conversionFactor,
+                  verificationStatus: unitSpec.verificationStatus
+                }
+              }
+            : {})
+        }
+      };
+    });
   } catch {
     return [];
   }

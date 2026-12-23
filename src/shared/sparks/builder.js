@@ -224,14 +224,22 @@ export async function buildSparksSnapshot({
         livePoint: [usdtTs, usdtPrice, usdtLiveSrc]
       }
     );
-    const useD1 = d1Consistent.points.length >= (nextSparks.usdt?.p?.length || 0);
-    let usdtPts = downsampleSparkPoints(useD1 ? d1Consistent.points : prevUsdtConsistent.points, SPARK_MAX_POINTS);
-    let usdtSrc = nextSparks.usdt?.s || (d1Consistent.points.length ? 'd1_intraday' : 'rolling');
+    const d1Pts = d1Consistent.points || [];
+    const prevPts = prevUsdtConsistent.points || [];
+    const d1Span = d1Pts.length >= 2 ? d1Pts[d1Pts.length - 1][0] - d1Pts[0][0] : 0;
+    const prevSpan = prevPts.length >= 2 ? prevPts[prevPts.length - 1][0] - prevPts[0][0] : 0;
+    const d1CoversPrevLeft = d1Pts.length >= 2 && prevPts.length >= 2 && d1Pts[0][0] <= prevPts[0][0] + 3600;
+    const useD1 = prevPts.length < 2 || (
+      d1Pts.length >= 2 &&
+      (d1Span > prevSpan + 3600 || (d1CoversPrevLeft && d1Pts.length >= prevPts.length))
+    );
+    let usdtPts = downsampleSparkPoints(useD1 ? d1Pts : prevPts, SPARK_MAX_POINTS);
+    let usdtSrc = useD1 ? (d1Pts.length ? 'd1_intraday' : 'rolling') : (nextSparks.usdt?.s || 'rolling');
     let usdtUpSrc = useD1
       ? (d1Consistent.canonicalSource || usdtLiveSrc)
       : (normalizeHistorySourceTag(nextSparks.usdt?.u) || usdtLiveSrc);
 
-    if ((usdtPts.length < 6 || hasSparkSeriesGap(usdtPts, nowSec)) && !skipSparksBackfill && canAttemptBackfill('usdt', nowSec) && typeof adapters.fetchUsdt1DWallex === 'function') {
+    if ((usdtPts.length < 6 || hasSparkSeriesGap(usdtPts, nowSec, { maxHeadGapSec: 7200 })) && !skipSparksBackfill && canAttemptBackfill('usdt', nowSec) && typeof adapters.fetchUsdt1DWallex === 'function') {
       let usdtFilled = false;
       try {
         const wPts = await adapters.fetchUsdt1DWallex(usdtPrice);
@@ -240,10 +248,16 @@ export async function buildSparksSnapshot({
           const mergedWallex = liveWallexPrice > 0
             ? mergeRollingSparkPoints(wPts, usdtTs, liveWallexPrice, { windowSec: SPARK_WINDOW_SEC, maxPoints: SPARK_MAX_POINTS, minStepSec: 3600 })
             : downsampleSparkPoints(wPts, SPARK_MAX_POINTS);
-          usdtPts = mergedWallex;
-          usdtSrc = 'wallex';
-          usdtUpSrc = 'wallex';
-          usdtFilled = true;
+          if (mergedWallex.length >= 2) {
+            const wallexSpan = mergedWallex[mergedWallex.length - 1][0] - mergedWallex[0][0];
+            const curSpan = usdtPts.length >= 2 ? usdtPts[usdtPts.length - 1][0] - usdtPts[0][0] : 0;
+            if (usdtPts.length < 2 || mergedWallex[0][0] <= usdtPts[0][0] - 1800 || wallexSpan > curSpan + 1800 || usdtPts.length < 6) {
+              usdtPts = mergedWallex;
+              usdtSrc = 'wallex';
+              usdtUpSrc = 'wallex';
+              usdtFilled = true;
+            }
+          }
         }
       } catch {}
       onBackfillResult('usdt', usdtFilled, nowSec);

@@ -1,19 +1,20 @@
 // Static PWA manifest, service worker script, embedded icons, flag SVGs, and main HTML response
 import { SEC_HEADERS, PROD_CSP, buildHtmlCsp } from '../../shared/security/index.js';
+import { renderAssetSeoHtml, renderCalculatorSeoHtml } from '../../shared/seo.js';
 import { ICON192, ICON512, ICONM, ICON180 } from '../static/pwa-icons.js';
 
 export const MANIFEST = {
   id: '/',
-  name: 'Maallet',
-  short_name: 'Maallet',
-  description: 'مالت (malet.ir) — پیگیری قیمت طلا، ارز و رمزارز و مدیریت سبد سرمایه‌گذاری',
+  name: 'Malet',
+  short_name: 'Malet',
+  description: 'مالِت (malet.ir) — پیگیری قیمت طلا، ارز و رمزارز و مدیریت سبد سرمایه‌گذاری',
   lang: 'fa',
   dir: 'rtl',
   start_url: '/?source=pwa',
   scope: '/',
   display: 'standalone',
-  background_color: '#0b0d11',
-  theme_color: '#0b0d11',
+  background_color: '#0B0E11',
+  theme_color: '#0B0E11',
   icons: [
     { src: '/icons/icon-192.png', sizes: '192x192', type: 'image/png', purpose: 'any' },
     { src: '/icons/icon-512.png', sizes: '512x512', type: 'image/png', purpose: 'any' },
@@ -83,12 +84,17 @@ export function staticResponse(path, bundleAssets = {}) {
     : null;
 }
 
-export function htmlResponse(bundleAssets = {}) {
+export function htmlResponse(bundleAssets = {}, seoOpts = null) {
   const { appHtml: APP_HTML, appScriptHashes: APP_SCRIPT_HASHES } = bundleAssets || {};
   if (typeof APP_HTML === 'string') {
+    const outHtml = (seoOpts && seoOpts.page === 'calculator')
+      ? renderCalculatorSeoHtml(APP_HTML, seoOpts.origin || 'https://malet.ir')
+      : (seoOpts && seoOpts.assetId)
+        ? renderAssetSeoHtml(APP_HTML, seoOpts.assetId, seoOpts.item || null, seoOpts.origin || 'https://malet.ir')
+        : APP_HTML;
     const cspHeader =
       typeof APP_SCRIPT_HASHES !== 'undefined' ? buildHtmlCsp(false, APP_SCRIPT_HASHES) : PROD_CSP;
-    return new Response(APP_HTML, {
+    return new Response(outHtml, {
       headers: {
         'content-type': 'text/html; charset=utf-8',
         'cache-control': 'no-cache, no-store, must-revalidate, max-age=0',

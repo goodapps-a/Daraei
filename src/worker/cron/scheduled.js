@@ -149,7 +149,7 @@ export async function runCron(env, opts = {}) {
   let tablooHistoryImport = null;
   if (env && env.DB && source === 'cron') {
     try {
-      tablooSync = await syncTablooCatalogAndPrices(env, { force: false, nowSec: t, includeHistoryIndex: false });
+      tablooSync = await syncTablooCatalogAndPrices(env, { force: false, nowSec: t, includeHistoryIndex: true });
     } catch (e) {
       console.error('tabloo periodic sync error:', e?.message);
     }

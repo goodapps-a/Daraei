@@ -48,7 +48,7 @@ function scheduleNextAccountPoll(delayMs=null){
   return waitMs;
 }
 function normalizeFeaturedForSig(d){
-  const raw=Array.isArray(d?.featured)?[...new Set(d.featured.filter(id=>typeof id==='string'&&/^[a-z0-9_]{1,64}$/.test(id)))].slice(0,24):[];
+  const raw=Array.isArray(d?.featured)?[...new Set(d.featured.filter(id=>typeof id==='string'&&/^[a-z0-9_]{1,64}$/.test(id)))]:[];
   if(!raw.length)return DEFAULT_FEATURED.join(',');
   return raw.join(',');
 }
@@ -116,7 +116,7 @@ function applyLocalDataToState(localData){
   state.holdings=Array.isArray(localData.holdings)?localData.holdings.map(h=>({...h})):[];
   state.watch=Array.isArray(localData.watch)?[...new Set(localData.watch)]:[];
   state.alerts=Array.isArray(localData.alerts)?localData.alerts.map(a=>({...a})):[];
-  const featArr=Array.isArray(localData.featured)?[...new Set(localData.featured.filter(id=>typeof id==='string'&&/^[a-z0-9_]{1,64}$/.test(id)))].slice(0,24):[];
+  const featArr=Array.isArray(localData.featured)?[...new Set(localData.featured.filter(id=>typeof id==='string'&&/^[a-z0-9_]{1,64}$/.test(id)))]:[];
   if(featArr.length){
     state.featured=featArr;
     state.featuredCustomized=localData.featuredCustomized===true||featArr.join(',')!==DEFAULT_FEATURED.join(',');
@@ -159,7 +159,7 @@ function mergeAccountData(serverData,localData){
   const sideRank=s=>s==='buy'?0:s==='transfer'?1:2;
   mergedHoldings.sort((a,b)=>String(a.date||'').localeCompare(String(b.date||''))||(sideRank(a.side||'buy')-sideRank(b.side||'buy'))||((Number(a.createdAt)||0)-(Number(b.createdAt)||0)));
 
-  const mergedWatch=[...new Set([...(Array.isArray(srv.watch)?srv.watch:[]),...(Array.isArray(loc.watch)?loc.watch:[])])].slice(0,50);
+  const mergedWatch=[...new Set([...(Array.isArray(srv.watch)?srv.watch:[]),...(Array.isArray(loc.watch)?loc.watch:[])])];
 
   const okId=id=>typeof id==='string'&&/^[a-z0-9_]{1,64}$/.test(id);
   const srvFeat=(Array.isArray(srv.featured)?srv.featured:[]).filter(okId);
@@ -168,9 +168,9 @@ function mergeAccountData(serverData,localData){
   const srvFeatCustom=srvFeat.length>0&&srvFeat.join(',')!==defStr;
   const locFeatCustom=(loc.featuredCustomized===true&&locFeat.length>0)||(locFeat.length>0&&locFeat.join(',')!==defStr);
   let mergedFeatured=DEFAULT_FEATURED.slice();
-  if(srvFeatCustom&&locFeatCustom)mergedFeatured=[...new Set([...locFeat,...srvFeat])].slice(0,24);
-  else if(locFeatCustom)mergedFeatured=[...new Set(locFeat)].slice(0,24);
-  else if(srvFeat.length)mergedFeatured=[...new Set(srvFeat)].slice(0,24);
+  if(srvFeatCustom&&locFeatCustom)mergedFeatured=[...new Set([...locFeat,...srvFeat])];
+  else if(locFeatCustom)mergedFeatured=[...new Set(locFeat)];
+  else if(srvFeat.length)mergedFeatured=[...new Set(srvFeat)];
 
   const alertIds=new Set();
   const alertFps=new Set();

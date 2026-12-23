@@ -150,6 +150,8 @@ export function hasSparkSeriesGap(points, nowSec = Math.floor(Date.now() / 1000)
   const lastTs = Number(points[points.length - 1]?.[0] || 0);
   if (!(firstTs > 1500000000) || !(lastTs > firstTs)) return true;
   if (nowSec > 1500000000 && nowSec - lastTs > maxTailGapSec) return true;
+  const maxHeadGapSec = Math.max(3600, Number(opts.maxHeadGapSec) || 10800);
+  if (nowSec > 1500000000 && firstTs - (nowSec - SPARK_WINDOW_SEC) > maxHeadGapSec) return true;
   // Detect lopsided 1-minute tail crowding when an earlier >90m gap exists
   const span = lastTs - firstTs;
   if (points.length >= 20 && span >= 21600 && maxDiff > 5400) {

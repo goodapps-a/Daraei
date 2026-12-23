@@ -23,13 +23,15 @@ import {
   appendCompatibleUsdtLiveTail,
   resolveExchangeCryptoHistory,
   getStorefrontHistoryTtlSec,
-  isPayloadResolutionCurrent
+  isPayloadResolutionCurrent,
+  resolveAssetDayAverage
 } from '../../shared/history/index.js';
 import { SPARKS_SNAPSHOT_VERSION, normalizeSparksSnapshotMeta } from '../../shared/sparks/index.js';
 import { getClientIp, checkRateLimit } from '../middleware/security.ts';
 import { getResolvedPrimaryAdminEmail } from '../auth/sessions.ts';
 import { archiveHistory, wallexHistory } from '../market/history.ts';
 import { getDynamicCryptoIcons } from '../services/icons.ts';
+import { getPreviewCatalogEnv } from '../services/catalog-store.ts';
 import type { PreviewContext } from '../types.ts';
 
 export function registerPublicRoutes(app: express.Express, ctx: PreviewContext) {
@@ -75,6 +77,7 @@ export function registerPublicRoutes(app: express.Express, ctx: PreviewContext) 
         estimated: false,
         currency: item.unit || 'UNKNOWN',
         ...(item.displayUnit ? { displayUnit: item.displayUnit } : {}),
+        ...(item.specUnitFa ? { specUnitFa: item.specUnitFa } : {}),
         ...(Number.isFinite(item.unitSize) && item.unitSize !== 1 ? { unitSize: item.unitSize } : {}),
         ...(item.icon ? { icon: item.icon } : {}),
         source: item.src || item.source || null,
@@ -86,6 +89,11 @@ export function registerPublicRoutes(app: express.Express, ctx: PreviewContext) 
         ...(item.switchReason ? { switchReason: item.switchReason } : {}),
         ...(Number.isFinite(item.spreadPct) ? { spreadPct: item.spreadPct } : {}),
         ...(Number.isFinite(item.sourcesCount) ? { sourcesCount: item.sourcesCount } : {}),
+        ...(Number.isFinite(item.dayHigh) && item.dayHigh > 0 ? { dayHigh: item.dayHigh } : {}),
+        ...(Number.isFinite(item.dayLow) && item.dayLow > 0 ? { dayLow: item.dayLow } : {}),
+        ...(Number.isFinite(item.dayOpen) && item.dayOpen > 0 ? { dayOpen: item.dayOpen } : {}),
+        ...(Number.isFinite(item.prevClose) && item.prevClose > 0 ? { prevClose: item.prevClose } : {}),
+        ...(item.bubble && Number.isFinite(Number(item.bubble.value)) ? { bubble: item.bubble } : {}),
         ...(item.crypto
           ? { kind: 'crypto', name: item.name, symbol: item.sym, volume: item.vol || 0, pair: item.pair }
           : item.kind === 'domestic'
@@ -255,11 +263,14 @@ export function registerPublicRoutes(app: express.Express, ctx: PreviewContext) 
       const sparkEntry = (ctx.cachedSparks?.sparks as Record<string, any> | undefined)?.[id];
       const sparksAt = Number(ctx.cachedSparks?.checkedAt || ctx.cachedSparks?.updatedAt || 0);
       const sparkFreshLimit = Math.max(ttlSec, ctx.config.snapshotStaleSec);
+      const sparkFirstTs = Number(sparkEntry?.p?.[0]?.[0] || 0);
+      const usdtSparkMissingLeft = id === 'usdt' && sparkFirstTs > now - 86400 + 10800;
       if (
         sparkEntry &&
         (sparkEntry.r || '1D') === '1D' &&
         Array.isArray(sparkEntry.p) &&
         sparkEntry.p.length >= 2 &&
+        !usdtSparkMissingLeft &&
         sparksAt > 0 &&
         now - sparksAt < sparkFreshLimit
       ) {
@@ -421,6 +432,92 @@ export function registerPublicRoutes(app: express.Express, ctx: PreviewContext) 
     } catch {
       return res.json({ id, range, currency: item?.unit || 'IRT', points: [], unavailable: true });
     }
+  });
+
+  app.get('/api/history/day-average', async (req, res) => {
+    if (!checkRateLimit(ctx, 'histday:' + getClientIp(req), 240, 60)) {
+      return res.status(429).json({ ok: false, found: false, error: 'تعداد درخواست‌ها بیش از حد مجاز است.' });
+    }
+    const id = String(req.query.id || '').trim();
+    const date = String(req.query.date || '').trim();
+    if (!/^[a-z0-9_]{1,64}$/.test(id) || !/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+      return res.status(400).json({ ok: false, found: false, error: 'پارامتر نامعتبر است.' });
+    }
+    const now = Math.floor(Date.now() / 1000);
+    const item = ctx.cachedPrices.items?.[id] || null;
+    const isDomesticAsset =
+      id !== 'usdt' &&
+      (Boolean((NERKH as Record<string, any>)[id]) ||
+        Boolean((DOMESTIC_EXTRA as Record<string, any>)[id]) ||
+        Boolean((IRAN_MARKET_MAP as Record<string, any>)[id]) ||
+        Boolean((DOMESTIC_META as Record<string, any>)[id]) ||
+        item?.kind === 'domestic');
+    const isCrypto = Boolean(item?.crypto) && id !== 'usdt';
+    const defaultCurrency = isCrypto ? 'USDT' : (item?.unit === 'USDT' ? 'USDT' : 'IRT');
+    let catalogDb: any = null;
+    try {
+      const catEnv = await getPreviewCatalogEnv(ctx);
+      catalogDb = catEnv?.DB || null;
+    } catch {}
+
+    const archiveFetcher = async (aid: string, range: string) => {
+      const live = ctx.cachedPrices.items?.[aid] || null;
+      const liveRefTs = live
+        ? Number(live.sourceTimestamp) > 1500000000
+          ? Math.floor(Number(live.sourceTimestamp))
+          : Number(live.t) > 1500000000
+            ? Math.floor(Number(live.t))
+            : 0
+        : 0;
+      if (aid === 'usdt') {
+        const refP = live && !isPriceItemStale(live, 'usdt', now) ? live.price || 0 : 0;
+        const pts = await wallexHistory(ctx, 'USDTTMN', range, refP);
+        if (pts.length >= 2) return { points: pts, currency: 'IRT', source: 'wallex' };
+        const archRes = await archiveHistory(ctx, 'usdt', range, live);
+        return archRes?.points?.length ? { points: archRes.points, currency: 'IRT', source: archRes.source || 'archive' } : null;
+      }
+      if (live?.crypto || (aid !== id ? false : !isDomesticAsset)) {
+        const hit = await resolveExchangeCryptoHistory({
+          id: aid,
+          range,
+          liveItem: live,
+          sources: ctx.exchangeSources,
+          nowSec: now,
+          liveRefTs
+        });
+        return hit?.points?.length ? { points: hit.points, currency: 'USDT', source: hit.name || 'exchange' } : null;
+      }
+      const archRes = await archiveHistory(ctx, aid, range, live);
+      return archRes?.points?.length ? { points: archRes.points, currency: live?.unit || 'IRT', source: archRes.source || 'archive' } : null;
+    };
+
+    const result: Record<string, any> = await resolveAssetDayAverage({
+      db: catalogDb,
+      assetId: id,
+      dateIso: date,
+      nowSec: now,
+      defaultCurrency,
+      archiveFetcher
+    });
+    if (result.ok && result.found && result.currency === 'USDT' && id !== 'usd') {
+      const usdAvg = await resolveAssetDayAverage({
+        db: catalogDb,
+        assetId: 'usd',
+        dateIso: date,
+        nowSec: now,
+        defaultCurrency: 'IRT',
+        archiveFetcher: async (aid: string, range: string) => {
+          const archRes = await archiveHistory(ctx, aid, range, ctx.cachedPrices.items?.[aid] || null);
+          return archRes?.points?.length ? { points: archRes.points, currency: 'IRT', source: archRes.source || 'archive' } : null;
+        }
+      }).catch(() => null);
+      if (usdAvg?.ok && usdAvg.found && Number(usdAvg.avgPrice) > 0) {
+        result.usdRateOnDate = Number(usdAvg.avgPrice);
+      }
+    }
+    const maxAge = result.found ? 3600 : 300;
+    res.setHeader('Cache-Control', `public, max-age=${maxAge}`);
+    return res.status(result.ok ? 200 : 400).json(result);
   });
 
   app.get('/api/crypto-icons', async (_req, res) => {
