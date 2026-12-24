@@ -259,6 +259,12 @@ export function decodeHranaValue(cell, { unsafeIntMode = 'string' } = {}) {
         });
       }
       const big = BigInt(raw);
+      if (big < MIN_SQLITE_INT64 || big > MAX_SQLITE_INT64) {
+        throw new TursoDatabaseError('مقدار integer دریافتی از Turso خارج از محدوده signed 64-bit SQLite است.', {
+          code: 'TURSO_INVALID_RESPONSE',
+          stage: 'decode'
+        });
+      }
       if (big >= MIN_SAFE_BIGINT && big <= MAX_SAFE_BIGINT) {
         return Number(big);
       }
@@ -294,23 +300,50 @@ export function decodeHranaValue(cell, { unsafeIntMode = 'string' } = {}) {
 
 function parseNonNegativeCount(raw, fieldName) {
   if (raw === null || raw === undefined) return 0;
-  const num = typeof raw === 'number' ? raw : (typeof raw === 'string' && /^\d+$/.test(raw) ? Number(raw) : NaN);
-  if (!Number.isFinite(num) || num < 0) {
-    throw new TursoDatabaseError(`متادیتای نامعتبر در پاسخ Turso (${fieldName}).`, {
-      code: 'TURSO_INVALID_RESPONSE',
-      stage: 'decode'
-    });
+  if (typeof raw === 'number') {
+    if (!Number.isFinite(raw) || !Number.isInteger(raw) || !Number.isSafeInteger(raw) || raw < 0 || Object.is(raw, -0)) {
+      throw new TursoDatabaseError(`متادیتای نامعتبر در پاسخ Turso (${fieldName}).`, {
+        code: 'TURSO_INVALID_RESPONSE',
+        stage: 'decode'
+      });
+    }
+    return raw;
   }
-  return num;
+  if (typeof raw === 'string' && /^\d+$/.test(raw)) {
+    const big = BigInt(raw);
+    if (big > MAX_SAFE_BIGINT) {
+      throw new TursoDatabaseError(`شمارنده دریافتی از Turso (${fieldName}) خارج از محدوده امن است.`, {
+        code: 'TURSO_INVALID_RESPONSE',
+        stage: 'decode'
+      });
+    }
+    return Number(big);
+  }
+  throw new TursoDatabaseError(`متادیتای نامعتبر در پاسخ Turso (${fieldName}).`, {
+    code: 'TURSO_INVALID_RESPONSE',
+    stage: 'decode'
+  });
 }
 
 function parseLastInsertRowId(raw, unsafeIntMode = 'string') {
   if (raw === null || raw === undefined) return 0;
   if (typeof raw === 'number') {
-    return Number.isFinite(raw) ? raw : 0;
+    if (!Number.isFinite(raw) || !Number.isInteger(raw) || !Number.isSafeInteger(raw) || Object.is(raw, -0)) {
+      throw new TursoDatabaseError('مقدار last_insert_rowid دریافتی از Turso نامعتبر یا خارج از محدوده امن است.', {
+        code: 'TURSO_INVALID_RESPONSE',
+        stage: 'decode'
+      });
+    }
+    return raw;
   }
   if (typeof raw === 'string' && INTEGER_STR_RE.test(raw)) {
     const big = BigInt(raw);
+    if (big < MIN_SQLITE_INT64 || big > MAX_SQLITE_INT64) {
+      throw new TursoDatabaseError('مقدار last_insert_rowid دریافتی از Turso خارج از محدوده signed 64-bit SQLite است.', {
+        code: 'TURSO_INVALID_RESPONSE',
+        stage: 'decode'
+      });
+    }
     if (big >= MIN_SAFE_BIGINT && big <= MAX_SAFE_BIGINT) {
       return Number(big);
     }
@@ -837,12 +870,124 @@ function analyzeSingleStatementTokens(tokens) {
   return { isWrite: true, expectsRows: false, hasTransactionControl: false };
 }
 
+function isCreateTriggerHeader(tokens) {
+  if (!tokens.length || tokens[0].type !== 'word' || tokens[0].value !== 'CREATE') return false;
+  let idx = 1;
+  if (tokens[idx]?.type === 'word' && (tokens[idx].value === 'TEMP' || tokens[idx].value === 'TEMPORARY')) {
+    idx += 1;
+  }
+  return tokens[idx]?.type === 'word' && tokens[idx].value === 'TRIGGER';
+}
+
+function splitSqlStatementsFromTokens(tokens) {
+  const statements = [];
+  let current = [];
+  let inTrigger = false;
+  let triggerBodyStarted = false;
+  let triggerBlockDepth = 0;
+  let parenDepth = 0;
+  let incompleteBlock = false;
+
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i];
+    if (tok.type === 'lparen') parenDepth += 1;
+    else if (tok.type === 'rparen') parenDepth = Math.max(0, parenDepth - 1);
+
+    if (tok.type === 'semi' && parenDepth === 0 && !triggerBodyStarted) {
+      if (current.length > 0) {
+        statements.push(current);
+        current = [];
+        inTrigger = false;
+      }
+      continue;
+    }
+
+    current.push(tok);
+
+    // Detect CREATE [TEMP|TEMPORARY] TRIGGER header before first top-level semicolon
+    if (!inTrigger && current.length <= 3 && isCreateTriggerHeader(current)) {
+      inTrigger = true;
+    }
+
+    if (inTrigger && parenDepth === 0 && tok.type === 'word') {
+      if (!triggerBodyStarted && tok.value === 'BEGIN') {
+        triggerBodyStarted = true;
+        triggerBlockDepth = 1;
+      } else if (triggerBodyStarted) {
+        // Inside a SQLite trigger body, CASE ... END nests with trigger's closing END
+        if (tok.value === 'CASE') {
+          triggerBlockDepth += 1;
+        } else if (tok.value === 'END') {
+          triggerBlockDepth -= 1;
+          if (triggerBlockDepth === 0) {
+            triggerBodyStarted = false;
+            inTrigger = false;
+          }
+        }
+      }
+    }
+  }
+
+  if (triggerBodyStarted || parenDepth > 0) {
+    incompleteBlock = true;
+  }
+  if (current.length > 0) {
+    statements.push(current);
+  }
+  return { statements, incompleteBlock };
+}
+
+/**
+ * Extracts best-effort table names referenced by SQL write/read statements
+ * (used for non-sensitive mirror failure auditing; never returns raw SQL).
+ */
+export function extractSqlTableNames(sql) {
+  const { tokens } = tokenizeSql(sql);
+  const found = new Set();
+  const targetKeywords = new Set(['INTO', 'FROM', 'UPDATE', 'JOIN', 'TABLE']);
+  for (let i = 0; i < tokens.length - 1; i++) {
+    const t = tokens[i];
+    if (t.type !== 'word' || !targetKeywords.has(t.value)) continue;
+    let idx = i + 1;
+    // Skip optional modifiers like OR IGNORE / IF NOT EXISTS / OR REPLACE
+    while (
+      idx < tokens.length &&
+      tokens[idx].type === 'word' &&
+      (tokens[idx].value === 'OR' ||
+        tokens[idx].value === 'IGNORE' ||
+        tokens[idx].value === 'REPLACE' ||
+        tokens[idx].value === 'ABORT' ||
+        tokens[idx].value === 'FAIL' ||
+        tokens[idx].value === 'ROLLBACK' ||
+        tokens[idx].value === 'IF' ||
+        tokens[idx].value === 'NOT' ||
+        tokens[idx].value === 'EXISTS')
+    ) {
+      idx += 1;
+    }
+    const nameTok = tokens[idx];
+    if (!nameTok || (nameTok.type !== 'word' && nameTok.type !== 'ident')) continue;
+    let tableName = nameTok.value;
+    // Handle schema-qualified table names like main.price_history_v2
+    if (tokens[idx + 1]?.type === 'dot' && (tokens[idx + 2]?.type === 'word' || tokens[idx + 2]?.type === 'ident')) {
+      tableName = tokens[idx + 2].value;
+    }
+    const clean = String(tableName || '').trim().toLowerCase();
+    if (clean && clean !== 'select' && clean !== 'values' && clean !== 'set') {
+      found.add(clean);
+    }
+  }
+  return [...found].slice(0, 12);
+}
+
 /**
  * Analyzes SQL text into independent operational properties:
  * - isWrite: true if ANY statement mutates state, controls transactions, or is ambiguous/unparseable
  * - expectsRows: true if ANY statement produces result rows (SELECT, VALUES, read PRAGMA, WITH...SELECT, DML RETURNING)
- * - hasTransactionControl: true if ANY statement is BEGIN/COMMIT/END/ROLLBACK/SAVEPOINT/RELEASE
- * - unterminated: true if a string, identifier, or block comment was not properly closed
+ * - hasTransactionControl: true if ANY statement is top-level BEGIN/COMMIT/END/ROLLBACK/SAVEPOINT/RELEASE
+ *   (CREATE TRIGGER ... BEGIN ... END does NOT set hasTransactionControl)
+ * - unterminated: true if a string, identifier, block comment, paren group, or trigger BEGIN...END block was not closed
+ * - statementCount: accurate count of top-level SQL statements (handles strings with ';' and CREATE TRIGGER blocks)
  */
 export function analyzeSqlStatement(sql) {
   const { tokens, unterminated } = tokenizeSql(sql);
@@ -856,20 +1001,15 @@ export function analyzeSqlStatement(sql) {
     };
   }
 
-  const statements = [];
-  let current = [];
-  for (let i = 0; i < tokens.length; i++) {
-    if (tokens[i].type === 'semi') {
-      if (current.length > 0) {
-        statements.push(current);
-        current = [];
-      }
-    } else {
-      current.push(tokens[i]);
-    }
-  }
-  if (current.length > 0) {
-    statements.push(current);
+  const { statements, incompleteBlock } = splitSqlStatementsFromTokens(tokens);
+  if (incompleteBlock) {
+    return {
+      isWrite: true,
+      expectsRows: false,
+      hasTransactionControl: false,
+      unterminated: true,
+      statementCount: statements.length
+    };
   }
 
   if (statements.length === 0) {
@@ -1479,11 +1619,8 @@ export function createTursoMarketDb({
           stage: 'exec'
         });
       }
-      const count = sql
-        .split(';')
-        .map((s) => s.trim())
-        .filter(Boolean).length;
-      return { count, duration: Math.max(0, Date.now() - started) };
+      const analysis = analyzeSqlStatement(sql);
+      return { count: analysis.statementCount, duration: Math.max(0, Date.now() - started) };
     }
   };
 }
@@ -1498,10 +1635,59 @@ export function getTursoMarketConfigFromEnv(env) {
       : DEFAULT_TURSO_TIMEOUT_MS;
   return {
     configured: Boolean(url && authToken),
+    hasUrl: Boolean(url),
+    hasToken: Boolean(authToken),
     url,
     authToken,
     timeoutMs
   };
+}
+
+export function validateTursoMarketConfig(env, overrides = {}) {
+  const cfg = getTursoMarketConfigFromEnv(env);
+  const url = overrides.url !== undefined ? String(overrides.url || '').trim() : cfg.url;
+  const authToken = overrides.authToken !== undefined ? String(overrides.authToken || '').trim() : cfg.authToken;
+  const timeoutMs = overrides.timeoutMs ?? cfg.timeoutMs;
+  const allowInsecureHttp = Boolean(overrides.allowInsecureHttp);
+
+  if (!url && !authToken) {
+    return { status: 'missing_config', configured: false, reason: 'missing_url_and_token', error: null, url: '', authToken: '', timeoutMs };
+  }
+  if (!url) {
+    return { status: 'missing_config', configured: false, reason: 'missing_url', error: null, url: '', authToken, timeoutMs };
+  }
+  if (!authToken) {
+    return { status: 'missing_config', configured: false, reason: 'missing_token', error: null, url, authToken: '', timeoutMs };
+  }
+
+  try {
+    normalizeTursoPipelineUrl(url, { allowInsecureHttp });
+    if (HEADER_CONTROL_RE.test(authToken)) {
+      throw new TursoDatabaseError('فرمت توکن احراز هویت Turso نامعتبر است.', {
+        code: 'TURSO_CONFIG_ERROR',
+        stage: 'config',
+        executionState: 'not_executed'
+      });
+    }
+    return { status: 'valid_config', configured: true, reason: null, error: null, url, authToken, timeoutMs };
+  } catch (err) {
+    return {
+      status: 'invalid_config',
+      configured: false,
+      reason: err?.code || 'TURSO_CONFIG_ERROR',
+      error: err instanceof TursoDatabaseError
+        ? err
+        : new TursoDatabaseError('تنظیمات اتصال Turso نامعتبر است.', {
+            code: 'TURSO_CONFIG_ERROR',
+            stage: 'config',
+            executionState: 'not_executed',
+            cause: err
+          }),
+      url,
+      authToken,
+      timeoutMs
+    };
+  }
 }
 
 export function createTursoMarketDbFromEnv(env, overrides = {}) {

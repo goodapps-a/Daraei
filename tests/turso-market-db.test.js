@@ -15,9 +15,11 @@ import {
   mapHranaStmtResultToD1,
   createTursoMarketDb,
   getTursoMarketConfigFromEnv,
+  validateTursoMarketConfig,
   createTursoMarketDbFromEnv,
   isGuaranteedPreConnectError,
   classifyHttpExecutionState,
+  extractSqlTableNames,
   analyzeSqlStatement,
   isWriteSql,
   sqlExpectsRows
@@ -37,6 +39,15 @@ import {
   createMarketHistoryStore,
   resolveHistoryAndOpsDbs
 } from '../src/worker/db/market-history-store.js';
+
+import {
+  MIRROR_FAILURE_KEY_PREFIX,
+  MARKET_HISTORY_TABLE_SPECS,
+  createMirrorFailureLedger,
+  summarizeTableForReconciliation,
+  reconcileTableData,
+  reconcileAllMarketHistoryTables
+} from '../src/worker/db/market-history-sync.js';
 
 const ROOT_DIR = process.cwd();
 const TURSO_MIGRATION_PATH = path.join(ROOT_DIR, 'migrations', 'turso', '001_market_history.sql');
@@ -1779,3 +1790,598 @@ test('turso adapter & store: no HTTP error status allows write fallback, while r
     assert.equal(d1.calls.length, 0, `D1 must not mask HTTP ${status} protocol/client error`);
   }
 });
+
+// Helper: minimal real D1-compatible wrapper around node:sqlite DatabaseSync
+function createRealSqliteD1Adapter(db) {
+  function makeStmt(sql, params = []) {
+    return {
+      bind(...nextParams) {
+        return makeStmt(sql, nextParams);
+      },
+      async run() {
+        const info = db.prepare(sql).run(...params);
+        return {
+          success: true,
+          results: [],
+          meta: {
+            changes: Number(info.changes ?? 0),
+            last_row_id: Number(info.lastInsertRowid ?? 0)
+          }
+        };
+      },
+      async all() {
+        const rows = db.prepare(sql).all(...params);
+        return { success: true, results: rows, meta: {} };
+      },
+      async first(colName) {
+        const row = db.prepare(sql).get(...params);
+        if (!row) return null;
+        if (colName !== undefined) return row[colName] ?? null;
+        return row;
+      }
+    };
+  }
+
+  return {
+    raw: db,
+    prepare(sql) {
+      return makeStmt(sql);
+    },
+    async batch(stmts) {
+      const results = [];
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        for (const s of stmts) {
+          results.push(await s.run());
+        }
+        db.exec('COMMIT');
+        return results;
+      } catch (err) {
+        try { db.exec('ROLLBACK'); } catch { /* ignore */ }
+        throw err;
+      }
+    },
+    async exec(sql) {
+      db.exec(sql);
+      const analysis = analyzeSqlStatement(sql);
+      return { count: analysis.statementCount, duration: 0 };
+    }
+  };
+}
+
+// 23. Stage 1: createDualWriteDb.run() must NOT mirror read-only SQL, while mirroring writes & preserving D1 return
+test('stage 1 dual write: run() never mirrors read-only SQL and preserves primary D1 result on mirror writes/errors', async () => {
+  const d1 = makeFakeD1('d1');
+  const turso = makeFakeD1('turso');
+  const mirrorErrors = [];
+  const store = createMarketHistoryStore(
+    { DB: d1, MARKET_HISTORY_DB_MODE: 'dual' },
+    { tursoDb: turso, onMirrorError: (e) => mirrorErrors.push(e) }
+  );
+
+  // Pure read via .run() must NOT touch Turso
+  const readRes = await store.historyDb.prepare('SELECT 1 AS ok').run();
+  assert.equal(readRes.success, true);
+  assert.equal(d1.calls.length, 1);
+  assert.equal(turso.calls.length, 0);
+
+  // Read CTE via .run() must NOT touch Turso
+  await store.historyDb.prepare('WITH x AS (SELECT 1 AS a) SELECT * FROM x').run();
+  assert.equal(d1.calls.length, 2);
+  assert.equal(turso.calls.length, 0);
+
+  // Write via .run() MUST mirror to Turso
+  const writeRes = await store.historyDb.prepare('INSERT INTO price_history_v2 (asset_id, t, price, src) VALUES (?, ?, ?, ?)').bind('btc', 100, 10, 't').run();
+  assert.equal(writeRes.success, true);
+  assert.equal(writeRes.meta.changes, 1);
+  assert.equal(d1.calls.length, 3);
+  assert.equal(turso.calls.length, 1);
+  assert.equal(mirrorErrors.length, 0);
+
+  // Mirror failure on write must NOT fail primary D1 result
+  const failingTurso = {
+    prepare() {
+      return {
+        bind() { return this; },
+        async run() { throw new Error('turso down'); },
+        async all() { throw new Error('turso down'); },
+        async first() { throw new Error('turso down'); }
+      };
+    }
+  };
+  const errEvents = [];
+  const primaryD1 = makeFakeD1('d1');
+  const resilientStore = createMarketHistoryStore(
+    { DB: primaryD1, MARKET_HISTORY_DB_MODE: 'dual' },
+    { tursoDb: failingTurso, onMirrorError: (e) => errEvents.push(e) }
+  );
+  const okPrimary = await resilientStore.historyDb.prepare('UPDATE price_history_v2 SET price = ? WHERE asset_id = ?').bind(20, 'btc').run();
+  assert.equal(okPrimary.success, true);
+  assert.equal(okPrimary.meta.changed_db, true);
+  assert.equal(primaryD1.calls.length, 1);
+  assert.equal(errEvents.length, 1);
+});
+
+// 24. Stage 1: createPrimaryWithFallbackDb.run() classifies SQL instead of hardcoding isWrite: true
+test('stage 1 fallback: run() allows read fallback on ambiguous errors while blocking write fallback', async () => {
+  const d1 = makeFakeD1('d1');
+  const fallbacks = [];
+  const blocked = [];
+  const tursoDb = createTursoMarketDb({
+    url: 'libsql://test.turso.io',
+    authToken: 'tok',
+    fetchImpl: async () => makeJsonResponse('Bad Gateway', { status: 502, ok: false })
+  });
+  const store = createMarketHistoryStore(
+    { DB: d1, MARKET_HISTORY_DB_MODE: 'turso_primary_d1_fallback' },
+    { tursoDb, onFallback: (e) => fallbacks.push(e), onFallbackBlocked: (e) => blocked.push(e) }
+  );
+
+  // Read via .run() safely falls back to D1 on ambiguous 502
+  const readRes = await store.historyDb.prepare('SELECT 1 AS ok').run();
+  assert.equal(readRes.success, true);
+  assert.equal(d1.calls.length, 1);
+  assert.equal(fallbacks.length, 1);
+  assert.equal(blocked.length, 0);
+
+  // Write via .run() fails closed on ambiguous 502
+  await assert.rejects(
+    () => store.historyDb.prepare('DELETE FROM price_history_v2 WHERE asset_id = ?').bind('btc').run(),
+    (err) => err.code === 'TURSO_HTTP_ERROR' && err.executionState === 'ambiguous'
+  );
+  assert.equal(d1.calls.length, 1);
+  assert.equal(blocked.length, 1);
+});
+
+// 25. Stage 1: SQLite string rules, CREATE TRIGGER ... BEGIN ... [CASE ... END] ... END, and exec() count accuracy
+test('stage 1 sql analyzer & exec: handles SQLite quoting, semicolons in strings, triggers with CASE..END, and unclosed bodies', async () => {
+  // Backslash is literal in SQLite, not an escape character; '' escapes single quote
+  const backslashRead = analyzeSqlStatement("SELECT 'a\\'; INSERT INTO price_history_v2 VALUES (1,2,3,'x');");
+  assert.equal(backslashRead.statementCount, 2);
+  assert.equal(backslashRead.isWrite, true);
+
+  const doubledQuoteRead = analyzeSqlStatement("SELECT 'it''s; INSERT INTO t VALUES (1)' AS msg");
+  assert.equal(doubledQuoteRead.statementCount, 1);
+  assert.equal(doubledQuoteRead.isWrite, false);
+
+  // CREATE TRIGGER with internal semicolons and nested CASE ... END is 1 statement and NOT transaction control
+  const triggerSql = `
+    CREATE TRIGGER trg_ph2_check AFTER INSERT ON price_history_v2
+    BEGIN
+      UPDATE price_history_v2
+        SET src = CASE WHEN NEW.src = '' THEN 'unknown' ELSE NEW.src END
+        WHERE asset_id = NEW.asset_id AND t = NEW.t;
+      SELECT 1;
+    END;
+    SELECT 'done;ok';
+  `;
+  const triggerAnalysis = analyzeSqlStatement(triggerSql);
+  assert.equal(triggerAnalysis.statementCount, 2);
+  assert.equal(triggerAnalysis.isWrite, true);
+  assert.equal(triggerAnalysis.hasTransactionControl, false);
+  assert.equal(triggerAnalysis.unterminated, false);
+
+  // Unterminated trigger body fails closed
+  const badTrigger = analyzeSqlStatement('CREATE TRIGGER trg_broken AFTER INSERT ON t BEGIN UPDATE t SET a = 1;');
+  assert.equal(badTrigger.unterminated, true);
+  assert.equal(badTrigger.isWrite, true);
+
+  // Unclosed paren fails closed
+  const badParen = analyzeSqlStatement('SELECT (1 + 2');
+  assert.equal(badParen.unterminated, true);
+  assert.equal(badParen.isWrite, true);
+
+  // extractSqlTableNames extracts bounded lowercase names without exposing raw SQL
+  const tables = extractSqlTableNames('INSERT INTO "Price_History_V2" (asset_id, t) SELECT asset_id, t FROM price_history_hourly WHERE src = \'DROP TABLE users\'');
+  assert.deepEqual(tables.sort(), ['price_history_hourly', 'price_history_v2']);
+
+  // Turso exec() returns accurate statement count (NOT sql.split(';').length)
+  let sentRequests = null;
+  const tursoDb = createTursoMarketDb({
+    url: 'libsql://test.turso.io',
+    authToken: 'tok',
+    fetchImpl: async (_url, init) => {
+      sentRequests = JSON.parse(init.body).requests;
+      return makeJsonResponse({
+        results: [
+          { type: 'ok', response: { type: 'sequence', result: null } },
+          { type: 'ok', response: { type: 'close' } }
+        ]
+      });
+    }
+  });
+  const execRes = await tursoDb.exec(triggerSql);
+  assert.equal(execRes.count, 2);
+  assert.equal(sentRequests[0].type, 'sequence');
+  assert.equal(sentRequests[1].type, 'close');
+});
+
+// 26. Stage 1: Boundary numeric/integer validation (int64, unsafe ints, floats, -0, NaN/Infinity, blobs, nulls, bools)
+test('stage 1 hrana codec: enforces strict int64, count, and last_insert_rowid validation while preserving valid types', () => {
+  // Valid signed 64-bit SQLite bounds
+  assert.equal(decodeHranaValue({ type: 'integer', value: '9223372036854775807' }, { unsafeIntMode: 'string' }), '9223372036854775807');
+  assert.equal(decodeHranaValue({ type: 'integer', value: '-9223372036854775808' }, { unsafeIntMode: 'string' }), '-9223372036854775808');
+  assert.equal(decodeHranaValue({ type: 'integer', value: '9223372036854775807' }, { unsafeIntMode: 'bigint' }), 9223372036854775807n);
+  assert.equal(decodeHranaValue({ type: 'integer', value: '-9223372036854775808' }, { unsafeIntMode: 'bigint' }), -9223372036854775808n);
+
+  // Out-of-range int64 strings must fail
+  assert.throws(() => decodeHranaValue({ type: 'integer', value: '9223372036854775808' }), (err) => err.code === 'TURSO_INVALID_RESPONSE');
+  assert.throws(() => decodeHranaValue({ type: 'integer', value: '-9223372036854775809' }), (err) => err.code === 'TURSO_INVALID_RESPONSE');
+
+  // Encode/decode null, boolean, float, empty & non-empty Uint8Array blobs
+  assert.deepEqual(encodeHranaValue(null), { type: 'null' });
+  assert.deepEqual(encodeHranaValue(true), { type: 'integer', value: '1' });
+  assert.deepEqual(encodeHranaValue(false), { type: 'integer', value: '0' });
+  assert.deepEqual(encodeHranaValue(new Uint8Array([])), { type: 'blob', base64: '' });
+  const encodedBlob = encodeHranaValue(new Uint8Array([1, 2, 255]));
+  assert.equal(encodedBlob.type, 'blob');
+  assert.deepEqual(Array.from(decodeHranaValue(encodedBlob)), [1, 2, 255]);
+  assert.deepEqual(Array.from(decodeHranaValue({ type: 'blob', base64: '' })), []);
+
+  // parseNonNegativeCount rejections via mapHranaStmtResultToD1
+  for (const badCount of [1.5, -1, -0, Number.MAX_SAFE_INTEGER + 1, '1.5', '-1', '9007199254740993']) {
+    assert.throws(
+      () => mapHranaStmtResultToD1({ cols: [], rows: [], affected_row_count: badCount, last_insert_rowid: null }, { wantRows: false }),
+      (err) => err.code === 'TURSO_INVALID_RESPONSE',
+      `affected_row_count=${String(badCount)} must be rejected`
+    );
+  }
+
+  // parseLastInsertRowId rejections
+  for (const badRowId of [1.5, Number.NaN, Number.POSITIVE_INFINITY, -0, 9007199254740992, '9223372036854775808', '-9223372036854775809', '12.3']) {
+    assert.throws(
+      () => mapHranaStmtResultToD1({ cols: [], rows: [], affected_row_count: 1, last_insert_rowid: badRowId }, { wantRows: false }),
+      (err) => err.code === 'TURSO_INVALID_RESPONSE',
+      `last_insert_rowid=${String(badRowId)} must be rejected`
+    );
+  }
+
+  // Valid large last_insert_rowid preserves string / bigint mode
+  const strRowId = mapHranaStmtResultToD1(
+    { cols: [], rows: [], affected_row_count: 1, last_insert_rowid: '9223372036854775807' },
+    { wantRows: false, unsafeIntMode: 'string' }
+  );
+  assert.equal(strRowId.meta.last_row_id, '9223372036854775807');
+
+  const bigRowId = mapHranaStmtResultToD1(
+    { cols: [], rows: [], affected_row_count: 1, last_insert_rowid: '-9223372036854775808' },
+    { wantRows: false, unsafeIntMode: 'bigint' }
+  );
+  assert.equal(bigRowId.meta.last_row_id, -9223372036854775808n);
+});
+
+// 27. Stage 1: Config error isolation & observability across modes
+test('stage 1 config isolation: invalid/missing Turso config never crashes D1 in dual/fallback and throws in turso mode', async () => {
+  // Missing config in dual
+  const d1MissingDual = makeFakeD1('d1');
+  const missingDual = createMarketHistoryStore({
+    DB: d1MissingDual,
+    MARKET_HISTORY_DB_MODE: 'dual'
+  });
+  assert.equal(missingDual.tursoStatus, 'missing_config');
+  assert.equal(missingDual.degradedToD1, true);
+  assert.equal(missingDual.connectionVerified, false);
+  assert.ok(missingDual.tursoDisabledReason);
+  assert.equal((await missingDual.historyDb.prepare('SELECT 1').all()).results[0].source, 'd1');
+
+  // Invalid URL in dual & fallback must NOT crash D1 and MUST invoke onConfigError
+  for (const mode of ['dual', 'turso_primary_d1_fallback']) {
+    const d1 = makeFakeD1('d1');
+    const configErrors = [];
+    const store = createMarketHistoryStore(
+      {
+        DB: d1,
+        MARKET_HISTORY_DB_MODE: mode,
+        TURSO_MARKET_DB_URL: 'ftp://invalid-scheme.example',
+        TURSO_MARKET_AUTH_TOKEN: 'secret-token'
+      },
+      { onConfigError: (e) => configErrors.push(e) }
+    );
+    assert.equal(store.tursoStatus, 'invalid_config');
+    assert.equal(store.degradedToD1, true);
+    assert.equal(store.connectionVerified, false);
+    assert.ok(store.configError instanceof Error);
+    assert.equal(configErrors.length, 1);
+    const res = await store.historyDb.prepare('SELECT 1').all();
+    assert.equal(res.results[0].source, 'd1');
+  }
+
+  // validateTursoMarketConfig directly
+  const partialCfg = validateTursoMarketConfig({ TURSO_MARKET_DB_URL: 'libsql://only-url.turso.io' });
+  assert.equal(partialCfg.status, 'missing_config');
+  assert.equal(partialCfg.configured, false);
+
+  const okCfg = validateTursoMarketConfig({
+    TURSO_MARKET_DB_URL: 'libsql://valid.turso.io',
+    TURSO_MARKET_AUTH_TOKEN: 'tok-123'
+  });
+  assert.equal(okCfg.status, 'valid_config');
+  assert.equal(okCfg.configured, true);
+
+  // Strict turso mode MUST throw explicitly on missing and invalid config
+  assert.throws(
+    () => createMarketHistoryStore({ DB: makeFakeD1('d1'), MARKET_HISTORY_DB_MODE: 'turso' }),
+    (err) => err.code === 'TURSO_NOT_CONFIGURED'
+  );
+  assert.throws(
+    () => createMarketHistoryStore({
+      DB: makeFakeD1('d1'),
+      MARKET_HISTORY_DB_MODE: 'turso',
+      TURSO_MARKET_DB_URL: 'not-a-valid-url',
+      TURSO_MARKET_AUTH_TOKEN: 'tok'
+    }),
+    (err) => err.code === 'TURSO_CONFIG_ERROR'
+  );
+});
+
+// 28. Stage 2: Cloudflare Workers bundling check for market-history-sync.js
+test('stage 2 workers compatibility: market-history-sync.js bundles cleanly with zero node:* imports', async () => {
+  const result = await esbuild({
+    entryPoints: [path.join(ROOT_DIR, 'src/worker/db/market-history-sync.js')],
+    bundle: true,
+    write: false,
+    format: 'esm',
+    platform: 'neutral',
+    mainFields: ['module', 'main'],
+    conditions: ['workerd', 'worker', 'browser', 'import']
+  });
+  const code = result.outputFiles[0].text;
+  assert.ok(code.length > 0);
+  assert.equal(/\bnode:/.test(code), false, 'Bundle must not reference node:* builtins');
+});
+
+// 29. Stage 2: Durable deduplicated Mirror Failure Ledger backed by real D1 kv table
+test('stage 2 mirror ledger: deduplicates failures in real kv table, redacts secrets, omits raw SQL, and protects pending rows on prune', async () => {
+  const db = new DatabaseSync(':memory:');
+  db.exec(fs.readFileSync(D1_SCHEMA_PATH, 'utf8'));
+  const d1 = createRealSqliteD1Adapter(db);
+
+  let fakeNow = 1_700_000_000_000;
+  const ledger = createMirrorFailureLedger(d1, { nowFn: () => fakeNow });
+
+  const failingTurso = {
+    prepare() {
+      return {
+        bind() { return this; },
+        async run() {
+          throw new TursoDatabaseError('Upstream failed Bearer super-secret-jwt-token', {
+            code: 'TURSO_HTTP_ERROR',
+            executionState: 'ambiguous'
+          });
+        },
+        async all() {
+          throw new TursoDatabaseError('Upstream failed Bearer super-secret-jwt-token', {
+            code: 'TURSO_HTTP_ERROR',
+            executionState: 'ambiguous'
+          });
+        },
+        async first() {
+          throw new TursoDatabaseError('Upstream failed Bearer super-secret-jwt-token', {
+            code: 'TURSO_HTTP_ERROR',
+            executionState: 'ambiguous'
+          });
+        }
+      };
+    },
+    async batch() {
+      throw new TursoDatabaseError('Batch failed Bearer batch-secret', {
+        code: 'TURSO_HTTP_ERROR',
+        executionState: 'ambiguous'
+      });
+    },
+    async exec() {
+      throw new TursoDatabaseError('Exec failed Bearer exec-secret', {
+        code: 'TURSO_HTTP_ERROR',
+        executionState: 'ambiguous'
+      });
+    }
+  };
+
+  const store = createMarketHistoryStore(
+    { DB: d1, MARKET_HISTORY_DB_MODE: 'dual' },
+    { tursoDb: failingTurso, mirrorLedger: ledger }
+  );
+
+  // Trigger identical write failure twice -> primary D1 succeeds both times, ledger deduplicates to attempts=2
+  const writeSql = 'INSERT INTO price_history_v2 (asset_id, t, price, src) VALUES (?, ?, ?, ?) ON CONFLICT(asset_id, t) DO UPDATE SET price = excluded.price';
+  await store.historyDb.prepare(writeSql).bind('btc', 1000, 50000, 'live').run();
+  fakeNow += 5000;
+  await store.historyDb.prepare(writeSql).bind('btc', 1000, 51000, 'live').run();
+
+  // Trigger all()/first() RETURNING, batch(), and exec() failures
+  await store.historyDb.prepare('UPDATE price_history_v2 SET price = ? WHERE asset_id = ? AND t = ? RETURNING asset_id').bind(52000, 'btc', 1000).all();
+  await store.historyDb.prepare('UPDATE price_history_v2 SET price = ? WHERE asset_id = ? AND t = ? RETURNING asset_id').bind(53000, 'btc', 1000).first();
+  await store.historyDb.batch([
+    store.historyDb.prepare('INSERT INTO price_history_v2 (asset_id, t, price, src) VALUES (?, ?, ?, ?)').bind('eth', 1000, 3000, 'live')
+  ]);
+  await store.historyDb.exec("INSERT INTO price_history_v2 (asset_id, t, price, src) VALUES ('sol', 1000, 150, 'live');");
+
+  // Confirm primary D1 actually persisted all writes
+  const rowsInD1 = db.prepare('SELECT asset_id, price FROM price_history_v2 ORDER BY asset_id').all().map((r) => ({ ...r }));
+  assert.deepEqual(rowsInD1, [
+    { asset_id: 'btc', price: 53000 },
+    { asset_id: 'eth', price: 3000 },
+    { asset_id: 'sol', price: 150 }
+  ]);
+
+  // Verify ledger entries in real kv table
+  const pending = await ledger.listFailures({ status: 'pending' });
+  assert.equal(pending.length, 5); // deduped run + all + first + batch + exec
+  for (const item of pending) {
+    assert.ok(item.id.startsWith(MIRROR_FAILURE_KEY_PREFIX));
+    assert.ok(item.sqlHash && item.sqlHash.length >= 16);
+    assert.ok(item.tables.includes('price_history_v2'));
+    assert.equal(JSON.stringify(item).includes('super-secret-jwt-token'), false);
+    assert.equal(JSON.stringify(item).includes('batch-secret'), false);
+    assert.equal(JSON.stringify(item).includes('exec-secret'), false);
+    assert.equal(JSON.stringify(item).includes('INSERT INTO price_history_v2'), false, 'Raw SQL must not be stored');
+  }
+
+  const runItem = pending.find((i) => i.op === 'run');
+  assert.equal(runItem.attempts, 2);
+  assert.equal(runItem.lastFailedAt - runItem.firstFailedAt, 5000);
+
+  // Mark one resolved, advance time, and prune -> only resolved item removed; pending preserved
+  const resolved = await ledger.markResolved(runItem.id, { status: 'resolved', note: 'reconciled' });
+  assert.equal(resolved.status, 'resolved');
+
+  fakeNow += 10 * 24 * 60 * 60 * 1000;
+  const pruneRes = await ledger.pruneResolved({ olderThanMs: 7 * 24 * 60 * 60 * 1000 });
+  assert.equal(pruneRes.pruned, 1);
+
+  const remaining = await ledger.listFailures();
+  assert.equal(remaining.length, 4);
+  assert.ok(remaining.every((r) => r.status === 'pending'));
+
+  db.close();
+});
+
+// 30. Stage 2: D1 <-> Turso Reconciliation Engine & gated repair on REAL schema.sql + 001_market_history.sql
+test('stage 2 reconciliation: detects diffs across real schemas, stays read-only by default, gates repairs, and never deletes extra target rows', async () => {
+  const d1Raw = new DatabaseSync(':memory:');
+  const tursoRaw = new DatabaseSync(':memory:');
+  d1Raw.exec(fs.readFileSync(D1_SCHEMA_PATH, 'utf8'));
+  tursoRaw.exec(fs.readFileSync(TURSO_MIGRATION_PATH, 'utf8'));
+
+  const d1 = createRealSqliteD1Adapter(d1Raw);
+  const turso = createRealSqliteD1Adapter(tursoRaw);
+
+  // Seed price_history_hourly (all OHLC cols are NOT NULL DEFAULT 0 in real schema.sql):
+  // - row 1 (btc, 1000, 'live'): identical
+  // - row 2 (btc, 2000, 'live'): mismatched OHLC values
+  // - row 3 (eth, 1000, 'live'): missing in target
+  // - row 4 (sol, 3000, 'live'): extra in target (must NOT be auto-deleted!)
+  const insHourly = `INSERT INTO price_history_hourly
+    (asset_id, bucket_ts, price, open_price, high_price, low_price, samples, src, updated_at, open_ts, close_ts)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
+  d1Raw.prepare(insHourly).run('btc', 1000, 100, 99, 101, 98, 5, 'live', 1001, 1000, 1001);
+  d1Raw.prepare(insHourly).run('btc', 2000, 110, 105, 112, 104, 6, 'live', 2001, 2000, 2001);
+  d1Raw.prepare(insHourly).run('eth', 1000, 200, 198, 205, 195, 3, 'live', 1002, 1000, 1002);
+
+  tursoRaw.prepare(insHourly).run('btc', 1000, 100, 99, 101, 98, 5, 'live', 1001, 1000, 1001);
+  tursoRaw.prepare(insHourly).run('btc', 2000, 109, 105, 115, 101, 6, 'live', 2001, 2000, 2001);
+  tursoRaw.prepare(insHourly).run('sol', 3000, 50, 49, 51, 48, 2, 'live', 3001, 3000, 3001);
+
+  // Seed source_history_daily with differing close_price and NULL vs numeric volume
+  const insSourceDaily = `INSERT INTO source_history_daily
+    (asset_id, day_ts, open_price, high_price, low_price, close_price, volume, ticks, source, upstream_source, currency, unit, quality, date_jalali, imported_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
+  d1Raw.prepare(insSourceDaily).run('gold_18', 1700000000, 3000, 3050, 2980, 3020, 10, 4, 'tabloo', 'tgju', 'IRR', 'gram', 'ok', '1402-08-23', 1700000100);
+  tursoRaw.prepare(insSourceDaily).run('gold_18', 1700000000, 3000, 3050, 2980, 2999, null, 4, 'tabloo', 'tgju', 'IRR', 'gram', 'ok', '1402-08-23', 1700000100);
+
+  // Read-only report (default apply: false) must detect diffs without modifying target
+  const dryReport = await reconcileTableData({
+    sourceDb: d1,
+    targetDb: turso,
+    tableName: 'price_history_hourly'
+  });
+  assert.equal(dryReport.dryRun, true);
+  assert.equal(dryReport.inSync, false);
+  assert.equal(dryReport.counts.source, 3);
+  assert.equal(dryReport.counts.target, 3);
+  assert.equal(dryReport.counts.missingInTarget, 1);
+  assert.equal(dryReport.counts.mismatchedRows, 1);
+  assert.equal(dryReport.counts.extraInTarget, 1);
+  assert.ok(dryReport.perAssetDiffs.eth);
+  assert.ok(dryReport.perAssetDiffs.sol);
+  assert.equal(dryReport.repair.attempted, false);
+  const diffCols = dryReport.samples.mismatchedRows[0].diffCols.map((c) => c.col).sort();
+  assert.deepEqual(diffCols, ['high_price', 'low_price', 'price']);
+  // Confirm target untouched
+  assert.equal(tursoRaw.prepare('SELECT COUNT(*) AS c FROM price_history_hourly WHERE asset_id = ?').get('eth').c, 0);
+
+  // apply: true without confirmRepair: true MUST throw
+  await assert.rejects(
+    () => reconcileTableData({ sourceDb: d1, targetDb: turso, tableName: 'price_history_hourly', apply: true }),
+    /confirmRepair/
+  );
+
+  // apply: true with wrong expectedDiffHash MUST throw
+  await assert.rejects(
+    () => reconcileTableData({
+      sourceDb: d1,
+      targetDb: turso,
+      tableName: 'price_history_hourly',
+      apply: true,
+      confirmRepair: true,
+      expectedDiffHash: 'wrong-hash'
+    }),
+    /expectedDiffHash/
+  );
+
+  // apply: true + confirmRepair: true + matching expectedDiffHash repairs missing & mismatched, preserves extra
+  const repaired = await reconcileTableData({
+    sourceDb: d1,
+    targetDb: turso,
+    tableName: 'price_history_hourly',
+    apply: true,
+    confirmRepair: true,
+    expectedDiffHash: dryReport.diffHash
+  });
+  assert.equal(repaired.repair.attempted, true);
+  assert.equal(repaired.repair.repairedRows, 2);
+  assert.equal(repaired.repair.skippedExtraRows, 1);
+  assert.equal(repaired.repair.errors.length, 0);
+
+  // Re-run read-only report: 0 missing, 0 mismatched, 1 extra preserved!
+  const afterReport = await reconcileTableData({
+    sourceDb: d1,
+    targetDb: turso,
+    tableName: 'price_history_hourly'
+  });
+  assert.equal(afterReport.counts.missingInTarget, 0);
+  assert.equal(afterReport.counts.mismatchedRows, 0);
+  assert.equal(afterReport.counts.extraInTarget, 1);
+  assert.equal(afterReport.inSync, false, 'Extra target row keeps inSync=false for manual review');
+  assert.equal(tursoRaw.prepare('SELECT COUNT(*) AS c FROM price_history_hourly WHERE asset_id = ?').get('sol').c, 1);
+
+  // Full 7-table check covers every table spec cleanly
+  const allReport = await reconcileAllMarketHistoryTables({ sourceDb: d1, targetDb: turso });
+  assert.equal(allReport.dryRun, true);
+  assert.equal(allReport.allInSync, false);
+  assert.deepEqual(Object.keys(allReport.tables).sort(), Object.keys(MARKET_HISTORY_TABLE_SPECS).sort());
+  assert.equal(Object.keys(allReport.tables).length, 7);
+  assert.equal(allReport.tables.source_history_daily.counts.mismatchedRows, 1);
+  assert.equal(allReport.tables.price_history_v2.inSync, true);
+
+  // summarizeTableForReconciliation respects filters
+  const filtered = await summarizeTableForReconciliation(d1, 'price_history_hourly', { assetId: 'btc', fromTs: 1500 });
+  assert.equal(filtered.count, 1);
+  assert.equal(filtered.minTs, 2000);
+  assert.equal(filtered.maxTs, 2000);
+
+  d1Raw.close();
+  tursoRaw.close();
+});
+
+// 31. Stage 2: createMarketHistoryStore({ persistMirrorFailures: true }) wires ledger automatically
+test('stage 2 store integration: persistMirrorFailures automatically records into opsDb kv without throwing', async () => {
+  const db = new DatabaseSync(':memory:');
+  db.exec(fs.readFileSync(D1_SCHEMA_PATH, 'utf8'));
+  const d1 = createRealSqliteD1Adapter(db);
+  const failingTurso = {
+    prepare() {
+      return {
+        bind() { return this; },
+        async run() { throw new Error('mirror boom'); }
+      };
+    }
+  };
+
+  const store = createMarketHistoryStore(
+    { DB: d1, MARKET_HISTORY_DB_MODE: 'dual' },
+    { tursoDb: failingTurso, persistMirrorFailures: true }
+  );
+  assert.ok(store.mirrorLedger);
+
+  const res = await store.historyDb.prepare('INSERT INTO price_history_v2 (asset_id, t, price, src) VALUES (?, ?, ?, ?)').bind('btc', 50, 99, 't').run();
+  assert.equal(res.success, true);
+
+  const failures = await store.mirrorLedger.listFailures({ status: 'pending' });
+  assert.equal(failures.length, 1);
+  assert.equal(failures[0].op, 'run');
+  assert.equal(failures[0].attempts, 1);
+
+  db.close();
+});
+

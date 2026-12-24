@@ -15,9 +15,11 @@ import {
   TursoDatabaseError,
   createTursoMarketDbFromEnv,
   getTursoMarketConfigFromEnv,
+  validateTursoMarketConfig,
   isGuaranteedPreConnectError,
   isWriteSql
 } from './turso-market-db.js';
+import { createMirrorFailureLedger } from './market-history-sync.js';
 
 export const DEFAULT_MARKET_HISTORY_DB_MODE = 'd1';
 
@@ -189,7 +191,16 @@ function safeNotify(callback, payload) {
   }
 }
 
-function createDualWriteDb({ primaryDb, secondaryDb, onMirrorError = null }) {
+function createDualWriteDb({ primaryDb, secondaryDb, onMirrorError = null, mirrorLedger = null }) {
+  async function reportMirrorError(payload) {
+    safeNotify(onMirrorError, payload);
+    if (mirrorLedger && typeof mirrorLedger.recordFailure === 'function') {
+      try {
+        await mirrorLedger.recordFailure(payload);
+      } catch {}
+    }
+  }
+
   function makeStmt(sql, params = []) {
     return {
       __isCompositeStmt: true,
@@ -204,7 +215,7 @@ function createDualWriteDb({ primaryDb, secondaryDb, onMirrorError = null }) {
           try {
             await bindRaw(secondaryDb, sql, params).run();
           } catch (error) {
-            safeNotify(onMirrorError, { op: 'all', sql, error });
+            await reportMirrorError({ op: 'all', sql, error });
           }
         }
         return primaryRes;
@@ -215,18 +226,18 @@ function createDualWriteDb({ primaryDb, secondaryDb, onMirrorError = null }) {
           try {
             await bindRaw(secondaryDb, sql, params).run();
           } catch (error) {
-            safeNotify(onMirrorError, { op: 'first', sql, error });
+            await reportMirrorError({ op: 'first', sql, error });
           }
         }
         return primaryRes;
       },
       async run() {
         const primaryRes = await bindRaw(primaryDb, sql, params).run();
-        if (secondaryDb) {
+        if (isWriteSqlStatement(sql) && secondaryDb) {
           try {
             await bindRaw(secondaryDb, sql, params).run();
           } catch (error) {
-            safeNotify(onMirrorError, { op: 'run', sql, error });
+            await reportMirrorError({ op: 'run', sql, error });
           }
         }
         return primaryRes;
@@ -245,11 +256,18 @@ function createDualWriteDb({ primaryDb, secondaryDb, onMirrorError = null }) {
       const primaryRes = await primaryDb.batch(primaryStmts);
       const hasWrites = statements.some((st) => isWriteSqlStatement(st.sql));
       if (hasWrites && secondaryDb) {
+        // Mirror the entire batch in original order so dependencies and transaction atomicity
+        // between reads/writes inside the batch are preserved faithfully on Turso.
         try {
           const secondaryStmts = statements.map((st) => bindRaw(secondaryDb, st.sql, st.params || []));
           await secondaryDb.batch(secondaryStmts);
         } catch (error) {
-          safeNotify(onMirrorError, { op: 'batch', count: statements.length, error });
+          await reportMirrorError({
+            op: 'batch',
+            count: statements.length,
+            sqls: statements.map((st) => st.sql),
+            error
+          });
         }
       }
       return primaryRes;
@@ -267,7 +285,7 @@ function createDualWriteDb({ primaryDb, secondaryDb, onMirrorError = null }) {
         try {
           await secondaryDb.exec(sql);
         } catch (error) {
-          safeNotify(onMirrorError, { op: 'exec', sql, error });
+          await reportMirrorError({ op: 'exec', sql, error });
         }
       }
       return primaryRes;
@@ -337,7 +355,7 @@ function createPrimaryWithFallbackDb({ primaryDb, fallbackDb, onFallback = null,
         return runWithSafeFallback({
           op: 'run',
           sql,
-          isWrite: true,
+          isWrite: isWriteSqlStatement(sql),
           execPrimary: () => bindRaw(primaryDb, sql, params).run(),
           execFallback: () => bindRaw(fallbackDb, sql, params).run()
         });
@@ -413,7 +431,13 @@ export function createMarketHistoryStore(env, opts = {}) {
       historyDb: opsDb,
       tursoDb: null,
       tursoConfigured: false,
+      tursoStatus: 'disabled_d1_mode',
+      tursoDisabledReason: invalidMode ? `invalid_mode:${configuredMode}` : 'mode_is_d1',
+      configError: null,
+      degradedToD1: false,
+      connectionVerified: false,
       usesTurso: false,
+      mirrorLedger: null,
       resolveDbForTable(tableName) {
         return classifyTableDomain(tableName) === 'history' ? opsDb : opsDb;
       },
@@ -425,25 +449,74 @@ export function createMarketHistoryStore(env, opts = {}) {
 
   let tursoDb = opts.tursoDb || null;
   let tursoConfigured = Boolean(tursoDb);
+  let tursoStatus = tursoDb ? 'injected' : 'missing_config';
+  let tursoDisabledReason = null;
+  let configError = null;
+
   if (!tursoDb) {
-    const cfg = getTursoMarketConfigFromEnv(env);
-    tursoConfigured = cfg.configured;
-    if (cfg.configured) {
-      tursoDb = createTursoMarketDbFromEnv(env, {
-        fetchImpl: opts.fetchImpl ?? null,
-        timeoutMs: opts.timeoutMs,
-        allowInsecureHttp: opts.allowInsecureHttp,
-        unsafeIntMode: opts.unsafeIntMode
-      });
+    const validation = validateTursoMarketConfig(env, {
+      url: opts.url,
+      authToken: opts.authToken,
+      timeoutMs: opts.timeoutMs,
+      allowInsecureHttp: opts.allowInsecureHttp
+    });
+    tursoConfigured = validation.configured;
+    tursoStatus = validation.status;
+    tursoDisabledReason = validation.reason;
+    configError = validation.error;
+
+    if (validation.configured) {
+      try {
+        tursoDb = createTursoMarketDbFromEnv(env, {
+          url: opts.url,
+          authToken: opts.authToken,
+          fetchImpl: opts.fetchImpl ?? null,
+          timeoutMs: opts.timeoutMs,
+          allowInsecureHttp: opts.allowInsecureHttp,
+          unsafeIntMode: opts.unsafeIntMode
+        });
+        tursoStatus = tursoDb ? 'ready' : 'missing_config';
+        if (!tursoDb && !tursoDisabledReason) {
+          tursoDisabledReason = 'client_not_created';
+        }
+      } catch (err) {
+        tursoDb = null;
+        tursoConfigured = false;
+        tursoStatus = 'invalid_config';
+        configError = err instanceof TursoDatabaseError
+          ? err
+          : new TursoDatabaseError('ساخت کلاینت Turso ناموفق بود.', {
+              code: 'TURSO_CONFIG_ERROR',
+              stage: 'config',
+              executionState: 'not_executed',
+              cause: err
+            });
+        tursoDisabledReason = configError.code || 'TURSO_CONFIG_ERROR';
+      }
     }
   }
 
+  const mirrorLedger =
+    opts.mirrorLedger ||
+    (mode === 'dual' && opts.persistMirrorFailures && opsDb
+      ? createMirrorFailureLedger(opsDb)
+      : null);
+
   let historyDb = null;
+  let degradedToD1 = false;
+
   if (mode === 'turso') {
     if (!tursoDb) {
+      if (configError) {
+        throw configError;
+      }
       throw new TursoDatabaseError(
         'حالت دیتابیس تاریخچه روی "turso" تنظیم شده است اما اطلاعات اتصال Turso موجود نیست.',
-        { code: 'TURSO_NOT_CONFIGURED', stage: 'store' }
+        {
+          code: 'TURSO_NOT_CONFIGURED',
+          stage: 'store',
+          executionState: 'not_executed'
+        }
       );
     }
     historyDb = tursoDb;
@@ -457,16 +530,31 @@ export function createMarketHistoryStore(env, opts = {}) {
       });
     } else {
       historyDb = opsDb;
+      degradedToD1 = true;
+      safeNotify(opts.onConfigError, {
+        mode,
+        tursoStatus,
+        reason: tursoDisabledReason || 'missing_config',
+        error: configError
+      });
     }
   } else if (mode === 'dual') {
     if (opsDb && tursoDb) {
       historyDb = createDualWriteDb({
         primaryDb: opsDb,
         secondaryDb: tursoDb,
-        onMirrorError: opts.onMirrorError || null
+        onMirrorError: opts.onMirrorError || null,
+        mirrorLedger
       });
     } else {
       historyDb = opsDb;
+      degradedToD1 = true;
+      safeNotify(opts.onConfigError, {
+        mode,
+        tursoStatus,
+        reason: tursoDisabledReason || 'missing_config',
+        error: configError
+      });
     }
   }
 
@@ -478,7 +566,13 @@ export function createMarketHistoryStore(env, opts = {}) {
     historyDb,
     tursoDb,
     tursoConfigured,
+    tursoStatus,
+    tursoDisabledReason,
+    configError,
+    degradedToD1,
+    connectionVerified: false,
     usesTurso: Boolean(tursoDb),
+    mirrorLedger,
     resolveDbForTable(tableName) {
       return classifyTableDomain(tableName) === 'history' ? historyDb : opsDb;
     },
