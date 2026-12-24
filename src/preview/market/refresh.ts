@@ -25,7 +25,7 @@ function ensureTablooSyncedInPreview(catalogEnv: any, nowSec: number): Promise<a
   tablooSyncPromise = syncTablooCatalogAndPrices(catalogEnv, {
     force: false,
     nowSec,
-    includeHistoryIndex: true
+    includeHistoryIndex: false
   })
     .catch(() => null)
     .finally(() => {

@@ -178,7 +178,58 @@ function splitClientChartGapSegments(points,range='1D',isDomestic=false){
   if(cur.length)segs.push(cur);
   return segs;
 }
-function smoothPath(p){if(p.length<2)return '';let d=`M${p[0][0]},${p[0][1]}`;for(let i=1;i<p.length;i++){d+=` L${p[i][0]},${p[i][1]}`}return d}
+function smoothPath(p){
+  const n=p.length;
+  if(n<2)return '';
+  if(n===2)return `M${p[0][0].toFixed(2)},${p[0][1].toFixed(2)} L${p[1][0].toFixed(2)},${p[1][1].toFixed(2)}`;
+  const dx=[],dy=[],m=[];
+  for(let i=0;i<n-1;i++){
+    const dxi=p[i+1][0]-p[i][0];
+    const dyi=p[i+1][1]-p[i][1];
+    dx.push(dxi);
+    dy.push(dyi);
+    m.push(Math.abs(dxi)>1e-6?dyi/dxi:0);
+  }
+  const t=new Array(n).fill(0);
+  t[0]=m[0];
+  t[n-1]=m[n-2];
+  for(let i=1;i<n-1;i++){
+    if(m[i-1]*m[i]<=0){
+      t[i]=0;
+    }else{
+      t[i]=(m[i-1]+m[i])*0.5;
+    }
+  }
+  for(let i=0;i<n-1;i++){
+    if(Math.abs(m[i])<1e-9){
+      t[i]=0;
+      t[i+1]=0;
+    }else{
+      const a=t[i]/m[i];
+      const b=t[i+1]/m[i];
+      const s=a*a+b*b;
+      if(s>9){
+        const k=3/Math.sqrt(s);
+        t[i]=k*a*m[i];
+        t[i+1]=k*b*m[i];
+      }
+    }
+  }
+  let d=`M${p[0][0].toFixed(2)},${p[0][1].toFixed(2)}`;
+  for(let i=0;i<n-1;i++){
+    const h=dx[i];
+    if(h<=1e-6){
+      d+=` L${p[i+1][0].toFixed(2)},${p[i+1][1].toFixed(2)}`;
+      continue;
+    }
+    const c1x=p[i][0]+h/3;
+    const c1y=p[i][1]+t[i]*h/3;
+    const c2x=p[i+1][0]-h/3;
+    const c2y=p[i+1][1]-t[i+1]*h/3;
+    d+=` C${c1x.toFixed(2)},${c1y.toFixed(2)} ${c2x.toFixed(2)},${c2y.toFixed(2)} ${p[i+1][0].toFixed(2)},${p[i+1][1].toFixed(2)}`;
+  }
+  return d;
+}
 function chartSVG(points,color,fill=true,sparkMode=false,range='1D',isDomestic=false,splitTs=null,bounds=null){
   points=normalizeChartPoints(points);
   if(points.length<2)return '';

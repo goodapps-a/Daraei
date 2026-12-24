@@ -1,0 +1,886 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { build as esbuild } from 'esbuild';
+
+import {
+  TURSO_PIPELINE_PATH,
+  DEFAULT_TURSO_TIMEOUT_MS,
+  TursoDatabaseError,
+  normalizeTursoPipelineUrl,
+  encodeHranaValue,
+  decodeHranaValue,
+  mapHranaStmtResultToD1,
+  createTursoMarketDb,
+  getTursoMarketConfigFromEnv,
+  createTursoMarketDbFromEnv
+} from '../src/worker/db/turso-market-db.js';
+
+import {
+  DEFAULT_MARKET_HISTORY_DB_MODE,
+  MARKET_HISTORY_DB_MODES,
+  MARKET_HISTORY_TABLES,
+  LEGACY_MARKET_HISTORY_TABLES,
+  IMPORTER_DB_BOUNDARY,
+  classifyTableDomain,
+  resolveMarketHistoryMode,
+  getMarketHistoryDbMode,
+  isWriteSqlStatement,
+  createMarketHistoryStore,
+  resolveHistoryAndOpsDbs
+} from '../src/worker/db/market-history-store.js';
+
+const ROOT_DIR = process.cwd();
+const TURSO_MIGRATION_PATH = path.join(ROOT_DIR, 'migrations', 'turso', '001_market_history.sql');
+const D1_SCHEMA_PATH = path.join(ROOT_DIR, 'schema.sql');
+const D1_MIGRATIONS_DIR = path.join(ROOT_DIR, 'migrations');
+
+const EXPECTED_HISTORY_TABLES = [
+  'price_history_v2',
+  'price_history_hourly',
+  'price_history_4h',
+  'price_history_8h',
+  'price_history_daily',
+  'price_history_3d',
+  'source_history_daily'
+];
+
+const EXPECTED_HISTORY_INDEXES = [
+  'idx_ph2_t',
+  'idx_phh_bucket',
+  'idx_ph4h_bucket',
+  'idx_ph8h_bucket',
+  'idx_phd_day',
+  'idx_ph3d_bucket',
+  'idx_shd_day',
+  'idx_shd_asset_src'
+];
+
+function makeJsonResponse(body, { status = 200, ok = status >= 200 && status < 300 } = {}) {
+  return {
+    ok,
+    status,
+    async text() {
+      return typeof body === 'string' ? body : JSON.stringify(body);
+    }
+  };
+}
+
+function makeExecutePipelineOk(stmtResult) {
+  return {
+    baton: null,
+    base_url: null,
+    results: [
+      {
+        type: 'ok',
+        response: { type: 'execute', result: stmtResult }
+      },
+      {
+        type: 'ok',
+        response: { type: 'close' }
+      }
+    ]
+  };
+}
+
+function makeFakeD1(label = 'd1') {
+  const calls = [];
+  function makeStmt(sql, params = []) {
+    return {
+      __label: label,
+      sql,
+      params: params.slice(),
+      bind(...args) {
+        return makeStmt(sql, args);
+      },
+      async all() {
+        calls.push({ op: 'all', sql, params });
+        return { results: [{ source: label, sql }], success: true, meta: { changes: 0 } };
+      },
+      async first(colName) {
+        calls.push({ op: 'first', sql, params, colName });
+        const row = { source: label, value: 42 };
+        return colName ? row[colName] ?? null : row;
+      },
+      async run() {
+        calls.push({ op: 'run', sql, params });
+        return { results: [], success: true, meta: { changes: 1, changed_db: true } };
+      }
+    };
+  }
+  return {
+    calls,
+    prepare(sql) {
+      return makeStmt(sql, []);
+    },
+    async batch(stmts) {
+      calls.push({ op: 'batch', count: stmts.length, sqls: stmts.map((s) => s.sql) });
+      return stmts.map((s) => ({
+        results: [{ source: label, sql: s.sql }],
+        success: true,
+        meta: { changes: isWriteSqlStatement(s.sql) ? 1 : 0 }
+      }));
+    }
+  };
+}
+
+// 1. Adapter construction, URL normalization, and config guards
+test('turso adapter: normalizes libsql/https URLs and rejects unsafe or invalid configs', () => {
+  assert.equal(
+    normalizeTursoPipelineUrl('libsql://malet-market-history-org.turso.io'),
+    `https://malet-market-history-org.turso.io${TURSO_PIPELINE_PATH}`
+  );
+  assert.equal(
+    normalizeTursoPipelineUrl('https://malet-market-history-org.turso.io/'),
+    `https://malet-market-history-org.turso.io${TURSO_PIPELINE_PATH}`
+  );
+  assert.equal(
+    normalizeTursoPipelineUrl('https://malet-market-history-org.turso.io/v2/pipeline?foo=1#bar'),
+    `https://malet-market-history-org.turso.io${TURSO_PIPELINE_PATH}`
+  );
+  assert.equal(
+    normalizeTursoPipelineUrl('http://127.0.0.1:8080'),
+    `http://127.0.0.1:8080${TURSO_PIPELINE_PATH}`
+  );
+  assert.equal(
+    normalizeTursoPipelineUrl('http://turso.internal:8080', { allowInsecureHttp: true }),
+    `http://turso.internal:8080${TURSO_PIPELINE_PATH}`
+  );
+
+  assert.throws(() => normalizeTursoPipelineUrl(''), (err) => err instanceof TursoDatabaseError && err.code === 'TURSO_CONFIG_ERROR');
+  assert.throws(() => normalizeTursoPipelineUrl('http://example.com'), (err) => err.code === 'TURSO_CONFIG_ERROR');
+  assert.throws(() => normalizeTursoPipelineUrl('ws://example.com'), (err) => err.code === 'TURSO_CONFIG_ERROR');
+  assert.throws(() => normalizeTursoPipelineUrl('https://user:pass@example.com'), (err) => err.code === 'TURSO_CONFIG_ERROR');
+
+  assert.throws(
+    () => createTursoMarketDb({ url: 'libsql://db.turso.io', authToken: '' }),
+    (err) => err.code === 'TURSO_CONFIG_ERROR'
+  );
+  assert.throws(
+    () => createTursoMarketDb({ url: 'libsql://db.turso.io', authToken: 'bad\r\ntoken' }),
+    (err) => err.code === 'TURSO_CONFIG_ERROR'
+  );
+
+  const db = createTursoMarketDb({
+    url: 'libsql://malet-market-history-test.turso.io',
+    authToken: 'test-token-value',
+    fetchImpl: async () => makeJsonResponse(makeExecutePipelineOk({ cols: [], rows: [] }))
+  });
+  assert.equal(db.dialect, 'turso-hrana-v2');
+  assert.equal(db.pipelineUrl, 'https://malet-market-history-test.turso.io/v2/pipeline');
+  assert.equal(DEFAULT_TURSO_TIMEOUT_MS, 10000);
+});
+
+// 2. Hrana v2 request payload format
+test('turso adapter: sends official Hrana v2 /v2/pipeline POST payload with Bearer auth', async () => {
+  let captured = null;
+  const db = createTursoMarketDb({
+    url: 'libsql://malet-market-history-test.turso.io',
+    authToken: 'unit-test-secret-token',
+    fetchImpl: async (url, init) => {
+      captured = { url, init, body: JSON.parse(init.body) };
+      return makeJsonResponse(
+        makeExecutePipelineOk({
+          cols: [{ name: 'asset_id', decltype: 'TEXT' }, { name: 'price', decltype: 'REAL' }],
+          rows: [[{ type: 'text', value: 'usd' }, { type: 'float', value: 89500.5 }]],
+          affected_row_count: 0,
+          rows_read: 1,
+          rows_written: 0,
+          query_duration_ms: 1.25
+        })
+      );
+    }
+  });
+
+  const res = await db
+    .prepare('SELECT asset_id, price FROM price_history_v2 WHERE asset_id = ? AND t >= ?')
+    .bind('usd', 1735000000)
+    .all();
+
+  assert.equal(captured.url, 'https://malet-market-history-test.turso.io/v2/pipeline');
+  assert.equal(captured.init.method, 'POST');
+  assert.equal(captured.init.headers.authorization, 'Bearer unit-test-secret-token');
+  assert.equal(captured.init.headers['content-type'], 'application/json');
+  assert.equal(captured.init.headers.accept, 'application/json');
+  assert.deepEqual(captured.body, {
+    requests: [
+      {
+        type: 'execute',
+        stmt: {
+          sql: 'SELECT asset_id, price FROM price_history_v2 WHERE asset_id = ? AND t >= ?',
+          args: [
+            { type: 'text', value: 'usd' },
+            { type: 'integer', value: '1735000000' }
+          ],
+          want_rows: true
+        }
+      },
+      { type: 'close' }
+    ]
+  });
+  assert.equal(res.success, true);
+  assert.deepEqual(res.results, [{ asset_id: 'usd', price: 89500.5 }]);
+});
+
+// 3. bind() immutability & encoding/decoding of SQL parameters
+test('turso adapter: bind() is immutable and encodes/decodes all Hrana v2 value types', async () => {
+  const bytes = new Uint8Array([0, 1, 2, 255]);
+  assert.deepEqual(encodeHranaValue(null), { type: 'null' });
+  assert.deepEqual(encodeHranaValue(undefined), { type: 'null' });
+  assert.deepEqual(encodeHranaValue(true), { type: 'integer', value: '1' });
+  assert.deepEqual(encodeHranaValue(false), { type: 'integer', value: '0' });
+  assert.deepEqual(encodeHranaValue(42), { type: 'integer', value: '42' });
+  assert.deepEqual(encodeHranaValue(9007199254740993n), { type: 'integer', value: '9007199254740993' });
+  assert.deepEqual(encodeHranaValue(12.345), { type: 'float', value: 12.345 });
+  assert.deepEqual(encodeHranaValue('سلام'), { type: 'text', value: 'سلام' });
+  assert.deepEqual(encodeHranaValue(bytes), { type: 'blob', base64: 'AAEC/w==' });
+  assert.deepEqual(encodeHranaValue(bytes.buffer), { type: 'blob', base64: 'AAEC/w==' });
+
+  assert.throws(() => encodeHranaValue(NaN), (err) => err.code === 'TURSO_BIND_ERROR');
+  assert.throws(() => encodeHranaValue(Infinity), (err) => err.code === 'TURSO_BIND_ERROR');
+  assert.throws(() => encodeHranaValue({ nested: 1 }), (err) => err.code === 'TURSO_BIND_ERROR');
+  assert.throws(() => encodeHranaValue(9223372036854775808n), (err) => err.code === 'TURSO_BIND_ERROR');
+
+  assert.equal(decodeHranaValue({ type: 'null' }), null);
+  assert.equal(decodeHranaValue({ type: 'integer', value: '123' }), 123);
+  assert.equal(decodeHranaValue({ type: 'integer', value: '9007199254740993' }), '9007199254740993');
+  assert.equal(
+    decodeHranaValue({ type: 'integer', value: '9007199254740993' }, { unsafeIntMode: 'bigint' }),
+    9007199254740993n
+  );
+  assert.equal(decodeHranaValue({ type: 'float', value: 91234.5678 }), 91234.5678);
+  assert.equal(decodeHranaValue({ type: 'text', value: 'IRT' }), 'IRT');
+  assert.deepEqual(decodeHranaValue({ type: 'blob', base64: 'AAEC/w==' }), bytes);
+
+  const seenArgs = [];
+  const db = createTursoMarketDb({
+    url: 'libsql://test.turso.io',
+    authToken: 'tok',
+    fetchImpl: async (_url, init) => {
+      const payload = JSON.parse(init.body);
+      seenArgs.push(payload.requests[0].stmt.args);
+      return makeJsonResponse(makeExecutePipelineOk({ cols: [], rows: [], affected_row_count: 1 }));
+    }
+  });
+  const base = db.prepare('INSERT INTO price_history_v2 (asset_id, t, price, src) VALUES (?, ?, ?, ?)');
+  const s1 = base.bind('usd', 100, 80000.25, 'a');
+  const s2 = base.bind('eur', 200, 90000.75, 'b');
+  await s1.run();
+  await s2.run();
+
+  assert.equal(base.params.length, 0);
+  assert.equal(seenArgs[0][0].value, 'usd');
+  assert.equal(seenArgs[1][0].value, 'eur');
+  assert.throws(() => db.prepare('   '), (err) => err.code === 'TURSO_INVALID_SQL');
+});
+
+// 4. all(), first(), run(), batch(), exec()
+test('turso adapter: supports all(), first(), run(), transactional batch(), and exec()', async () => {
+  const requestsLog = [];
+  const db = createTursoMarketDb({
+    url: 'libsql://test.turso.io',
+    authToken: 'tok',
+    fetchImpl: async (_url, init) => {
+      const body = JSON.parse(init.body);
+      requestsLog.push(body);
+      const req = body.requests[0];
+      if (req.type === 'execute') {
+        if (req.stmt.want_rows) {
+          if (req.stmt.sql.includes('EMPTY')) {
+            return makeJsonResponse(
+              makeExecutePipelineOk({ cols: [{ name: 'price' }], rows: [] })
+            );
+          }
+          return makeJsonResponse(
+            makeExecutePipelineOk({
+              cols: [{ name: 'asset_id' }, { name: 'price' }],
+              rows: [
+                [{ type: 'text', value: 'gold18' }, { type: 'float', value: 5123456.78 }],
+                [{ type: 'text', value: 'usd' }, { type: 'float', value: 89123.45 }]
+              ],
+              affected_row_count: 0,
+              rows_read: 2
+            })
+          );
+        }
+        return makeJsonResponse(
+          makeExecutePipelineOk({
+            affected_row_count: 1,
+            last_insert_rowid: '77',
+            rows_written: 1
+          })
+        );
+      }
+      if (req.type === 'batch') {
+        const steps = req.batch.steps;
+        return makeJsonResponse({
+          results: [
+            {
+              type: 'ok',
+              response: {
+                type: 'batch',
+                result: {
+                  step_results: steps.map((step, idx) => {
+                    if (step.stmt.sql === 'BEGIN' || step.stmt.sql === 'COMMIT') {
+                      return { cols: [], rows: [], affected_row_count: 0 };
+                    }
+                    if (step.stmt.sql === 'ROLLBACK') return null;
+                    if (step.stmt.want_rows) {
+                      return {
+                        cols: [{ name: 'n' }],
+                        rows: [[{ type: 'integer', value: String(idx) }]],
+                        affected_row_count: 0
+                      };
+                    }
+                    return { affected_row_count: 1, last_insert_rowid: String(idx) };
+                  }),
+                  step_errors: steps.map(() => null)
+                }
+              }
+            },
+            { type: 'ok', response: { type: 'close' } }
+          ]
+        });
+      }
+      if (req.type === 'sequence') {
+        return makeJsonResponse({
+          results: [
+            { type: 'ok', response: { type: 'sequence' } },
+            { type: 'ok', response: { type: 'close' } }
+          ]
+        });
+      }
+      throw new Error('Unexpected request');
+    }
+  });
+
+  const allRes = await db.prepare('SELECT asset_id, price FROM price_history_v2').all();
+  assert.equal(allRes.results.length, 2);
+  assert.equal(allRes.results[0].asset_id, 'gold18');
+
+  const firstRow = await db.prepare('SELECT asset_id, price FROM price_history_v2').first();
+  assert.deepEqual(firstRow, { asset_id: 'gold18', price: 5123456.78 });
+
+  const firstCol = await db.prepare('SELECT asset_id, price FROM price_history_v2').first('price');
+  assert.equal(firstCol, 5123456.78);
+
+  const missingCol = await db.prepare('SELECT asset_id, price FROM price_history_v2').first('nope');
+  assert.equal(missingCol, null);
+
+  const emptyFirst = await db.prepare('SELECT price FROM EMPTY').first();
+  assert.equal(emptyFirst, null);
+
+  const runRes = await db.prepare('INSERT INTO price_history_v2 (asset_id, t, price, src) VALUES (?, ?, ?, ?)').bind('usd', 1, 2, 's').run();
+  assert.equal(requestsLog.at(-1).requests[0].stmt.want_rows, false);
+  assert.equal(runRes.meta.changes, 1);
+  assert.equal(runRes.meta.last_row_id, 77);
+  assert.equal(runRes.meta.changed_db, true);
+
+  // Empty batch does not make a network call
+  const beforeEmptyBatch = requestsLog.length;
+  assert.deepEqual(await db.batch([]), []);
+  assert.equal(requestsLog.length, beforeEmptyBatch);
+
+  // Transactional batch wraps with BEGIN / conditional user steps / COMMIT / conditional ROLLBACK
+  const batchRes = await db.batch([
+    db.prepare('INSERT INTO price_history_v2 (asset_id, t, price, src) VALUES (?, ?, ?, ?)').bind('usd', 10, 100, 's'),
+    db.prepare('SELECT 1 AS n')
+  ]);
+  const batchSteps = requestsLog.at(-1).requests[0].batch.steps;
+  assert.equal(batchSteps.length, 5);
+  assert.equal(batchSteps[0].stmt.sql, 'BEGIN');
+  assert.deepEqual(batchSteps[1].condition, { type: 'ok', step: 0 });
+  assert.deepEqual(batchSteps[2].condition, { type: 'ok', step: 1 });
+  assert.equal(batchSteps[3].stmt.sql, 'COMMIT');
+  assert.deepEqual(batchSteps[3].condition, { type: 'ok', step: 2 });
+  assert.equal(batchSteps[4].stmt.sql, 'ROLLBACK');
+  assert.deepEqual(batchSteps[4].condition, { type: 'not', cond: { type: 'ok', step: 3 } });
+
+  assert.equal(batchRes.length, 2);
+  assert.equal(batchRes[0].meta.changes, 1);
+  assert.deepEqual(batchRes[1].results, [{ n: 2 }]);
+
+  const execRes = await db.exec('SELECT 1; SELECT 2;');
+  assert.equal(execRes.count, 2);
+  assert.equal(requestsLog.at(-1).requests[0].type, 'sequence');
+});
+
+// 5. meta.changes fidelity (critical for INSERT OR IGNORE semantics)
+test('turso adapter: maps meta.changes accurately for duplicate INSERT OR IGNORE and normal writes', () => {
+  const duplicate = mapHranaStmtResultToD1(
+    {
+      affected_row_count: 0,
+      last_insert_rowid: '0',
+      rows_read: 1,
+      rows_written: 0,
+      query_duration_ms: 0.42
+    },
+    { wantRows: false }
+  );
+  assert.equal(duplicate.success, true);
+  assert.equal(duplicate.meta.changes, 0);
+  assert.equal(duplicate.meta.changed_db, false);
+  assert.equal(duplicate.meta.rows_read, 1);
+  assert.equal(duplicate.meta.rows_written, 0);
+  assert.equal(duplicate.meta.duration, 0.42);
+  assert.equal(duplicate.meta.served_by, 'turso-hrana-v2');
+
+  const inserted = mapHranaStmtResultToD1(
+    {
+      affected_row_count: 1,
+      last_insert_rowid: '9007199254740995',
+      rows_read: 0,
+      rows_written: 2,
+      replication_index: 12345
+    },
+    { wantRows: false }
+  );
+  assert.equal(inserted.meta.changes, 1);
+  assert.equal(inserted.meta.changed_db, true);
+  assert.equal(inserted.meta.last_row_id, '9007199254740995');
+  assert.equal(inserted.meta.replication_index, '12345');
+});
+
+// 6. Network errors, HTTP 4xx/5xx, and Timeout handling (without leaking auth token)
+test('turso adapter: handles network errors, HTTP errors, and timeouts without leaking token', async () => {
+  const secretToken = 'super-secret-turso-token-xyz';
+
+  const netDb = createTursoMarketDb({
+    url: 'libsql://test.turso.io',
+    authToken: secretToken,
+    fetchImpl: async () => {
+      throw new TypeError('fetch failed: DNS lookup error');
+    }
+  });
+  await assert.rejects(
+    () => netDb.prepare('SELECT 1').all(),
+    (err) => err instanceof TursoDatabaseError && err.code === 'TURSO_NETWORK_ERROR' && err.retryable === true && !err.message.includes(secretToken)
+  );
+
+  const http401Db = createTursoMarketDb({
+    url: 'libsql://test.turso.io',
+    authToken: secretToken,
+    fetchImpl: async () => makeJsonResponse('Unauthorized', { status: 401, ok: false })
+  });
+  await assert.rejects(
+    () => http401Db.prepare('SELECT 1').all(),
+    (err) => err.code === 'TURSO_HTTP_ERROR' && err.status === 401 && err.retryable === false && !err.message.includes(secretToken)
+  );
+
+  const http503Db = createTursoMarketDb({
+    url: 'libsql://test.turso.io',
+    authToken: secretToken,
+    fetchImpl: async () => makeJsonResponse('Service Unavailable', { status: 503, ok: false })
+  });
+  await assert.rejects(
+    () => http503Db.prepare('SELECT 1').all(),
+    (err) => err.code === 'TURSO_HTTP_ERROR' && err.status === 503 && err.retryable === true
+  );
+
+  const timeoutDb = createTursoMarketDb({
+    url: 'libsql://test.turso.io',
+    authToken: secretToken,
+    timeoutMs: 25,
+    fetchImpl: async (_url, init) =>
+      new Promise((_resolve, reject) => {
+        init.signal.addEventListener('abort', () => {
+          const abortErr = new Error('aborted');
+          abortErr.name = 'AbortError';
+          reject(abortErr);
+        });
+      })
+  });
+  await assert.rejects(
+    () => timeoutDb.prepare('SELECT 1').all(),
+    (err) => err.code === 'TURSO_TIMEOUT' && err.retryable === true
+  );
+});
+
+// 7. Invalid / incomplete responses & partial pipeline / batch failure detection
+test('turso adapter: rejects invalid JSON, incomplete envelopes, pipeline errors, and partial batch failures', async () => {
+  const cases = [
+    { name: 'invalid JSON', body: '{not-json', code: 'TURSO_INVALID_JSON' },
+    { name: 'missing results array', body: { ok: true }, code: 'TURSO_INVALID_RESPONSE' },
+    { name: 'mismatched result length', body: { results: [{ type: 'ok', response: { type: 'execute', result: { cols: [], rows: [] } } }] }, code: 'TURSO_INVALID_RESPONSE' },
+    {
+      name: 'error inside close step',
+      body: {
+        results: [
+          { type: 'ok', response: { type: 'execute', result: { cols: [], rows: [] } } },
+          { type: 'error', error: { message: 'close failed', code: 'STREAM_ERR' } }
+        ]
+      },
+      code: 'TURSO_PIPELINE_ERROR'
+    },
+    {
+      name: 'missing cols/rows on wantRows=true',
+      body: makeExecutePipelineOk({ affected_row_count: 0 }),
+      code: 'TURSO_INVALID_RESPONSE'
+    },
+    {
+      name: 'row width mismatch',
+      body: makeExecutePipelineOk({ cols: [{ name: 'a' }, { name: 'b' }], rows: [[{ type: 'text', value: 'only-one' }]] }),
+      code: 'TURSO_INVALID_RESPONSE'
+    },
+    {
+      name: 'unknown cell type',
+      body: makeExecutePipelineOk({ cols: [{ name: 'a' }], rows: [[{ type: 'mystery', value: 1 }]] }),
+      code: 'TURSO_INVALID_RESPONSE'
+    }
+  ];
+
+  for (const tc of cases) {
+    const db = createTursoMarketDb({
+      url: 'libsql://test.turso.io',
+      authToken: 'tok',
+      fetchImpl: async () => makeJsonResponse(tc.body)
+    });
+    await assert.rejects(
+      () => db.prepare('SELECT a FROM t').all(),
+      (err) => err instanceof TursoDatabaseError && err.code === tc.code,
+      `Failed case: ${tc.name}`
+    );
+  }
+
+  // Partial batch failure (step 1 failed, ROLLBACK ran) must throw, never look successful
+  const failingBatchDb = createTursoMarketDb({
+    url: 'libsql://test.turso.io',
+    authToken: 'tok',
+    fetchImpl: async () =>
+      makeJsonResponse({
+        results: [
+          {
+            type: 'ok',
+            response: {
+              type: 'batch',
+              result: {
+                step_results: [{ cols: [], rows: [] }, null, null, null, { cols: [], rows: [] }],
+                step_errors: [null, { message: 'UNIQUE constraint failed', code: 'SQLITE_CONSTRAINT' }, null, null, null]
+              }
+            }
+          },
+          { type: 'ok', response: { type: 'close' } }
+        ]
+      })
+  });
+  await assert.rejects(
+    () => failingBatchDb.batch([failingBatchDb.prepare('INSERT INTO t VALUES (1)'), failingBatchDb.prepare('INSERT INTO t VALUES (2)')]),
+    (err) => err.code === 'TURSO_BATCH_STEP_ERROR' && err.stepIndex === 0 && err.remoteCode === 'SQLITE_CONSTRAINT'
+  );
+
+  // Batch missing COMMIT result must throw TURSO_BATCH_INCOMPLETE
+  const missingCommitDb = createTursoMarketDb({
+    url: 'libsql://test.turso.io',
+    authToken: 'tok',
+    fetchImpl: async () =>
+      makeJsonResponse({
+        results: [
+          {
+            type: 'ok',
+            response: {
+              type: 'batch',
+              result: {
+                step_results: [{ cols: [], rows: [] }, { affected_row_count: 1 }, null, null],
+                step_errors: [null, null, null, null]
+              }
+            }
+          },
+          { type: 'ok', response: { type: 'close' } }
+        ]
+      })
+  });
+  await assert.rejects(
+    () => missingCommitDb.batch([missingCommitDb.prepare('INSERT INTO t VALUES (1)')]),
+    (err) => err.code === 'TURSO_BATCH_INCOMPLETE'
+  );
+});
+
+// 8. Cloudflare Workers compatibility (neutral/workerd bundle with zero node:* imports)
+test('turso adapter & store: bundle cleanly for Cloudflare Workers with zero node:* dependencies', async () => {
+  const result = await esbuild({
+    entryPoints: [
+      path.join(ROOT_DIR, 'src', 'worker', 'db', 'turso-market-db.js'),
+      path.join(ROOT_DIR, 'src', 'worker', 'db', 'market-history-store.js')
+    ],
+    bundle: true,
+    write: false,
+    format: 'esm',
+    platform: 'neutral',
+    outdir: 'out',
+    conditions: ['workerd', 'worker', 'browser', 'import'],
+    target: ['es2022']
+  });
+
+  assert.equal(result.outputFiles.length, 2);
+  for (const file of result.outputFiles) {
+    assert.equal(
+      /\bfrom\s+["']node:|import\(["']node:/i.test(file.text),
+      false,
+      `Unexpected Node.js built-in import in ${file.path}`
+    );
+  }
+});
+
+// 9. Decimal & numeric precision preservation
+test('turso adapter: preserves decimal precision, negative zero, and unsafe 64-bit integers', async () => {
+  const samples = [
+    0.0000123456789,
+    91234.56789012,
+    5432100.25,
+    123456789.012345
+  ];
+  for (const value of samples) {
+    const encoded = encodeHranaValue(value);
+    assert.deepEqual(encoded, { type: 'float', value });
+    assert.equal(decodeHranaValue(encoded), value);
+  }
+
+  // -0 stays float so sign isn't silently converted to integer 0
+  assert.deepEqual(encodeHranaValue(-0), { type: 'float', value: -0 });
+
+  // Unsafe 64-bit integers are preserved losslessly as string or bigint
+  const unsafe = '9223372036854775807';
+  assert.equal(decodeHranaValue({ type: 'integer', value: unsafe }), unsafe);
+  assert.equal(decodeHranaValue({ type: 'integer', value: unsafe }, { unsafeIntMode: 'bigint' }), 9223372036854775807n);
+});
+
+// 10. Turso schema exact 1:1 parity with active D1 schema & safety rules
+test('turso schema: exact 1:1 parity with all 7 active D1 history tables, columns, PKs, defaults, and indexes', () => {
+  const tursoSql = fs.readFileSync(TURSO_MIGRATION_PATH, 'utf8');
+  const nonComment = tursoSql
+    .split(/\r?\n/)
+    .filter((line) => !line.trim().startsWith('--'))
+    .join('\n');
+
+  assert.equal(
+    /\b(?:DROP\s+TABLE|DROP\s+COLUMN|DROP\s+INDEX|TRUNCATE|DELETE\s+FROM|REPLACE\s+INTO|WITHOUT\s+ROWID)\b/i.test(nonComment),
+    false,
+    'Turso schema must be non-destructive and use standard rowid tables'
+  );
+
+  // Load Turso schema (twice to confirm idempotency)
+  const tursoDb = new DatabaseSync(':memory:');
+  tursoDb.exec(tursoSql);
+  tursoDb.exec(tursoSql);
+
+  // Load D1 schema.sql AND cumulative D1 migrations
+  const d1SchemaDb = new DatabaseSync(':memory:');
+  d1SchemaDb.exec(fs.readFileSync(D1_SCHEMA_PATH, 'utf8'));
+
+  const d1MigDb = new DatabaseSync(':memory:');
+  for (const file of [
+    '001_fix.sql',
+    '002_admin_roles.sql',
+    '004_schema_reconcile.sql',
+    '005_android_app_auth.sql',
+    '006_price_history_source.sql',
+    '007_price_history_rollups.sql',
+    '008_rollup_timestamps.sql',
+    '009_timeframe_buckets.sql',
+    '010_asset_catalog_and_sources.sql'
+  ]) {
+    d1MigDb.exec(fs.readFileSync(path.join(D1_MIGRATIONS_DIR, file), 'utf8'));
+  }
+
+  const getTables = (db) =>
+    db
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
+      .all()
+      .map((r) => r.name);
+
+  assert.deepEqual(getTables(tursoDb), [...EXPECTED_HISTORY_TABLES].sort());
+  assert.equal(getTables(tursoDb).includes('price_history'), false);
+
+  const getCols = (db, table) =>
+    db.prepare(`PRAGMA table_info(${table})`).all().map((c) => ({
+      cid: c.cid,
+      name: c.name,
+      type: c.type,
+      notnull: c.notnull,
+      dflt_value: c.dflt_value,
+      pk: c.pk
+    }));
+
+  const getPkCols = (db, table) =>
+    getCols(db, table)
+      .filter((c) => c.pk > 0)
+      .sort((a, b) => a.pk - b.pk)
+      .map((c) => c.name);
+
+  for (const table of EXPECTED_HISTORY_TABLES) {
+    assert.deepEqual(getCols(tursoDb, table), getCols(d1SchemaDb, table), `Column parity mismatch vs schema.sql for ${table}`);
+    assert.deepEqual(getCols(tursoDb, table), getCols(d1MigDb, table), `Column parity mismatch vs D1 migrations for ${table}`);
+  }
+
+  // Verify exact composite PK differences matching active D1 schema
+  assert.deepEqual(getPkCols(tursoDb, 'price_history_v2'), ['asset_id', 't']);
+  assert.deepEqual(getPkCols(tursoDb, 'price_history_hourly'), ['asset_id', 'bucket_ts', 'src']);
+  assert.deepEqual(getPkCols(tursoDb, 'price_history_4h'), ['asset_id', 'bucket_ts']);
+  assert.deepEqual(getPkCols(tursoDb, 'price_history_8h'), ['asset_id', 'bucket_ts']);
+  assert.deepEqual(getPkCols(tursoDb, 'price_history_daily'), ['asset_id', 'day_ts', 'src']);
+  assert.deepEqual(getPkCols(tursoDb, 'price_history_3d'), ['asset_id', 'bucket_ts']);
+  assert.deepEqual(getPkCols(tursoDb, 'source_history_daily'), ['asset_id', 'day_ts', 'source']);
+
+  // Verify all 8 explicit indexes exist with identical column lists
+  const getExplicitIndexes = (db) =>
+    db
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name NOT LIKE 'sqlite_autoindex_%' ORDER BY name")
+      .all()
+      .map((r) => r.name);
+
+  assert.deepEqual(getExplicitIndexes(tursoDb), [...EXPECTED_HISTORY_INDEXES].sort());
+  for (const idxName of EXPECTED_HISTORY_INDEXES) {
+    const tCols = tursoDb.prepare(`PRAGMA index_info(${idxName})`).all().map((r) => r.name);
+    const dCols = d1SchemaDb.prepare(`PRAGMA index_info(${idxName})`).all().map((r) => r.name);
+    assert.deepEqual(tCols, dCols, `Index column mismatch for ${idxName}`);
+  }
+});
+
+// 11. Zero network requests to Turso in 'd1' mode + all 4 store modes tested
+test('market history store: zero Turso network calls in d1 mode and proper dual/fallback/turso routing', async () => {
+  const originalFetch = globalThis.fetch;
+  let fetchCalls = 0;
+  globalThis.fetch = async () => {
+    fetchCalls += 1;
+    throw new Error('fetch must not be called in d1 mode');
+  };
+
+  try {
+    const d1 = makeFakeD1('d1');
+    const envWithTurso = {
+      DB: d1,
+      MARKET_HISTORY_DB_MODE: 'd1',
+      TURSO_MARKET_DB_URL: 'libsql://should-not-be-called.turso.io',
+      TURSO_MARKET_AUTH_TOKEN: 'unused-token'
+    };
+    const store = createMarketHistoryStore(envWithTurso);
+    assert.equal(store.mode, 'd1');
+    assert.equal(store.usesTurso, false);
+    assert.equal(store.tursoDb, null);
+    assert.equal(store.tursoConfigured, false);
+    assert.equal(store.opsDb, d1);
+    assert.equal(store.historyDb, d1);
+    await store.historyDb.prepare('SELECT 1 FROM price_history_v2').all();
+    assert.equal(fetchCalls, 0);
+    assert.equal(d1.calls.length, 1);
+
+    // Invalid mode fails safe to 'd1'
+    const invalidStore = createMarketHistoryStore({ DB: d1, MARKET_HISTORY_DB_MODE: 'typo_mode' });
+    assert.equal(invalidStore.mode, 'd1');
+    assert.equal(invalidStore.invalidMode, true);
+    assert.equal(invalidStore.usesTurso, false);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+
+  // 'dual': reads from D1 only; writes go to D1 and best-effort mirror to Turso
+  const d1 = makeFakeD1('d1');
+  const turso = makeFakeD1('turso');
+  const mirrorErrors = [];
+  const dualStore = createMarketHistoryStore(
+    { DB: d1, MARKET_HISTORY_DB_MODE: 'dual' },
+    { tursoDb: turso, onMirrorError: (e) => mirrorErrors.push(e) }
+  );
+  assert.equal(dualStore.mode, 'dual');
+  assert.equal(dualStore.usesTurso, true);
+  assert.equal(dualStore.resolveDbForTable('assets'), d1);
+  assert.equal(dualStore.resolveDbForTable('import_jobs'), d1);
+  assert.equal(dualStore.resolveDbForTable('import_progress'), d1);
+  assert.notEqual(dualStore.resolveDbForTable('source_history_daily'), d1);
+
+  const readRes = await dualStore.historyDb.prepare('SELECT * FROM price_history_v2').all();
+  assert.equal(readRes.results[0].source, 'd1');
+  assert.equal(turso.calls.length, 0);
+
+  await dualStore.historyDb.prepare('INSERT INTO price_history_v2 VALUES (1)').run();
+  assert.equal(d1.calls.length, 2);
+  assert.equal(turso.calls.length, 1);
+
+  // Mirror failure must NOT fail primary D1 write
+  const brokenTurso = {
+    prepare() {
+      return {
+        bind() { return this; },
+        async run() { throw new Error('turso mirror down'); }
+      };
+    },
+    async batch() {
+      throw new Error('turso batch mirror down');
+    }
+  };
+  const dualResilient = createMarketHistoryStore(
+    { DB: d1, MARKET_HISTORY_DB_MODE: 'dual' },
+    { tursoDb: brokenTurso, onMirrorError: (e) => mirrorErrors.push(e) }
+  );
+  const okRun = await dualResilient.historyDb.prepare('INSERT INTO price_history_v2 VALUES (2)').run();
+  assert.equal(okRun.success, true);
+  assert.equal(mirrorErrors.length, 1);
+
+  // 'turso_primary_d1_fallback': falls back to D1 on Turso failure
+  const fallbacks = [];
+  const fbStore = createMarketHistoryStore(
+    { DB: d1, MARKET_HISTORY_DB_MODE: 'turso_primary_d1_fallback' },
+    {
+      tursoDb: {
+        prepare() {
+          return {
+            bind() { return this; },
+            async all() { throw new Error('turso unavailable'); },
+            async first() { throw new Error('turso unavailable'); },
+            async run() { throw new Error('turso unavailable'); }
+          };
+        },
+        async batch() { throw new Error('turso batch unavailable'); }
+      },
+      onFallback: (e) => fallbacks.push(e)
+    }
+  );
+  const fbRead = await fbStore.historyDb.prepare('SELECT * FROM price_history_daily').all();
+  assert.equal(fbRead.results[0].source, 'd1');
+  assert.equal(fallbacks.length, 1);
+
+  // 'turso': throws TURSO_NOT_CONFIGURED when credentials are missing
+  assert.throws(
+    () => createMarketHistoryStore({ DB: d1, MARKET_HISTORY_DB_MODE: 'turso' }),
+    (err) => err instanceof TursoDatabaseError && err.code === 'TURSO_NOT_CONFIGURED'
+  );
+  const tursoOnly = createMarketHistoryStore(
+    { DB: d1, MARKET_HISTORY_DB_MODE: 'turso' },
+    { tursoDb: turso }
+  );
+  assert.equal(tursoOnly.historyDb, turso);
+  assert.equal(tursoOnly.opsDb, d1);
+});
+
+// 12. Default system behavior & importer opsDb/historyDb boundary unchanged
+test('market history store: defaults to D1 with zero Turso env required and preserves table domain boundaries', () => {
+  assert.equal(DEFAULT_MARKET_HISTORY_DB_MODE, 'd1');
+  assert.deepEqual(MARKET_HISTORY_DB_MODES, ['d1', 'dual', 'turso_primary_d1_fallback', 'turso']);
+  assert.deepEqual(MARKET_HISTORY_TABLES, EXPECTED_HISTORY_TABLES);
+  assert.deepEqual(LEGACY_MARKET_HISTORY_TABLES, ['price_history']);
+
+  const d1 = makeFakeD1('d1');
+  assert.equal(getMarketHistoryDbMode({}), 'd1');
+  assert.deepEqual(resolveMarketHistoryMode({}), { mode: 'd1', configuredMode: '', invalidMode: false });
+  assert.equal(getTursoMarketConfigFromEnv({}).configured, false);
+  assert.equal(createTursoMarketDbFromEnv({}), null);
+
+  const split = resolveHistoryAndOpsDbs({ DB: d1 });
+  assert.equal(split.mode, 'd1');
+  assert.equal(split.opsDb, d1);
+  assert.equal(split.historyDb, d1);
+  assert.equal(split.tursoConfigured, false);
+  assert.equal(split.usesTurso, false);
+  assert.deepEqual(split.boundary, IMPORTER_DB_BOUNDARY);
+
+  for (const t of EXPECTED_HISTORY_TABLES) {
+    assert.equal(classifyTableDomain(t), 'history');
+  }
+  assert.equal(classifyTableDomain('price_history'), 'legacy_history');
+  for (const t of ['assets', 'import_jobs', 'import_progress', 'sync_status', 'users', 'sessions']) {
+    assert.equal(classifyTableDomain(t), 'ops');
+  }
+  assert.equal(classifyTableDomain('something_else'), 'unknown');
+});

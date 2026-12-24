@@ -342,14 +342,21 @@ body:has(.modal-backdrop.open) .bottom-nav {
   border: none !important;
 }
 .asset-icon-crypto,
-.asset-icon-flag,
-.asset-icon-metal {
+.asset-icon-flag {
   background: transparent !important;
   background-color: transparent !important;
   border: none !important;
   box-shadow: none !important;
   padding: 0 !important;
   overflow: hidden !important;
+}
+.asset-icon-metal {
+  background: transparent !important;
+  background-color: transparent !important;
+  border: none !important;
+  box-shadow: none !important;
+  padding: 0 !important;
+  overflow: visible !important;
 }
 .crypto-logo-img,
 .country-flag-img {
@@ -366,19 +373,19 @@ body:has(.modal-backdrop.open) .bottom-nav {
   box-shadow: 0 1px 4px rgba(0, 0, 0, 0.12) !important;
 }
 .asset-metal-wrap {
-  width: 30px !important;
-  height: 30px !important;
-  max-width: 30px !important;
-  max-height: 30px !important;
+  width: 34px !important;
+  height: 34px !important;
+  max-width: 34px !important;
+  max-height: 34px !important;
   display: grid !important;
   place-items: center !important;
-  filter: drop-shadow(0 2px 4px rgba(0, 0, 0, 0.1));
+  filter: drop-shadow(0 2px 4px rgba(0, 0, 0, 0.12));
 }
 .asset-metal-wrap svg {
-  width: 30px !important;
-  height: 30px !important;
-  max-width: 30px !important;
-  max-height: 30px !important;
+  width: 34px !important;
+  height: 34px !important;
+  max-width: 34px !important;
+  max-height: 34px !important;
   display: block !important;
 }
 .asset-icon-badge {
@@ -873,3 +880,32 @@ body:has(.modal-backdrop.open) .bottom-nav {
   opacity: 0.35;
   cursor: not-allowed;
 }
+
+/* Interactive Portfolio Allocation Legend Color Dots */
+.allocation-legend-row {
+  grid-template-columns: 18px minmax(0, 1fr) auto !important;
+}
+.allocation-legend-row .swatch-btn {
+  width: 14px;
+  height: 14px;
+  border-radius: 5px;
+  border: 1.5px solid rgba(255, 255, 255, 0.45);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.22);
+  padding: 0;
+  margin: 0;
+  cursor: pointer;
+  position: relative;
+  justify-self: center;
+  transition: transform 0.14s ease, box-shadow 0.14s ease;
+}
+.allocation-legend-row .swatch-btn::before {
+  content: '';
+  position: absolute;
+  inset: -8px;
+}
+.allocation-legend-row .swatch-btn:hover,
+.allocation-legend-row .swatch-btn:active {
+  transform: scale(1.22);
+  box-shadow: 0 0 0 3px rgba(252, 213, 53, 0.38);
+}
+

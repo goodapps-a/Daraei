@@ -80,7 +80,7 @@ export function cleanUserData(raw: any, prevAlerts: any[] = []) {
   const s = raw?.settings || {};
   const rawFilter = s.filter === 'gold' ? 'gold_coin' : s.filter === 'global' ? 'index' : s.filter;
   const settings: Record<string, any> = {
-    theme: s.theme === 'dark' ? 'dark' : 'light',
+    theme: s.theme === 'light' ? 'light' : 'dark',
     unit: s.unit === 'rial' ? 'rial' : 'toman',
     privacy: Boolean(s.privacy),
     filter: ['all', 'currency', 'crypto', 'gold_coin', 'metal', 'energy', 'index', 'other', 'watch'].includes(rawFilter)

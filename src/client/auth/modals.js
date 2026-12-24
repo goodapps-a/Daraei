@@ -549,10 +549,7 @@ function loginForm() {
             <span>ورود به پنل مدیریت سامانه</span>
           </button>
         ` : ''}
-        <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
-          <button class="btn btn-soft" type="button" id="logoutBtn" style="height:42px;border-radius:12px;font-size:12px;font-weight:800">خروج از حساب</button>
-          <button class="btn btn-danger" type="button" id="delAccount" style="height:42px;border-radius:12px;font-size:12px;font-weight:700">حذف کامل حساب</button>
-        </div>
+        <button class="btn btn-soft" type="button" id="logoutBtn" style="width:100%;height:42px;border-radius:12px;font-size:12.5px;font-weight:800">خروج از حساب</button>
       </div>
     </div>
   `);
@@ -602,47 +599,4 @@ function loginForm() {
     closeModal();
     toast('از حساب خارج شدی');
   };
-
-  $('#delAccount').onclick = () => askConfirm('حساب کاربری و همهٔ داده‌های ذخیره‌شده بر روی سرور برای همیشه پاک شوند؟', async () => {
-    const prevEmail = state.ownerEmail || state.user?.email || null;
-    try {
-      await api('/api/me', { method: 'DELETE' });
-      setStoredAuthToken('');
-      applying = true;
-      state.user = null;
-      state.ownerEmail = null;
-      state.holdings = [];
-      state.watch = [];
-      state.alerts = [];
-      state.featured = DEFAULT_FEATURED.slice();
-      state.featuredCustomized = false;
-      state.homeView = 'grid';
-      state.remoteRevision = 0;
-      state.dirty = false;
-      state.pendingGuestCleanup = false;
-      state.syncedSig = '';
-      snapshots = [];
-      clearTimeout(syncTimer);
-      clearTimeout(afterLoginTimer);
-      clearAccountPollTimer();
-      syncDirty = false;
-      syncBlocked = false;
-      syncConflict = false;
-      try {
-        localStorage.removeItem('darayi-v5');
-        localStorage.removeItem('darayi-valuations-v1');
-        if (prevEmail) {
-          localStorage.removeItem(acctStateKey(prevEmail));
-          localStorage.removeItem(acctSnapKey(prevEmail));
-          localStorage.removeItem(acctGuestDismissKey(prevEmail));
-        }
-      } catch {}
-      saveLocalOnly();
-      applying = false;
-      renderAll();
-      toast('حساب با موفقیت حذف شد');
-    } catch {
-      toast('حذف حساب انجام نشد.');
-    }
-  });
 }

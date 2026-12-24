@@ -186,7 +186,7 @@ test('client-modules: offline flags, PWA manifest icons, SW precache paths, and 
   const publicDir = path.join(ROOT_DIR, 'public');
   const flagsDir = path.join(publicDir, 'logos', 'flags');
   const flagFiles = fs.readdirSync(flagsDir).filter((f) => f.endsWith('.svg')).sort();
-  assert.equal(flagFiles.length, 38, `Expected 38 fiat SVG flags in public/logos/flags, got ${flagFiles.length}`);
+  assert.equal(flagFiles.length, 39, `Expected 39 fiat SVG flags in public/logos/flags, got ${flagFiles.length}`);
 
   // Verify Service Worker STATIC_ASSETS all exist in public/ (excluding '/')
   const swSrc = fs.readFileSync(path.join(publicDir, 'sw.js'), 'utf8');
@@ -220,7 +220,7 @@ test('client-modules: offline flags, PWA manifest icons, SW precache paths, and 
     const resB = await buildProject({ rootDir: ROOT_DIR, distDir: tmpB, silent: true });
 
     assert.equal(resA.scriptHashCount, 6);
-    assert.equal(resA.flagCount, 38);
+    assert.equal(resA.flagCount, 39);
     assert.equal(resB.scriptHashCount, 6);
 
     const htmlA = fs.readFileSync(path.join(tmpA, 'index.html'), 'utf8');
@@ -511,9 +511,10 @@ test('client-modules (Fix H): offline & hidden-tab suppress all retries, complet
     'switchAccountContext must call clearAccountPollTimer()'
   );
   assert.ok(
-    /\$\('#delAccount'\)\.onclick[\s\S]*?clearAccountPollTimer\(\);/.test(modalsSrc),
-    'delAccount must call clearAccountPollTimer()'
+    /\$\('#logoutBtn'\)\.onclick[\s\S]*?clearAccountPollTimer\(\);/.test(modalsSrc),
+    'logoutBtn must call clearAccountPollTimer()'
   );
+  assert.equal(modalsSrc.includes('id="delAccount"'), false, 'delAccount button must remain removed from profile modal');
   assert.ok(
     /\$\('#clearData'\)\.onclick[\s\S]*?clearAccountPollTimer\(\);/.test(bootstrapSrc),
     'clearData must call clearAccountPollTimer()'
@@ -948,7 +949,8 @@ test('client-modules: Malet rebrand, Dashboard header title, PWA manifest name, 
 
   assert.ok(htmlSrc.includes('<title>مالِت | Malet</title>'));
   assert.ok(htmlSrc.includes('name="apple-mobile-web-app-title" content="Malet"'));
-  assert.ok(htmlSrc.includes('<span class="brand-title">مالِت</span>'));
+  assert.ok(htmlSrc.includes('<span class="brand-title-en" dir="ltr">Malet</span>'));
+  assert.ok(htmlSrc.includes('<span class="brand-title-fa">مالِت</span>'));
   assert.ok(htmlSrc.includes("text: 'Malet'"));
   assert.equal(webManifest.name, 'Malet');
   assert.equal(webManifest.short_name, 'Malet');

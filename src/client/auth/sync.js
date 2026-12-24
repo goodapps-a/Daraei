@@ -73,7 +73,7 @@ function dataSig(d){
   const st=(d.settings&&typeof d.settings==='object')?d.settings:d;
   const pUnit=PORTFOLIO_UNIT_IDS.includes(st.portfolioUnit)?st.portfolioUnit:'toman';
   const hView=st.homeView==='list'?'list':'grid';
-  const sg=`${st.theme==='dark'?'dark':'light'}:${st.unit==='rial'?'rial':'toman'}:${pUnit}:${hView}:${st.privacy?1:0}:${normalizeSyncFilter(st.filter)}`;
+  const sg=`${st.theme==='light'?'light':'dark'}:${st.unit==='rial'?'rial':'toman'}:${pUnit}:${hView}:${st.privacy?1:0}:${normalizeSyncFilter(st.filter)}`;
   return `${h}#${w}#${f}#${a}#${sg}`;
 }
 function hasMeaningfulData(d){
@@ -86,7 +86,7 @@ function hasMeaningfulData(d){
   const featArr=Array.isArray(d.featured)?[...new Set(d.featured.filter(id=>typeof id==='string'&&/^[a-z0-9_]{1,64}$/.test(id)))]:[];
   const hasCustomFeatured=(d.featuredCustomized===true&&featArr.length>0)||(featArr.length>0&&featArr.join(',')!==defFeat);
   const st=(d.settings&&typeof d.settings==='object')?d.settings:d;
-  const hasNonDefaultSettings=Boolean(st&&(st.theme==='dark'||st.unit==='rial'||st.privacy===true||st.homeView==='list'||(st.filter&&st.filter!=='all')||(st.portfolioUnit&&st.portfolioUnit!=='toman')));
+  const hasNonDefaultSettings=Boolean(st&&(st.theme==='light'||st.unit==='rial'||st.privacy===true||st.homeView==='list'||(st.filter&&st.filter!=='all')||(st.portfolioUnit&&st.portfolioUnit!=='toman')));
   return Boolean(hasHoldings||hasWatch||hasAlerts||hasCustomFeatured||hasNonDefaultSettings);
 }
 function readStoredAccount(email){
@@ -198,7 +198,7 @@ function mergeAccountData(serverData,localData){
   const ss=(srv.settings&&typeof srv.settings==='object')?srv.settings:srv;
   const ls=(loc.settings&&typeof loc.settings==='object')?loc.settings:loc;
   const mergedSettings={
-    theme:(ls.theme==='dark'||ss.theme==='dark')?'dark':'light',
+    theme:(ls.theme==='light'||ss.theme==='light')?'light':'dark',
     unit:(ls.unit==='rial'||ss.unit==='rial')?'rial':'toman',
     portfolioUnit:(PORTFOLIO_UNIT_IDS.includes(ls.portfolioUnit)&&ls.portfolioUnit!=='toman')?ls.portfolioUnit:(PORTFOLIO_UNIT_IDS.includes(ss.portfolioUnit)?ss.portfolioUnit:'toman'),
     homeView:(ls.homeView==='list'||ss.homeView==='list')?'list':'grid',
@@ -228,7 +228,7 @@ function buildCleanUserState(u,prevPrefs={}){
     alerts:[],
     featured:DEFAULT_FEATURED.slice(),
     homeView:prevPrefs.homeView==='list'?'list':'grid',
-    theme:prevPrefs.theme==='dark'?'dark':'light',
+    theme:prevPrefs.theme==='light'?'light':'dark',
     unit:prevPrefs.unit==='rial'?'rial':'toman',
     portfolioUnit:PORTFOLIO_UNIT_IDS.includes(prevPrefs.portfolioUnit)?prevPrefs.portfolioUnit:'toman',
     privacy:!!prevPrefs.privacy,
@@ -512,7 +512,7 @@ async function pollRemote(){
   }
 }
 function mergeTriggered(list){if(!Array.isArray(list))return;let ch=false;for(const a of state.alerts){const r=list.find(x=>x.id===a.id);if(r&&((r.triggeredAt||null)!==a.triggeredAt||(r.attempts||0)!==(a.attempts||0))){a.triggeredAt=r.triggeredAt||a.triggeredAt||null;a.attempts=r.attempts||0;ch=true}}if(ch){applying=true;saveLocalOnly();applying=false;renderAlertsPreview()}}
-function applyRemote(d,rev){applying=true;if(rev!==undefined&&rev!==null&&Number.isFinite(Number(rev))){remoteRevision=Number(rev);state.remoteRevision=remoteRevision}state.holdings=Array.isArray(d?.holdings)?d.holdings:[];state.watch=Array.isArray(d?.watch)?d.watch:[];const remoteFeat=Array.isArray(d?.featured)?d.featured.filter(id=>typeof id==='string'&&/^[a-z0-9_]{1,64}$/.test(id)):[];if(remoteFeat.length){state.featured=remoteFeat;state.featuredCustomized=true;}else{state.featured=DEFAULT_FEATURED.slice();state.featuredCustomized=false;}state.alerts=Array.isArray(d?.alerts)?d.alerts:[];if(d&&d.settings&&typeof d.settings==='object'){const s=d.settings;state.theme=s.theme==='dark'?'dark':'light';state.unit=s.unit==='rial'?'rial':'toman';if(PORTFOLIO_UNIT_IDS.includes(s.portfolioUnit))state.portfolioUnit=s.portfolioUnit;if(s.homeView==='list'||s.homeView==='grid')state.homeView=s.homeView;state.privacy=!!s.privacy;state.filter=normalizeSyncFilter(s.filter);}sanitizeState();syncDirty=false;syncBlocked=false;syncConflict=false;needsAfterLoginRetry=false;syncRetryAttempt=0;state.dirty=false;state.pendingGuestCleanup=false;state.remoteRevision=remoteRevision;state.syncedSig=dataSig(state);saveLocalOnly();applying=false;lastPollAt=Date.now();scheduleNextAccountPoll(ACCOUNT_POLL_INTERVAL_MS);renderAll()}
+function applyRemote(d,rev){applying=true;if(rev!==undefined&&rev!==null&&Number.isFinite(Number(rev))){remoteRevision=Number(rev);state.remoteRevision=remoteRevision}state.holdings=Array.isArray(d?.holdings)?d.holdings:[];state.watch=Array.isArray(d?.watch)?d.watch:[];const remoteFeat=Array.isArray(d?.featured)?d.featured.filter(id=>typeof id==='string'&&/^[a-z0-9_]{1,64}$/.test(id)):[];if(remoteFeat.length){state.featured=remoteFeat;state.featuredCustomized=true;}else{state.featured=DEFAULT_FEATURED.slice();state.featuredCustomized=false;}state.alerts=Array.isArray(d?.alerts)?d.alerts:[];if(d&&d.settings&&typeof d.settings==='object'){const s=d.settings;state.theme=s.theme==='light'?'light':'dark';state.unit=s.unit==='rial'?'rial':'toman';if(PORTFOLIO_UNIT_IDS.includes(s.portfolioUnit))state.portfolioUnit=s.portfolioUnit;if(s.homeView==='list'||s.homeView==='grid')state.homeView=s.homeView;state.privacy=!!s.privacy;state.filter=normalizeSyncFilter(s.filter);}sanitizeState();syncDirty=false;syncBlocked=false;syncConflict=false;needsAfterLoginRetry=false;syncRetryAttempt=0;state.dirty=false;state.pendingGuestCleanup=false;state.remoteRevision=remoteRevision;state.syncedSig=dataSig(state);saveLocalOnly();applying=false;lastPollAt=Date.now();scheduleNextAccountPoll(ACCOUNT_POLL_INTERVAL_MS);renderAll()}
 async function afterLogin(){
   if(!state.user?.remote)return;
   const emailLower=String(state.user.email||'').toLowerCase();

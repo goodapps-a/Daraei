@@ -1328,6 +1328,7 @@ function detail(id) {
 
     <div class="page-actions detail-actions">
       <button class="btn btn-lime detail-buy-btn" type="button" id="detailBuy"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg><span>خرید</span></button>
+      <button class="btn btn-soft detail-icon-btn" type="button" id="detailShare" aria-label="اشتراک‌گذاری نمودار" title="اشتراک‌گذاری نمودار"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/></svg></button>
       <button class="btn btn-soft detail-icon-btn" type="button" id="detailCalc" aria-label="محاسبه در ماشین حساب" title="محاسبه در ماشین حساب"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="2" width="16" height="20" rx="2"/><line x1="8" y1="6" x2="16" y2="6"/><line x1="8" y1="10" x2="8.01" y2="10"/><line x1="12" y1="10" x2="12.01" y2="10"/><line x1="16" y1="10" x2="16.01" y2="10"/><line x1="8" y1="14" x2="8.01" y2="14"/><line x1="12" y1="14" x2="12.01" y2="14"/><line x1="16" y1="14" x2="16.01" y2="14"/><line x1="8" y1="18" x2="12" y2="18"/><line x1="16" y1="18" x2="16.01" y2="18"/></svg></button>
       <button class="btn btn-soft detail-icon-btn" type="button" id="detailAlert" aria-label="ثبت هشدار قیمت" title="ثبت هشدار قیمت"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg></button>
       <button class="btn btn-soft detail-icon-btn ${state.featured.includes(id) ? 'detail-watch-active' : ''}" type="button" id="detailWatch" aria-pressed="${state.featured.includes(id)}"></button>
@@ -1346,6 +1347,9 @@ function detail(id) {
   updateDetailWatchBtn(id);
 
   $('#detailBuy').onclick = () => buyForm(null, id);
+  if ($('#detailShare')) $('#detailShare').onclick = () => {
+    if (typeof openAssetShareCard === 'function') openAssetShareCard(a);
+  };
   $('#detailCalc').onclick = () => {
     closeModal();
     convFromId = id;

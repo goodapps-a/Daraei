@@ -283,9 +283,8 @@ export async function resolveArchiveHistory({
       const naId = NERKHARA_MAP[id];
       const targetAnchorSrc = canonicalSrc || liveSrc;
 
-      const needColdFallback = deduped.length < 2;
-      const shouldFetchIm = Boolean(sym) && (targetAnchorSrc === 'iran_market' || targetAnchorSrc === '' || needColdFallback);
-      const shouldFetchNa = Boolean(naId) && (targetAnchorSrc === 'nerkhara' || targetAnchorSrc === '' || needColdFallback);
+      const shouldFetchIm = Boolean(sym);
+      const shouldFetchNa = Boolean(naId);
 
       const [imAnchorSettled, naAnchorSettled] = await Promise.allSettled([
         shouldFetchIm ? fetchImDaily(sym) : Promise.resolve(null),
@@ -338,13 +337,13 @@ export async function resolveArchiveHistory({
               const sameSrcOrContinuous =
                 (canonicalSrc === singleArchive.src) ||
                 crossDomContinuous ||
-                (!canonicalSrc && lastP > 0 && Math.abs(pt[1] - lastP) / lastP <= 0.015);
+                (!canonicalSrc && lastP > 0 && Math.abs(pt[1] - lastP) / lastP <= 0.03);
               if (sameSrcOrContinuous) merged.push(pt);
             }
           }
           if (curPrice > 0 && curTs >= windowStart && curTs <= nowSec + 60 && curTs > (merged.at(-1)?.[0] || 0)) {
             const lastP = merged.at(-1)?.[1] || 0;
-            if (checkLive(singleArchive.src, liveSrc, lastP, curPrice, 0.015)) merged.push([curTs, curPrice]);
+            if (checkLive(singleArchive.src, liveSrc, lastP, curPrice, 0.03)) merged.push([curTs, curPrice]);
           }
           const finalOut = dedupeSortedPairs(merged);
           if (finalOut.length >= 2) {

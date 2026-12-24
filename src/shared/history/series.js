@@ -579,7 +579,7 @@ export function isArchiveAnchorCompatible(anchorSource, seriesSource, anchorLast
   if (sSrc) {
     if (aSrc === sSrc) return relDiff <= 0.20;
     if (isDomesticProviderSource(aSrc) && isDomesticProviderSource(sSrc)) {
-      return relDiff <= Math.max(maxLegacyBridgeDiff, 0.025);
+      return relDiff <= Math.max(maxLegacyBridgeDiff, 0.03);
     }
     return false;
   }

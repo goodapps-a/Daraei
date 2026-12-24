@@ -1118,7 +1118,7 @@ export async function syncTablooCatalogAndPrices(env, {
   force = false,
   nowSec = nowS(),
   fetchJson = null,
-  includeHistoryIndex = true
+  includeHistoryIndex = false
 } = {}) {
   await ensureCatalogSeeded(env, { syncLegacyFeeds: false });
   const db = getDb(env);

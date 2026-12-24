@@ -250,7 +250,7 @@ export function cleanData(b) {
     .filter((a) => a && a.id && known(a.assetId) && (a.direction === 'above' || a.direction === 'below') && a.price > 0 && Number.isFinite(a.price));
   const s = raw.settings && typeof raw.settings === 'object' ? raw.settings : {};
   const settings = {
-    theme: s.theme === 'dark' ? 'dark' : 'light',
+    theme: s.theme === 'light' ? 'light' : 'dark',
     unit: s.unit === 'rial' ? 'rial' : 'toman',
     privacy: !!s.privacy,
     filter: ['all', 'currency', 'gold', 'crypto', 'global'].includes(s.filter) ? s.filter : 'all'

@@ -149,20 +149,11 @@ export async function runCron(env, opts = {}) {
   let tablooHistoryImport = null;
   if (env && env.DB && source === 'cron') {
     try {
-      tablooSync = await syncTablooCatalogAndPrices(env, { force: false, nowSec: t, includeHistoryIndex: true });
+      tablooSync = await syncTablooCatalogAndPrices(env, { force: false, nowSec: t, includeHistoryIndex: false });
     } catch (e) {
       console.error('tabloo periodic sync error:', e?.message);
     }
-    try {
-      tablooHistoryImport = await advanceTablooHistoryImportCron(env, {
-        nowSec: t,
-        maxSymbols: 1,
-        batchSize: 200,
-        maxWritesPerRun: 1000
-      });
-    } catch (e) {
-      console.error('tabloo history cron import error:', e?.message);
-    }
+    // Automatic Tabloo history DB import is disabled per user request; manual admin import remains available.
   }
   return {
     sent,
