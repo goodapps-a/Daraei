@@ -14,7 +14,8 @@
 import {
   TursoDatabaseError,
   createTursoMarketDbFromEnv,
-  getTursoMarketConfigFromEnv
+  getTursoMarketConfigFromEnv,
+  isGuaranteedPreConnectError
 } from './turso-market-db.js';
 
 export const DEFAULT_MARKET_HISTORY_DB_MODE = 'd1';
@@ -106,8 +107,84 @@ export function getMarketHistoryDbMode(env) {
   return resolveMarketHistoryMode(env).mode;
 }
 
+const NON_FALLBACK_INPUT_CODES = new Set([
+  'TURSO_BIND_ERROR',
+  'TURSO_INVALID_SQL',
+  'TURSO_INVALID_BATCH'
+]);
+
+const REMOTE_SQL_ERROR_CODES = new Set([
+  'TURSO_PIPELINE_ERROR',
+  'TURSO_BATCH_STEP_ERROR'
+]);
+
+const PRE_EXECUTION_CONFIG_CODES = new Set([
+  'TURSO_CONFIG_ERROR',
+  'TURSO_NOT_CONFIGURED'
+]);
+
+function stripSqlCommentsAndLiterals(sql) {
+  return String(sql || '')
+    .replace(/\/\*[\s\S]*?\*\//g, ' ')
+    .replace(/--[^\r\n]*/g, ' ')
+    .replace(/'(?:''|[^'])*'/g, "''");
+}
+
 export function isWriteSqlStatement(sql) {
-  return !/^\s*(?:SELECT|PRAGMA|WITH|EXPLAIN)\b/i.test(String(sql || ''));
+  const cleaned = stripSqlCommentsAndLiterals(sql).trim();
+  if (!cleaned) return false;
+  if (/^(?:SELECT|EXPLAIN)\b/i.test(cleaned)) {
+    return false;
+  }
+  if (/^PRAGMA\b/i.test(cleaned)) {
+    return /=/.test(cleaned);
+  }
+  if (/^WITH\b/i.test(cleaned)) {
+    return /\b(?:INSERT|UPDATE|DELETE|REPLACE)\b/i.test(cleaned);
+  }
+  return true;
+}
+
+/**
+ * Determines whether a failed Turso operation may safely fall back to D1.
+ *
+ * Rules:
+ * - Caller/SQL/input bugs and remote SQL/constraint errors NEVER fall back (read or write).
+ * - Verified pre-execution failures (config errors, pre-connect network errors,
+ *   pre-execution HTTP rejections like 401/403/404/405/413/415/429) may safely fall back.
+ * - Ambiguous failures (timeouts, response-body errors, invalid JSON/envelope,
+ *   incomplete batch, 5xx/408, unverified network errors, unknown errors):
+ *   ALLOWED for side-effect-free reads, BLOCKED for writes to prevent duplicate/divergent writes.
+ */
+export function classifyTursoFallbackEligibility(error, { isWrite = false } = {}) {
+  const code = error && typeof error === 'object' && typeof error.code === 'string' ? error.code : '';
+  const executionState =
+    error && typeof error === 'object' && typeof error.executionState === 'string'
+      ? error.executionState
+      : null;
+
+  if (NON_FALLBACK_INPUT_CODES.has(code)) {
+    return { allow: false, reason: 'client_input_error', executionState: executionState || 'not_executed' };
+  }
+
+  if (REMOTE_SQL_ERROR_CODES.has(code) || executionState === 'failed_remote') {
+    return { allow: false, reason: 'remote_sql_or_protocol_error', executionState: 'failed_remote' };
+  }
+
+  if (PRE_EXECUTION_CONFIG_CODES.has(code)) {
+    return { allow: true, reason: 'pre_execution_config_error', executionState: 'not_executed' };
+  }
+
+  if (executionState === 'not_executed' || isGuaranteedPreConnectError(error)) {
+    return { allow: true, reason: 'pre_execution_connection_or_http_error', executionState: 'not_executed' };
+  }
+
+  // Anything else is treated conservatively as ambiguous execution outcome.
+  if (isWrite) {
+    return { allow: false, reason: 'ambiguous_write_outcome', executionState: 'ambiguous' };
+  }
+
+  return { allow: true, reason: 'safe_read_fallback', executionState: 'ambiguous' };
 }
 
 function bindRaw(db, sql, params) {
@@ -175,7 +252,38 @@ function createDualWriteDb({ primaryDb, secondaryDb, onMirrorError = null }) {
   };
 }
 
-function createPrimaryWithFallbackDb({ primaryDb, fallbackDb, onFallback = null }) {
+function createPrimaryWithFallbackDb({ primaryDb, fallbackDb, onFallback = null, onFallbackBlocked = null }) {
+  async function runWithSafeFallback({ op, sql = undefined, count = undefined, isWrite, execPrimary, execFallback }) {
+    try {
+      return await execPrimary();
+    } catch (error) {
+      if (!fallbackDb) throw error;
+      const decision = classifyTursoFallbackEligibility(error, { isWrite });
+      if (!decision.allow) {
+        safeNotify(onFallbackBlocked, {
+          op,
+          ...(sql !== undefined ? { sql } : {}),
+          ...(count !== undefined ? { count } : {}),
+          isWrite,
+          reason: decision.reason,
+          executionState: decision.executionState,
+          error
+        });
+        throw error;
+      }
+      safeNotify(onFallback, {
+        op,
+        ...(sql !== undefined ? { sql } : {}),
+        ...(count !== undefined ? { count } : {}),
+        isWrite,
+        reason: decision.reason,
+        executionState: decision.executionState,
+        error
+      });
+      return execFallback();
+    }
+  }
+
   function makeStmt(sql, params = []) {
     return {
       __isCompositeStmt: true,
@@ -185,31 +293,31 @@ function createPrimaryWithFallbackDb({ primaryDb, fallbackDb, onFallback = null 
         return makeStmt(sql, args);
       },
       async all() {
-        try {
-          return await bindRaw(primaryDb, sql, params).all();
-        } catch (error) {
-          if (!fallbackDb) throw error;
-          safeNotify(onFallback, { op: 'all', sql, error });
-          return bindRaw(fallbackDb, sql, params).all();
-        }
+        return runWithSafeFallback({
+          op: 'all',
+          sql,
+          isWrite: isWriteSqlStatement(sql),
+          execPrimary: () => bindRaw(primaryDb, sql, params).all(),
+          execFallback: () => bindRaw(fallbackDb, sql, params).all()
+        });
       },
       async first(colName) {
-        try {
-          return await bindRaw(primaryDb, sql, params).first(colName);
-        } catch (error) {
-          if (!fallbackDb) throw error;
-          safeNotify(onFallback, { op: 'first', sql, error });
-          return bindRaw(fallbackDb, sql, params).first(colName);
-        }
+        return runWithSafeFallback({
+          op: 'first',
+          sql,
+          isWrite: isWriteSqlStatement(sql),
+          execPrimary: () => bindRaw(primaryDb, sql, params).first(colName),
+          execFallback: () => bindRaw(fallbackDb, sql, params).first(colName)
+        });
       },
       async run() {
-        try {
-          return await bindRaw(primaryDb, sql, params).run();
-        } catch (error) {
-          if (!fallbackDb) throw error;
-          safeNotify(onFallback, { op: 'run', sql, error });
-          return bindRaw(fallbackDb, sql, params).run();
-        }
+        return runWithSafeFallback({
+          op: 'run',
+          sql,
+          isWrite: true,
+          execPrimary: () => bindRaw(primaryDb, sql, params).run(),
+          execFallback: () => bindRaw(fallbackDb, sql, params).run()
+        });
       }
     };
   }
@@ -221,15 +329,18 @@ function createPrimaryWithFallbackDb({ primaryDb, fallbackDb, onFallback = null 
     },
     async batch(statements) {
       if (!Array.isArray(statements) || statements.length === 0) return [];
+      const hasWrites = statements.some((st) => isWriteSqlStatement(st.sql));
       const primaryStmts = statements.map((st) => bindRaw(primaryDb, st.sql, st.params || []));
-      try {
-        return await primaryDb.batch(primaryStmts);
-      } catch (error) {
-        if (!fallbackDb) throw error;
-        safeNotify(onFallback, { op: 'batch', count: statements.length, error });
-        const fallbackStmts = statements.map((st) => bindRaw(fallbackDb, st.sql, st.params || []));
-        return fallbackDb.batch(fallbackStmts);
-      }
+      return runWithSafeFallback({
+        op: 'batch',
+        count: statements.length,
+        isWrite: hasWrites,
+        execPrimary: () => primaryDb.batch(primaryStmts),
+        execFallback: () => {
+          const fallbackStmts = statements.map((st) => bindRaw(fallbackDb, st.sql, st.params || []));
+          return fallbackDb.batch(fallbackStmts);
+        }
+      });
     }
   };
 }
@@ -291,7 +402,8 @@ export function createMarketHistoryStore(env, opts = {}) {
       historyDb = createPrimaryWithFallbackDb({
         primaryDb: tursoDb,
         fallbackDb: opsDb,
-        onFallback: opts.onFallback || null
+        onFallback: opts.onFallback || null,
+        onFallbackBlocked: opts.onFallbackBlocked || null
       });
     } else {
       historyDb = opsDb;

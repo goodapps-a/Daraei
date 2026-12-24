@@ -15,7 +15,9 @@ import {
   mapHranaStmtResultToD1,
   createTursoMarketDb,
   getTursoMarketConfigFromEnv,
-  createTursoMarketDbFromEnv
+  createTursoMarketDbFromEnv,
+  isGuaranteedPreConnectError,
+  classifyHttpExecutionState
 } from '../src/worker/db/turso-market-db.js';
 
 import {
@@ -25,6 +27,7 @@ import {
   LEGACY_MARKET_HISTORY_TABLES,
   IMPORTER_DB_BOUNDARY,
   classifyTableDomain,
+  classifyTursoFallbackEligibility,
   resolveMarketHistoryMode,
   getMarketHistoryDbMode,
   isWriteSqlStatement,
@@ -456,7 +459,30 @@ test('turso adapter: handles network errors, HTTP errors, and timeouts without l
   });
   await assert.rejects(
     () => netDb.prepare('SELECT 1').all(),
-    (err) => err instanceof TursoDatabaseError && err.code === 'TURSO_NETWORK_ERROR' && err.retryable === true && !err.message.includes(secretToken)
+    (err) =>
+      err instanceof TursoDatabaseError &&
+      err.code === 'TURSO_NETWORK_ERROR' &&
+      err.executionState === 'ambiguous' &&
+      err.retryable === false &&
+      !err.message.includes(secretToken)
+  );
+
+  const preConnectDb = createTursoMarketDb({
+    url: 'libsql://test.turso.io',
+    authToken: secretToken,
+    fetchImpl: async () => {
+      const cause = Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' });
+      throw new TypeError('fetch failed', { cause });
+    }
+  });
+  await assert.rejects(
+    () => preConnectDb.prepare('SELECT 1').all(),
+    (err) =>
+      err instanceof TursoDatabaseError &&
+      err.code === 'TURSO_NETWORK_ERROR' &&
+      err.executionState === 'not_executed' &&
+      err.retryable === true &&
+      !err.message.includes(secretToken)
   );
 
   const http401Db = createTursoMarketDb({
@@ -466,7 +492,12 @@ test('turso adapter: handles network errors, HTTP errors, and timeouts without l
   });
   await assert.rejects(
     () => http401Db.prepare('SELECT 1').all(),
-    (err) => err.code === 'TURSO_HTTP_ERROR' && err.status === 401 && err.retryable === false && !err.message.includes(secretToken)
+    (err) =>
+      err.code === 'TURSO_HTTP_ERROR' &&
+      err.status === 401 &&
+      err.executionState === 'not_executed' &&
+      err.retryable === false &&
+      !err.message.includes(secretToken)
   );
 
   const http503Db = createTursoMarketDb({
@@ -476,7 +507,11 @@ test('turso adapter: handles network errors, HTTP errors, and timeouts without l
   });
   await assert.rejects(
     () => http503Db.prepare('SELECT 1').all(),
-    (err) => err.code === 'TURSO_HTTP_ERROR' && err.status === 503 && err.retryable === true
+    (err) =>
+      err.code === 'TURSO_HTTP_ERROR' &&
+      err.status === 503 &&
+      err.executionState === 'ambiguous' &&
+      err.retryable === true
   );
 
   const timeoutDb = createTursoMarketDb({
@@ -883,4 +918,346 @@ test('market history store: defaults to D1 with zero Turso env required and pres
     assert.equal(classifyTableDomain(t), 'ops');
   }
   assert.equal(classifyTableDomain('something_else'), 'unknown');
+});
+
+// 13. Timeout lifecycle: initial fetch, stalled response body reading, cancellation & resource cleanup
+test('turso adapter: enforces timeout across initial fetch and response body reading with full abort/timer cleanup', async () => {
+  // 13a. Timeout during initial HTTP response + verifies signal aborted
+  let initialSignal = null;
+  const initialTimeoutDb = createTursoMarketDb({
+    url: 'libsql://test.turso.io',
+    authToken: 'tok',
+    timeoutMs: 30,
+    fetchImpl: async (_url, init) => {
+      initialSignal = init.signal;
+      return new Promise(() => {}); // Never resolves (even without listening to abort)
+    }
+  });
+  await assert.rejects(
+    () => initialTimeoutDb.prepare('SELECT 1').all(),
+    (err) =>
+      err instanceof TursoDatabaseError &&
+      err.code === 'TURSO_TIMEOUT' &&
+      err.stage === 'network' &&
+      err.executionState === 'ambiguous' &&
+      err.retryable === true
+  );
+  assert.equal(initialSignal.aborted, true);
+
+  // 13b. Timeout during response.text() when body stalls AND honors AbortSignal
+  let bodySignal = null;
+  let bodyCancelCount = 0;
+  const abortAwareBodyTimeoutDb = createTursoMarketDb({
+    url: 'libsql://test.turso.io',
+    authToken: 'tok',
+    timeoutMs: 30,
+    fetchImpl: async (_url, init) => {
+      bodySignal = init.signal;
+      return {
+        ok: true,
+        status: 200,
+        body: {
+          cancel() {
+            bodyCancelCount += 1;
+            return Promise.resolve();
+          }
+        },
+        text() {
+          return new Promise((_resolve, reject) => {
+            init.signal.addEventListener('abort', () => {
+              const e = new Error('body read aborted');
+              e.name = 'AbortError';
+              reject(e);
+            }, { once: true });
+          });
+        }
+      };
+    }
+  });
+  await assert.rejects(
+    () => abortAwareBodyTimeoutDb.prepare('SELECT 1').all(),
+    (err) =>
+      err instanceof TursoDatabaseError &&
+      err.code === 'TURSO_TIMEOUT' &&
+      err.stage === 'http' &&
+      err.executionState === 'ambiguous' &&
+      err.retryable === true
+  );
+  assert.equal(bodySignal.aborted, true);
+  assert.ok(bodyCancelCount >= 1, 'Expected response.body.cancel() to be called on body timeout');
+
+  // 13c. Timeout during response.text() when body IGNORES AbortSignal
+  let ignoredBodySignal = null;
+  let ignoredBodyCancelCount = 0;
+  const stubbornBodyTimeoutDb = createTursoMarketDb({
+    url: 'libsql://test.turso.io',
+    authToken: 'tok',
+    timeoutMs: 30,
+    fetchImpl: async (_url, init) => {
+      ignoredBodySignal = init.signal;
+      return {
+        ok: true,
+        status: 200,
+        body: {
+          cancel() {
+            ignoredBodyCancelCount += 1;
+            return Promise.resolve();
+          }
+        },
+        text() {
+          return new Promise(() => {}); // Hangs indefinitely, ignores AbortSignal
+        }
+      };
+    }
+  });
+  await assert.rejects(
+    () => stubbornBodyTimeoutDb.prepare('INSERT INTO price_history_v2 VALUES (1, 2, 3, "x")').run(),
+    (err) =>
+      err instanceof TursoDatabaseError &&
+      err.code === 'TURSO_TIMEOUT' &&
+      err.stage === 'http' &&
+      err.executionState === 'ambiguous'
+  );
+  assert.equal(ignoredBodySignal.aborted, true);
+  assert.ok(ignoredBodyCancelCount >= 1, 'Expected response.body.cancel() to be called even when text() ignores AbortSignal');
+
+  // 13d. Timer is cleared in both success and failure paths (no leaked timers)
+  const origSetTimeout = globalThis.setTimeout;
+  const origClearTimeout = globalThis.clearTimeout;
+  let createdTimers = 0;
+  let clearedTimers = 0;
+  globalThis.setTimeout = (...args) => {
+    createdTimers += 1;
+    return origSetTimeout(...args);
+  };
+  globalThis.clearTimeout = (id) => {
+    clearedTimers += 1;
+    return origClearTimeout(id);
+  };
+  try {
+    const okDb = createTursoMarketDb({
+      url: 'libsql://test.turso.io',
+      authToken: 'tok',
+      timeoutMs: 5000,
+      fetchImpl: async () => makeJsonResponse(makeExecutePipelineOk({ cols: [{ name: 'x' }], rows: [[{ type: 'integer', value: '1' }]] }))
+    });
+    const okRes = await okDb.prepare('SELECT 1 AS x').all();
+    assert.deepEqual(okRes.results, [{ x: 1 }]);
+
+    const badJsonDb = createTursoMarketDb({
+      url: 'libsql://test.turso.io',
+      authToken: 'tok',
+      timeoutMs: 5000,
+      fetchImpl: async () => makeJsonResponse('not-valid-json')
+    });
+    await assert.rejects(
+      () => badJsonDb.prepare('SELECT 1 AS x').all(),
+      (err) => err.code === 'TURSO_INVALID_JSON' && err.executionState === 'ambiguous'
+    );
+  } finally {
+    globalThis.setTimeout = origSetTimeout;
+    globalThis.clearTimeout = origClearTimeout;
+  }
+  assert.equal(createdTimers, 2);
+  assert.equal(clearedTimers, 2);
+});
+
+// 14. Error executionState classification (pre-execution vs ambiguous vs remote SQL error)
+test('turso adapter & store: classifies pre-execution, ambiguous, and remote SQL errors accurately', () => {
+  assert.equal(isGuaranteedPreConnectError(Object.assign(new Error('refused'), { code: 'ECONNREFUSED' })), true);
+  assert.equal(isGuaranteedPreConnectError(new TypeError('fetch failed', { cause: { code: 'ENOTFOUND' } })), true);
+  assert.equal(isGuaranteedPreConnectError(new TypeError('fetch failed', { cause: { code: 'ECONNRESET' } })), false);
+  assert.equal(isGuaranteedPreConnectError(Object.assign(new Error('aborted'), { name: 'AbortError' })), false);
+  assert.equal(isGuaranteedPreConnectError(new TypeError('fetch failed')), false);
+
+  assert.equal(classifyHttpExecutionState(401), 'not_executed');
+  assert.equal(classifyHttpExecutionState(403), 'not_executed');
+  assert.equal(classifyHttpExecutionState(429), 'not_executed');
+  assert.equal(classifyHttpExecutionState(400), 'failed_remote');
+  assert.equal(classifyHttpExecutionState(422), 'failed_remote');
+  assert.equal(classifyHttpExecutionState(408), 'ambiguous');
+  assert.equal(classifyHttpExecutionState(500), 'ambiguous');
+  assert.equal(classifyHttpExecutionState(502), 'ambiguous');
+  assert.equal(classifyHttpExecutionState(503), 'ambiguous');
+  assert.equal(classifyHttpExecutionState(504), 'ambiguous');
+
+  // SQL/input errors never fall back on reads or writes
+  for (const code of ['TURSO_PIPELINE_ERROR', 'TURSO_BATCH_STEP_ERROR', 'TURSO_BIND_ERROR', 'TURSO_INVALID_SQL', 'TURSO_INVALID_BATCH']) {
+    const err = new TursoDatabaseError('bad', { code, executionState: code.includes('PIPELINE') || code.includes('STEP') ? 'failed_remote' : 'not_executed' });
+    assert.equal(classifyTursoFallbackEligibility(err, { isWrite: false }).allow, false);
+    assert.equal(classifyTursoFallbackEligibility(err, { isWrite: true }).allow, false);
+  }
+
+  // Verified pre-execution errors may safely fall back on both reads and writes
+  const preExecErr = new TursoDatabaseError('refused', { code: 'TURSO_NETWORK_ERROR', executionState: 'not_executed' });
+  assert.equal(classifyTursoFallbackEligibility(preExecErr, { isWrite: false }).allow, true);
+  assert.equal(classifyTursoFallbackEligibility(preExecErr, { isWrite: true }).allow, true);
+
+  // Ambiguous errors: allowed on reads, blocked on writes
+  const ambiguousErr = new TursoDatabaseError('timeout', { code: 'TURSO_TIMEOUT', executionState: 'ambiguous' });
+  assert.equal(classifyTursoFallbackEligibility(ambiguousErr, { isWrite: false }).allow, true);
+  assert.equal(classifyTursoFallbackEligibility(ambiguousErr, { isWrite: true }).allow, false);
+
+  // Hardened write detection including CTE writes and mutating PRAGMAs
+  assert.equal(isWriteSqlStatement('SELECT * FROM price_history_v2 WHERE updated_at > 0'), false);
+  assert.equal(isWriteSqlStatement('/* c */ WITH a AS (SELECT 1) SELECT * FROM a'), false);
+  assert.equal(isWriteSqlStatement("SELECT 'INSERT INTO x' AS label"), false);
+  assert.equal(isWriteSqlStatement('PRAGMA table_info(price_history_v2)'), false);
+  assert.equal(isWriteSqlStatement('PRAGMA user_version = 2'), true);
+  assert.equal(isWriteSqlStatement('WITH cte AS (SELECT 1) INSERT INTO price_history_v2 VALUES (1, 2, 3, "")'), true);
+  assert.equal(isWriteSqlStatement('WITH cte AS (SELECT 1) UPDATE price_history_v2 SET price = 1'), true);
+  assert.equal(isWriteSqlStatement('WITH cte AS (SELECT 1) DELETE FROM price_history_v2'), true);
+});
+
+// 15. Safe fallback enforcement in turso_primary_d1_fallback + unchanged d1/dual behavior
+test('market history store: blocks unsafe write/SQL fallback to D1, allows safe read & pre-execution fallback, and preserves d1/dual', async () => {
+  function makeFailingTurso(errFactory) {
+    return {
+      prepare() {
+        return {
+          bind() { return this; },
+          async all() { throw errFactory(); },
+          async first() { throw errFactory(); },
+          async run() { throw errFactory(); }
+        };
+      },
+      async batch() { throw errFactory(); }
+    };
+  }
+
+  // 15a. Ambiguous timeout on write (run, batch, and CTE write via all) MUST NOT fall back to D1
+  {
+    const d1 = makeFakeD1('d1');
+    const fallbacks = [];
+    const blocked = [];
+    const store = createMarketHistoryStore(
+      { DB: d1, MARKET_HISTORY_DB_MODE: 'turso_primary_d1_fallback' },
+      {
+        tursoDb: makeFailingTurso(() => new TursoDatabaseError('body timeout', { code: 'TURSO_TIMEOUT', stage: 'http', executionState: 'ambiguous', retryable: true })),
+        onFallback: (e) => fallbacks.push(e),
+        onFallbackBlocked: (e) => blocked.push(e)
+      }
+    );
+
+    await assert.rejects(
+      () => store.historyDb.prepare('INSERT INTO price_history_v2 VALUES (1, 2, 3, "")').run(),
+      (err) => err.code === 'TURSO_TIMEOUT'
+    );
+    await assert.rejects(
+      () => store.historyDb.batch([
+        store.historyDb.prepare('SELECT 1'),
+        store.historyDb.prepare('UPDATE price_history_v2 SET price = 5 WHERE t = 1')
+      ]),
+      (err) => err.code === 'TURSO_TIMEOUT'
+    );
+    await assert.rejects(
+      () => store.historyDb.prepare('WITH x AS (SELECT 1) INSERT INTO price_history_v2 VALUES (1, 2, 3, "")').all(),
+      (err) => err.code === 'TURSO_TIMEOUT'
+    );
+    assert.equal(d1.calls.length, 0, 'D1 must NOT be called when write outcome is ambiguous');
+    assert.equal(fallbacks.length, 0);
+    assert.equal(blocked.length, 3);
+    assert.ok(blocked.every((b) => b.reason === 'ambiguous_write_outcome'));
+
+    // Safe read fallback (all, first, read-only batch) MUST still succeed on D1
+    const rAll = await store.historyDb.prepare('SELECT * FROM price_history_v2').all();
+    const rFirst = await store.historyDb.prepare('SELECT * FROM price_history_v2').first('source');
+    const rBatch = await store.historyDb.batch([store.historyDb.prepare('SELECT 1'), store.historyDb.prepare('SELECT 2')]);
+    assert.equal(rAll.results[0].source, 'd1');
+    assert.equal(rFirst, 'd1');
+    assert.equal(rBatch.length, 2);
+    assert.equal(d1.calls.length, 3);
+    assert.equal(fallbacks.length, 3);
+  }
+
+  // 15b. Verified pre-execution connection error (ECONNREFUSED) MAY fall back to D1 for writes & reads
+  {
+    const d1 = makeFakeD1('d1');
+    const fallbacks = [];
+    const blocked = [];
+    const store = createMarketHistoryStore(
+      { DB: d1, MARKET_HISTORY_DB_MODE: 'turso_primary_d1_fallback' },
+      {
+        tursoDb: makeFailingTurso(() => new TursoDatabaseError('refused', { code: 'TURSO_NETWORK_ERROR', executionState: 'not_executed', retryable: true })),
+        onFallback: (e) => fallbacks.push(e),
+        onFallbackBlocked: (e) => blocked.push(e)
+      }
+    );
+    const writeRes = await store.historyDb.prepare('INSERT INTO price_history_v2 VALUES (1, 2, 3, "")').run();
+    assert.equal(writeRes.success, true);
+    assert.equal(d1.calls.length, 1);
+    assert.equal(fallbacks.length, 1);
+    assert.equal(blocked.length, 0);
+  }
+
+  // 15c. SQL / constraint errors MUST NOT fall back to D1 for reads OR writes
+  {
+    const d1 = makeFakeD1('d1');
+    const fallbacks = [];
+    const blocked = [];
+    const store = createMarketHistoryStore(
+      { DB: d1, MARKET_HISTORY_DB_MODE: 'turso_primary_d1_fallback' },
+      {
+        tursoDb: makeFailingTurso(() => new TursoDatabaseError('no such column', { code: 'TURSO_PIPELINE_ERROR', executionState: 'failed_remote' })),
+        onFallback: (e) => fallbacks.push(e),
+        onFallbackBlocked: (e) => blocked.push(e)
+      }
+    );
+    await assert.rejects(() => store.historyDb.prepare('SELECT bad_col FROM price_history_v2').all(), (e) => e.code === 'TURSO_PIPELINE_ERROR');
+    await assert.rejects(() => store.historyDb.prepare('INSERT INTO price_history_v2 VALUES (1)').run(), (e) => e.code === 'TURSO_PIPELINE_ERROR');
+    assert.equal(d1.calls.length, 0);
+    assert.equal(fallbacks.length, 0);
+    assert.equal(blocked.length, 2);
+  }
+
+  // 15d. End-to-end integration: real Turso adapter body-read timeout blocks write fallback in store
+  {
+    const d1 = makeFakeD1('d1');
+    const blocked = [];
+    const tursoDb = createTursoMarketDb({
+      url: 'libsql://test.turso.io',
+      authToken: 'tok',
+      timeoutMs: 25,
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        body: { cancel: () => Promise.resolve() },
+        text: () => new Promise(() => {})
+      })
+    });
+    const store = createMarketHistoryStore(
+      { DB: d1, MARKET_HISTORY_DB_MODE: 'turso_primary_d1_fallback' },
+      { tursoDb, onFallbackBlocked: (e) => blocked.push(e) }
+    );
+    await assert.rejects(
+      () => store.historyDb.prepare('INSERT INTO price_history_v2 VALUES (1, 2, 3, "")').run(),
+      (e) => e.code === 'TURSO_TIMEOUT' && e.executionState === 'ambiguous'
+    );
+    assert.equal(d1.calls.length, 0);
+    assert.equal(blocked.length, 1);
+
+    const safeRead = await store.historyDb.prepare('SELECT * FROM price_history_v2').all();
+    assert.equal(safeRead.results[0].source, 'd1');
+    assert.equal(d1.calls.length, 1);
+  }
+
+  // 15e. 'd1' and 'dual' mode behaviors remain completely unchanged
+  {
+    const d1 = makeFakeD1('d1');
+    const turso = makeFakeD1('turso');
+    const d1Only = createMarketHistoryStore({ DB: d1, MARKET_HISTORY_DB_MODE: 'd1', TURSO_MARKET_DB_URL: 'libsql://x.turso.io', TURSO_MARKET_AUTH_TOKEN: 'tok' });
+    assert.equal(d1Only.historyDb, d1);
+    assert.equal(d1Only.usesTurso, false);
+
+    const dualStore = createMarketHistoryStore(
+      { DB: d1, MARKET_HISTORY_DB_MODE: 'dual' },
+      { tursoDb: turso }
+    );
+    const dualRead = await dualStore.historyDb.prepare('SELECT * FROM price_history_v2').all();
+    assert.equal(dualRead.results[0].source, 'd1');
+    assert.equal(turso.calls.length, 0);
+    await dualStore.historyDb.prepare('INSERT INTO price_history_v2 VALUES (1, 2, 3, "")').run();
+    assert.equal(d1.calls.length, 2);
+    assert.equal(turso.calls.length, 1);
+  }
 });

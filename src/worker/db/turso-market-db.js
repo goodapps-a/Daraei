@@ -12,6 +12,58 @@ const MIN_SQLITE_INT64 = -9223372036854775808n;
 const INTEGER_STR_RE = /^-?\d+$/;
 const HEADER_CONTROL_RE = /[\r\n]/;
 
+const PRE_CONNECT_ERROR_CODES = new Set([
+  'ECONNREFUSED',
+  'ENOTFOUND',
+  'EAI_AGAIN',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  'EADDRNOTAVAIL',
+  'ERR_NAME_NOT_RESOLVED',
+  'ERR_CONNECTION_REFUSED',
+  'ERR_ADDRESS_UNREACHABLE',
+  'ERR_INTERNET_DISCONNECTED'
+]);
+
+const AMBIGUOUS_ERROR_CODES = new Set([
+  'ECONNRESET',
+  'ETIMEDOUT',
+  'EPIPE',
+  'ECONNABORTED',
+  'UND_ERR_SOCKET',
+  'UND_ERR_BODY_TIMEOUT',
+  'UND_ERR_HEADERS_TIMEOUT',
+  'UND_ERR_ABORTED'
+]);
+
+const PRE_EXECUTION_HTTP_STATUSES = new Set([401, 403, 404, 405, 413, 415, 429]);
+const REMOTE_CLIENT_HTTP_STATUSES = new Set([400, 422]);
+
+export function classifyHttpExecutionState(status) {
+  const code = Number(status);
+  if (PRE_EXECUTION_HTTP_STATUSES.has(code)) return 'not_executed';
+  if (REMOTE_CLIENT_HTTP_STATUSES.has(code)) return 'failed_remote';
+  return 'ambiguous';
+}
+
+export function isGuaranteedPreConnectError(err) {
+  if (!err || typeof err !== 'object') return false;
+  let current = err;
+  let sawPreConnect = false;
+  const seen = new Set();
+  for (let depth = 0; depth < 4 && current && typeof current === 'object' && !seen.has(current); depth++) {
+    seen.add(current);
+    if (current.name === 'AbortError') return false;
+    const code = typeof current.code === 'string' ? current.code.toUpperCase() : '';
+    if (code && AMBIGUOUS_ERROR_CODES.has(code)) return false;
+    if (code && PRE_CONNECT_ERROR_CODES.has(code)) sawPreConnect = true;
+    if (current.executionState === 'ambiguous' || current.executionState === 'failed_remote') return false;
+    if (current.executionState === 'not_executed') sawPreConnect = true;
+    current = current.cause;
+  }
+  return sawPreConnect;
+}
+
 export class TursoDatabaseError extends Error {
   constructor(message, {
     code = 'TURSO_ERROR',
@@ -20,6 +72,7 @@ export class TursoDatabaseError extends Error {
     stage = 'unknown',
     stepIndex = null,
     remoteCode = null,
+    executionState = 'ambiguous',
     cause = undefined
   } = {}) {
     super(message, cause !== undefined ? { cause } : undefined);
@@ -30,6 +83,7 @@ export class TursoDatabaseError extends Error {
     this.stage = stage;
     this.stepIndex = stepIndex;
     this.remoteCode = remoteCode;
+    this.executionState = executionState;
   }
 }
 
@@ -43,7 +97,8 @@ export function normalizeTursoPipelineUrl(rawUrl, { allowInsecureHttp = false } 
   if (!trimmed) {
     throw new TursoDatabaseError('آدرس دیتابیس Turso تنظیم نشده است.', {
       code: 'TURSO_CONFIG_ERROR',
-      stage: 'config'
+      stage: 'config',
+      executionState: 'not_executed'
     });
   }
 
@@ -59,6 +114,7 @@ export function normalizeTursoPipelineUrl(rawUrl, { allowInsecureHttp = false } 
     throw new TursoDatabaseError('آدرس دیتابیس Turso نامعتبر است.', {
       code: 'TURSO_CONFIG_ERROR',
       stage: 'config',
+      executionState: 'not_executed',
       cause: err
     });
   }
@@ -66,7 +122,8 @@ export function normalizeTursoPipelineUrl(rawUrl, { allowInsecureHttp = false } 
   if (parsed.username || parsed.password) {
     throw new TursoDatabaseError('اطلاعات احراز هویت نباید داخل URL دیتابیس Turso قرار گیرد.', {
       code: 'TURSO_CONFIG_ERROR',
-      stage: 'config'
+      stage: 'config',
+      executionState: 'not_executed'
     });
   }
 
@@ -75,13 +132,15 @@ export function normalizeTursoPipelineUrl(rawUrl, { allowInsecureHttp = false } 
     if (!allowInsecureHttp && !isLoopbackHostname(parsed.hostname)) {
       throw new TursoDatabaseError('استفاده از پروتکل HTTP غیرامن برای Turso مجاز نیست.', {
         code: 'TURSO_CONFIG_ERROR',
-        stage: 'config'
+        stage: 'config',
+        executionState: 'not_executed'
       });
     }
   } else if (protocol !== 'https:') {
     throw new TursoDatabaseError(`پروتکل نامعتبر برای دیتابیس Turso: ${protocol}`, {
       code: 'TURSO_CONFIG_ERROR',
-      stage: 'config'
+      stage: 'config',
+      executionState: 'not_executed'
     });
   }
 
@@ -137,7 +196,8 @@ export function encodeHranaValue(value) {
     if (value < MIN_SQLITE_INT64 || value > MAX_SQLITE_INT64) {
       throw new TursoDatabaseError('مقدار عدد صحیح خارج از محدوده 64-bit SQLite است.', {
         code: 'TURSO_BIND_ERROR',
-        stage: 'bind'
+        stage: 'bind',
+        executionState: 'not_executed'
       });
     }
     return { type: 'integer', value: value.toString(10) };
@@ -146,7 +206,8 @@ export function encodeHranaValue(value) {
     if (!Number.isFinite(value)) {
       throw new TursoDatabaseError('مقدار عددی غیرمتناهی (NaN/Infinity) قابل ارسال به Turso نیست.', {
         code: 'TURSO_BIND_ERROR',
-        stage: 'bind'
+        stage: 'bind',
+        executionState: 'not_executed'
       });
     }
     if (Number.isInteger(value) && Number.isSafeInteger(value) && !Object.is(value, -0)) {
@@ -168,7 +229,8 @@ export function encodeHranaValue(value) {
   }
   throw new TursoDatabaseError(`نوع پارامتر پشتیبانی‌نشده برای bind: ${typeof value}`, {
     code: 'TURSO_BIND_ERROR',
-    stage: 'bind'
+    stage: 'bind',
+    executionState: 'not_executed'
   });
 }
 
@@ -369,7 +431,8 @@ function validatePipelineResponseEnvelope(data, expectedLength) {
         code: 'TURSO_PIPELINE_ERROR',
         stage: 'pipeline',
         stepIndex: i,
-        remoteCode
+        remoteCode,
+        executionState: 'failed_remote'
       });
     }
     if (entry.type !== 'ok' || !entry.response || typeof entry.response !== 'object') {
@@ -451,13 +514,15 @@ export function createTursoMarketDb({
   if (!token) {
     throw new TursoDatabaseError('توکن احراز هویت Turso تنظیم نشده است.', {
       code: 'TURSO_CONFIG_ERROR',
-      stage: 'config'
+      stage: 'config',
+      executionState: 'not_executed'
     });
   }
   if (HEADER_CONTROL_RE.test(token)) {
     throw new TursoDatabaseError('فرمت توکن احراز هویت Turso نامعتبر است.', {
       code: 'TURSO_CONFIG_ERROR',
-      stage: 'config'
+      stage: 'config',
+      executionState: 'not_executed'
     });
   }
 
@@ -471,7 +536,8 @@ export function createTursoMarketDb({
   if (typeof doFetch !== 'function') {
     throw new TursoDatabaseError('تابع استاندارد fetch در این محیط اجرایی در دسترس نیست.', {
       code: 'TURSO_CONFIG_ERROR',
-      stage: 'config'
+      stage: 'config',
+      executionState: 'not_executed'
     });
   }
 
@@ -479,97 +545,202 @@ export function createTursoMarketDb({
     const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
     let timedOut = false;
     let timeoutId = null;
+    let onAbort = null;
+    let activeResponse = null;
+
+    function cancelResponseBodySafe(resp) {
+      try {
+        const cancelResult = resp?.body?.cancel?.();
+        if (cancelResult && typeof cancelResult.catch === 'function') {
+          cancelResult.catch(() => {});
+        }
+      } catch {}
+    }
+
+    const abortPromise = controller
+      ? new Promise((_resolve, reject) => {
+          onAbort = () => {
+            reject(
+              new TursoDatabaseError(`زمان انتظار پاسخ Turso تمام شد (${effectiveTimeoutMs}ms).`, {
+                code: 'TURSO_TIMEOUT',
+                retryable: true,
+                stage: activeResponse ? 'http' : 'network',
+                executionState: 'ambiguous'
+              })
+            );
+          };
+          if (controller.signal.aborted) {
+            onAbort();
+          } else {
+            controller.signal.addEventListener('abort', onAbort, { once: true });
+          }
+        })
+      : null;
+
+    if (abortPromise) {
+      abortPromise.catch(() => {});
+    }
+
+    function raceWithTimeout(promise) {
+      if (!abortPromise) return promise;
+      return Promise.race([promise, abortPromise]);
+    }
 
     if (controller) {
       timeoutId = setTimeout(() => {
         timedOut = true;
         controller.abort();
+        if (activeResponse) {
+          cancelResponseBodySafe(activeResponse);
+        }
       }, effectiveTimeoutMs);
     }
 
-    let response;
     try {
-      response = await doFetch(pipelineUrl, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          authorization: `Bearer ${token}`,
-          accept: 'application/json'
-        },
-        body: JSON.stringify({ requests }),
-        ...(controller ? { signal: controller.signal } : {})
-      });
-    } catch (err) {
-      if (timedOut || err?.name === 'AbortError') {
-        throw new TursoDatabaseError(`زمان انتظار پاسخ Turso تمام شد (${effectiveTimeoutMs}ms).`, {
-          code: 'TURSO_TIMEOUT',
-          retryable: true,
+      let response;
+      try {
+        const fetchPromise = doFetch(pipelineUrl, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            authorization: `Bearer ${token}`,
+            accept: 'application/json'
+          },
+          body: JSON.stringify({ requests }),
+          ...(controller ? { signal: controller.signal } : {})
+        });
+        if (fetchPromise && typeof fetchPromise.catch === 'function') {
+          fetchPromise.catch(() => {});
+        }
+        response = await raceWithTimeout(fetchPromise);
+      } catch (err) {
+        if (err instanceof TursoDatabaseError && err.code === 'TURSO_TIMEOUT') {
+          throw err;
+        }
+        if (timedOut || err?.name === 'AbortError') {
+          throw new TursoDatabaseError(`زمان انتظار پاسخ Turso تمام شد (${effectiveTimeoutMs}ms).`, {
+            code: 'TURSO_TIMEOUT',
+            retryable: true,
+            stage: 'network',
+            executionState: 'ambiguous',
+            cause: err
+          });
+        }
+        const preConnect = isGuaranteedPreConnectError(err);
+        throw new TursoDatabaseError(`خطای شبکه در اتصال به Turso: ${err?.message || 'network_error'}`, {
+          code: 'TURSO_NETWORK_ERROR',
+          retryable: preConnect,
           stage: 'network',
+          executionState: preConnect ? 'not_executed' : 'ambiguous',
           cause: err
         });
       }
-      throw new TursoDatabaseError(`خطای شبکه در اتصال به Turso: ${err?.message || 'network_error'}`, {
-        code: 'TURSO_NETWORK_ERROR',
-        retryable: true,
-        stage: 'network',
-        cause: err
-      });
-    } finally {
-      if (timeoutId !== null) clearTimeout(timeoutId);
-    }
 
-    if (!response || typeof response.status !== 'number') {
-      throw new TursoDatabaseError('پاسخ HTTP نامعتبر از سرور Turso دریافت شد.', {
-        code: 'TURSO_INVALID_RESPONSE',
-        stage: 'http'
-      });
-    }
+      activeResponse = response;
 
-    let rawText = '';
-    try {
-      rawText = await response.text();
-    } catch (err) {
-      if (timedOut || err?.name === 'AbortError') {
+      if (timedOut || controller?.signal?.aborted) {
+        cancelResponseBodySafe(response);
+        throw new TursoDatabaseError(`زمان انتظار پاسخ Turso تمام شد (${effectiveTimeoutMs}ms).`, {
+          code: 'TURSO_TIMEOUT',
+          retryable: true,
+          stage: 'http',
+          executionState: 'ambiguous'
+        });
+      }
+
+      if (!response || typeof response.status !== 'number') {
+        cancelResponseBodySafe(response);
+        throw new TursoDatabaseError('پاسخ HTTP نامعتبر از سرور Turso دریافت شد.', {
+          code: 'TURSO_INVALID_RESPONSE',
+          stage: 'http',
+          executionState: 'ambiguous'
+        });
+      }
+
+      let rawText = '';
+      try {
+        const textPromise = response.text();
+        if (textPromise && typeof textPromise.catch === 'function') {
+          textPromise.catch(() => {});
+        }
+        rawText = await raceWithTimeout(textPromise);
+      } catch (err) {
+        cancelResponseBodySafe(response);
+        if (timedOut || err?.name === 'AbortError' || (err instanceof TursoDatabaseError && err.code === 'TURSO_TIMEOUT')) {
+          throw new TursoDatabaseError(`زمان انتظار خواندن پاسخ Turso تمام شد (${effectiveTimeoutMs}ms).`, {
+            code: 'TURSO_TIMEOUT',
+            retryable: true,
+            stage: 'http',
+            executionState: 'ambiguous',
+            cause: err
+          });
+        }
+        throw new TursoDatabaseError('خواندن بدنه پاسخ Turso ناموفق بود.', {
+          code: 'TURSO_INVALID_RESPONSE',
+          stage: 'http',
+          executionState: 'ambiguous',
+          cause: err
+        });
+      }
+
+      if (timedOut || controller?.signal?.aborted) {
+        cancelResponseBodySafe(response);
         throw new TursoDatabaseError(`زمان انتظار خواندن پاسخ Turso تمام شد (${effectiveTimeoutMs}ms).`, {
           code: 'TURSO_TIMEOUT',
           retryable: true,
           stage: 'http',
+          executionState: 'ambiguous'
+        });
+      }
+
+      if (!response.ok) {
+        const snippet = rawText.replace(/\s+/g, ' ').trim().slice(0, 240);
+        const executionState = classifyHttpExecutionState(response.status);
+        throw new TursoDatabaseError(
+          snippet ? `خطای HTTP ${response.status} از Turso: ${snippet}` : `خطای HTTP ${response.status} از Turso.`,
+          {
+            code: 'TURSO_HTTP_ERROR',
+            status: response.status,
+            retryable: response.status === 429 || response.status >= 500,
+            stage: 'http',
+            executionState
+          }
+        );
+      }
+
+      let data;
+      try {
+        data = JSON.parse(rawText);
+      } catch (err) {
+        throw new TursoDatabaseError('پاسخ دریافتی از Turso قالب JSON معتبر ندارد.', {
+          code: 'TURSO_INVALID_JSON',
+          stage: 'decode',
+          executionState: 'ambiguous',
           cause: err
         });
       }
-      throw new TursoDatabaseError('خواندن بدنه پاسخ Turso ناموفق بود.', {
-        code: 'TURSO_INVALID_RESPONSE',
-        stage: 'http',
-        cause: err
-      });
-    }
 
-    if (!response.ok) {
-      const snippet = rawText.replace(/\s+/g, ' ').trim().slice(0, 240);
-      throw new TursoDatabaseError(
-        snippet ? `خطای HTTP ${response.status} از Turso: ${snippet}` : `خطای HTTP ${response.status} از Turso.`,
-        {
-          code: 'TURSO_HTTP_ERROR',
-          status: response.status,
-          retryable: response.status === 429 || response.status >= 500,
-          stage: 'http'
-        }
-      );
-    }
+      if (timedOut || controller?.signal?.aborted) {
+        throw new TursoDatabaseError(`زمان انتظار پردازش پاسخ Turso تمام شد (${effectiveTimeoutMs}ms).`, {
+          code: 'TURSO_TIMEOUT',
+          retryable: true,
+          stage: 'decode',
+          executionState: 'ambiguous'
+        });
+      }
 
-    let data;
-    try {
-      data = JSON.parse(rawText);
-    } catch (err) {
-      throw new TursoDatabaseError('پاسخ دریافتی از Turso قالب JSON معتبر ندارد.', {
-        code: 'TURSO_INVALID_JSON',
-        stage: 'decode',
-        cause: err
-      });
+      validatePipelineResponseEnvelope(data, requests.length);
+      return data.results;
+    } finally {
+      if (timeoutId !== null) {
+        clearTimeout(timeoutId);
+        timeoutId = null;
+      }
+      if (controller && onAbort) {
+        controller.signal.removeEventListener('abort', onAbort);
+        onAbort = null;
+      }
     }
-
-    validatePipelineResponseEnvelope(data, requests.length);
-    return data.results;
   }
 
   async function executeSingle(sql, params, wantRows) {
@@ -600,7 +771,8 @@ export function createTursoMarketDb({
     if (typeof sql !== 'string' || !sql.trim()) {
       throw new TursoDatabaseError('متن دستور SQL نمی‌تواند خالی باشد.', {
         code: 'TURSO_INVALID_SQL',
-        stage: 'prepare'
+        stage: 'prepare',
+        executionState: 'not_executed'
       });
     }
     const paramsCopy = rawParams.slice();
@@ -640,7 +812,8 @@ export function createTursoMarketDb({
       if (!Array.isArray(statements)) {
         throw new TursoDatabaseError('ورودی batch باید آرایه‌ای از دستورات prepare‌شده باشد.', {
           code: 'TURSO_INVALID_BATCH',
-          stage: 'batch'
+          stage: 'batch',
+          executionState: 'not_executed'
         });
       }
       if (statements.length === 0) {
@@ -652,7 +825,8 @@ export function createTursoMarketDb({
           throw new TursoDatabaseError(`دستور شماره ${idx} در batch نامعتبر است.`, {
             code: 'TURSO_INVALID_BATCH',
             stage: 'batch',
-            stepIndex: idx
+            stepIndex: idx,
+            executionState: 'not_executed'
           });
         }
         return {
@@ -709,7 +883,8 @@ export function createTursoMarketDb({
             code: 'TURSO_BATCH_STEP_ERROR',
             stage: 'batch',
             stepIndex: userIdx !== null ? userIdx : i,
-            remoteCode
+            remoteCode,
+            executionState: 'failed_remote'
           });
         }
       }
@@ -755,7 +930,8 @@ export function createTursoMarketDb({
       if (typeof sql !== 'string' || !sql.trim()) {
         throw new TursoDatabaseError('متن SQL برای exec نمی‌تواند خالی باشد.', {
           code: 'TURSO_INVALID_SQL',
-          stage: 'exec'
+          stage: 'exec',
+          executionState: 'not_executed'
         });
       }
       const started = Date.now();
