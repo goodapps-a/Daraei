@@ -128,6 +128,11 @@ function makeFakeD1(label = 'd1') {
         success: true,
         meta: { changes: isWriteSqlStatement(s.sql) ? 1 : 0 }
       }));
+    },
+    async exec(sql) {
+      calls.push({ op: 'exec', sql });
+      const count = String(sql || '').split(';').map((s) => s.trim()).filter(Boolean).length;
+      return { count, duration: 0, source: label };
     }
   };
 }
@@ -498,7 +503,7 @@ test('turso adapter: handles network errors, HTTP errors, and timeouts without l
     (err) =>
       err.code === 'TURSO_HTTP_ERROR' &&
       err.status === 401 &&
-      err.executionState === 'not_executed' &&
+      err.executionState === 'ambiguous' &&
       err.retryable === false &&
       !err.message.includes(secretToken)
   );
@@ -1073,8 +1078,12 @@ test('turso adapter & store: classifies pre-execution, ambiguous, and remote SQL
   assert.equal(isGuaranteedPreConnectError(Object.assign(new Error('aborted'), { name: 'AbortError' })), false);
   assert.equal(isGuaranteedPreConnectError(new TypeError('fetch failed')), false);
 
-  assert.equal(classifyHttpExecutionState(401), 'not_executed');
-  assert.equal(classifyHttpExecutionState(403), 'not_executed');
+  assert.equal(classifyHttpExecutionState(401), 'ambiguous');
+  assert.equal(classifyHttpExecutionState(403), 'ambiguous');
+  assert.equal(classifyHttpExecutionState(404), 'ambiguous');
+  assert.equal(classifyHttpExecutionState(405), 'ambiguous');
+  assert.equal(classifyHttpExecutionState(413), 'ambiguous');
+  assert.equal(classifyHttpExecutionState(415), 'ambiguous');
   assert.equal(classifyHttpExecutionState(429), 'ambiguous');
   assert.equal(classifyHttpExecutionState(400), 'failed_remote');
   assert.equal(classifyHttpExecutionState(422), 'failed_remote');
@@ -1269,8 +1278,12 @@ test('market history store: blocks unsafe write/SQL fallback to D1, allows safe 
 test('turso SQL tokenizer: handles strings with -- and /* */, escaped quotes, quoted identifiers, comments, CTEs, PRAGMAs, and DDL', () => {
   // 16a. String containing "--" before INSERT MUST be detected as write
   assert.equal(isWriteSqlStatement("SELECT '--' AS c; INSERT INTO price_history_v2 VALUES (1, 2, 3, 'x')"), true);
-  assert.equal(isWriteSqlStatement("SELECT 'it\\'s -- not a comment'; INSERT INTO price_history_v2 VALUES (1, 2, 3, 'x')"), true);
   assert.equal(isWriteSqlStatement("SELECT 'it''s -- still string'; INSERT INTO price_history_v2 VALUES (1, 2, 3, 'x')"), true);
+  // Real SQLite semantics: backslash is a literal character, NOT an escape for single quote!
+  assert.equal(isWriteSqlStatement("SELECT 'path\\' AS p"), false);
+  assert.equal(sqlExpectsRows("SELECT 'path\\' AS p"), true);
+  assert.equal(isWriteSqlStatement("SELECT 'path\\'; INSERT INTO price_history_v2 VALUES (1, 2, 3, 'x')"), true);
+  assert.equal(isWriteSqlStatement("SELECT 'path\\' AS a, 'b' AS c"), false);
 
   // 16b. String containing "/* */" or "/*" before INSERT MUST be detected as write
   assert.equal(isWriteSqlStatement("SELECT '/*' AS c; INSERT INTO price_history_v2 VALUES (1, 2, 3, 'x')"), true);
@@ -1298,7 +1311,7 @@ test('turso SQL tokenizer: handles strings with -- and /* */, escaped quotes, qu
   // 16e. Complex CTE writes (INSERT/UPDATE/DELETE/REPLACE) with strings, comments & quoted identifiers
   assert.equal(
     isWriteSqlStatement(
-      `/* header */ WITH "select" ("--", [/*]) AS (SELECT 'it''s /* ok */', 'a\\'b') INSERT INTO price_history_v2 VALUES (1, 2, 3, 's')`
+      `/* header */ WITH "select" ("--", [/*]) AS (SELECT 'it''s /* ok */', 'a\\') INSERT INTO price_history_v2 VALUES (1, 2, 3, 's')`
     ),
     true
   );
@@ -1526,4 +1539,243 @@ test('turso adapter: suppresses unhandled rejection when fetch/body rejects afte
   assert.equal(Object.prototype.hasOwnProperty.call(mapped.results[0], '__proto__'), true);
   assert.equal(mapped.results[0].__proto__, 'safe');
   assert.equal(mapped.results[0].price, 12.5);
+});
+
+// 20. Dual mode mirrors INSERT/UPDATE/DELETE ... RETURNING executed via all() and first(), preserving D1 output
+test('market history store (dual): mirrors INSERT/UPDATE/DELETE RETURNING via all() and first() without altering D1 output or mirroring pure reads', async () => {
+  const d1 = makeFakeD1('d1');
+  const turso = makeFakeD1('turso');
+  const mirrorErrors = [];
+  const store = createMarketHistoryStore(
+    { DB: d1, MARKET_HISTORY_DB_MODE: 'dual' },
+    { tursoDb: turso, onMirrorError: (e) => mirrorErrors.push(e) }
+  );
+
+  const insertSql = 'INSERT INTO price_history_v2 (asset_id, t, price, src) VALUES (?, ?, ?, ?) RETURNING t';
+  const updateSql = 'UPDATE price_history_v2 SET price = ? WHERE asset_id = ? RETURNING price';
+  const deleteSql = 'DELETE FROM price_history_v2 WHERE asset_id = ? RETURNING t';
+
+  // INSERT ... RETURNING via all() and first()
+  const insAll = await store.historyDb.prepare(insertSql).bind('usd', 100, 90000, 's').all();
+  assert.equal(insAll.results[0].source, 'd1');
+  assert.equal(turso.calls.length, 1);
+  assert.equal(turso.calls[0].sql, insertSql);
+  assert.deepEqual(turso.calls[0].params, ['usd', 100, 90000, 's']);
+
+  const insFirst = await store.historyDb.prepare(insertSql).bind('usd', 101, 90001, 's').first('source');
+  assert.equal(insFirst, 'd1');
+  assert.equal(turso.calls.length, 2);
+  assert.equal(turso.calls[1].op, 'run');
+
+  // UPDATE ... RETURNING via all() and first()
+  const updAll = await store.historyDb.prepare(updateSql).bind(91000, 'usd').all();
+  assert.equal(updAll.results[0].source, 'd1');
+  assert.equal(turso.calls.length, 3);
+  assert.equal(turso.calls[2].sql, updateSql);
+
+  const updFirst = await store.historyDb.prepare(updateSql).bind(92000, 'usd').first();
+  assert.deepEqual(updFirst, { source: 'd1', value: 42 });
+  assert.equal(turso.calls.length, 4);
+
+  // DELETE ... RETURNING via all() and first()
+  const delAll = await store.historyDb.prepare(deleteSql).bind('usd').all();
+  assert.equal(delAll.results[0].source, 'd1');
+  assert.equal(turso.calls.length, 5);
+  assert.equal(turso.calls[4].sql, deleteSql);
+
+  const delFirst = await store.historyDb.prepare(deleteSql).bind('usd').first('value');
+  assert.equal(delFirst, 42);
+  assert.equal(turso.calls.length, 6);
+
+  // Pure reads MUST NOT mirror to Turso
+  await store.historyDb.prepare('SELECT * FROM price_history_v2').all();
+  await store.historyDb.prepare('SELECT * FROM price_history_v2').first('value');
+  assert.equal(turso.calls.length, 6);
+  assert.equal(mirrorErrors.length, 0);
+
+  // Mirror error on RETURNING write MUST NOT fail primary D1 all() / first() result
+  const failingMirror = {
+    prepare() {
+      return {
+        bind() { return this; },
+        async run() { throw new Error('turso mirror down'); }
+      };
+    },
+    async batch() { throw new Error('turso mirror batch down'); },
+    async exec() { throw new Error('turso mirror exec down'); }
+  };
+  const resilientDual = createMarketHistoryStore(
+    { DB: d1, MARKET_HISTORY_DB_MODE: 'dual' },
+    { tursoDb: failingMirror, onMirrorError: (e) => mirrorErrors.push(e) }
+  );
+  const okAll = await resilientDual.historyDb.prepare(insertSql).bind('eur', 200, 95000, 's').all();
+  const okFirst = await resilientDual.historyDb.prepare(deleteSql).bind('eur').first('source');
+  assert.equal(okAll.results[0].source, 'd1');
+  assert.equal(okFirst, 'd1');
+  assert.equal(mirrorErrors.length, 2);
+  assert.equal(mirrorErrors[0].op, 'all');
+  assert.equal(mirrorErrors[1].op, 'first');
+});
+
+// 21. exec() parity & safety on both Dual and Turso-primary/D1-fallback wrappers
+test('market history store: supports exec() on dual and fallback wrappers while blocking unsafe write fallback', async () => {
+  // Dual wrapper exec(): primary D1 wins, writes mirror to Turso, reads don't, mirror failure swallowed
+  const d1 = makeFakeD1('d1');
+  const turso = makeFakeD1('turso');
+  const mirrorErrors = [];
+  const dualStore = createMarketHistoryStore(
+    { DB: d1, MARKET_HISTORY_DB_MODE: 'dual' },
+    { tursoDb: turso, onMirrorError: (e) => mirrorErrors.push(e) }
+  );
+
+  const readExec = await dualStore.historyDb.exec('SELECT 1; SELECT 2;');
+  assert.equal(readExec.source, 'd1');
+  assert.equal(readExec.count, 2);
+  assert.equal(turso.calls.length, 0, 'Read-only exec must not mirror to Turso');
+
+  const writeExec = await dualStore.historyDb.exec('INSERT INTO price_history_v2 VALUES (1, 2, 3, "x");');
+  assert.equal(writeExec.source, 'd1');
+  assert.equal(turso.calls.length, 1);
+  assert.equal(turso.calls[0].op, 'exec');
+
+  const brokenDual = createMarketHistoryStore(
+    { DB: d1, MARKET_HISTORY_DB_MODE: 'dual' },
+    {
+      tursoDb: {
+        prepare() { return { bind() { return this; }, async run() {} }; },
+        async batch() { return []; },
+        async exec() { throw new Error('turso exec mirror failed'); }
+      },
+      onMirrorError: (e) => mirrorErrors.push(e)
+    }
+  );
+  const okExec = await brokenDual.historyDb.exec('UPDATE price_history_v2 SET price = 5;');
+  assert.equal(okExec.source, 'd1');
+  assert.equal(mirrorErrors.length, 1);
+  assert.equal(mirrorErrors[0].op, 'exec');
+
+  // Fallback wrapper exec(): ambiguous error blocks write/invalid-SQL fallback, allows safe read fallback
+  const fbD1 = makeFakeD1('d1');
+  const fallbacks = [];
+  const blocked = [];
+  const fbStore = createMarketHistoryStore(
+    { DB: fbD1, MARKET_HISTORY_DB_MODE: 'turso_primary_d1_fallback' },
+    {
+      tursoDb: {
+        prepare() { return { bind() { return this; } }; },
+        async batch() { return []; },
+        async exec() {
+          throw new TursoDatabaseError('timeout', { code: 'TURSO_TIMEOUT', executionState: 'ambiguous', retryable: true });
+        }
+      },
+      onFallback: (e) => fallbacks.push(e),
+      onFallbackBlocked: (e) => blocked.push(e)
+    }
+  );
+
+  await assert.rejects(
+    () => fbStore.historyDb.exec('INSERT INTO price_history_v2 VALUES (1, 2, 3, "x");'),
+    (err) => err.code === 'TURSO_TIMEOUT'
+  );
+  await assert.rejects(
+    () => fbStore.historyDb.exec("SELECT 'unterminated"),
+    (err) => err.code === 'TURSO_TIMEOUT'
+  );
+  assert.equal(fbD1.calls.length, 0);
+  assert.equal(fallbacks.length, 0);
+  assert.equal(blocked.length, 2);
+  assert.ok(blocked.every((b) => b.op === 'exec' && b.reason === 'ambiguous_write_outcome'));
+
+  const fbReadExec = await fbStore.historyDb.exec('SELECT 1;');
+  assert.equal(fbReadExec.source, 'd1');
+  assert.equal(fbD1.calls.length, 1);
+  assert.equal(fallbacks.length, 1);
+
+  // Fallback wrapper exec() with verified pre-execution error allows fallback even for write
+  const preExecD1 = makeFakeD1('d1');
+  const preExecStore = createMarketHistoryStore(
+    { DB: preExecD1, MARKET_HISTORY_DB_MODE: 'turso_primary_d1_fallback' },
+    {
+      tursoDb: {
+        prepare() { return { bind() { return this; } }; },
+        async batch() { return []; },
+        async exec() {
+          throw new TursoDatabaseError('refused', { code: 'TURSO_NETWORK_ERROR', executionState: 'not_executed', retryable: true });
+        }
+      }
+    }
+  );
+  const preExecRes = await preExecStore.historyDb.exec('INSERT INTO price_history_v2 VALUES (1, 2, 3, "x");');
+  assert.equal(preExecRes.source, 'd1');
+  assert.equal(preExecD1.calls.length, 1);
+
+  // Missing exec() throws TURSO_UNSUPPORTED_OPERATION and never silently falls back
+  const noExecD1 = makeFakeD1('d1');
+  const noExecStore = createMarketHistoryStore(
+    { DB: noExecD1, MARKET_HISTORY_DB_MODE: 'turso_primary_d1_fallback' },
+    { tursoDb: { prepare() { return { bind() { return this; } }; }, async batch() { return []; } } }
+  );
+  await assert.rejects(
+    () => noExecStore.historyDb.exec('SELECT 1;'),
+    (err) => err.code === 'TURSO_UNSUPPORTED_OPERATION'
+  );
+  assert.equal(noExecD1.calls.length, 0);
+});
+
+// 22. Exhaustive audit of every HTTP error status for write fallback safety
+test('turso adapter & store: no HTTP error status allows write fallback, while reads safely fall back on ambiguous statuses', async () => {
+  const ambiguousStatuses = [401, 403, 404, 405, 408, 413, 415, 429, 500, 502, 503, 504];
+  const remoteClientStatuses = [400, 422];
+
+  for (const status of ambiguousStatuses) {
+    const d1 = makeFakeD1('d1');
+    const fallbacks = [];
+    const blocked = [];
+    const tursoDb = createTursoMarketDb({
+      url: 'libsql://test.turso.io',
+      authToken: 'tok',
+      fetchImpl: async () => makeJsonResponse(`HTTP ${status}`, { status, ok: false })
+    });
+    const store = createMarketHistoryStore(
+      { DB: d1, MARKET_HISTORY_DB_MODE: 'turso_primary_d1_fallback' },
+      { tursoDb, onFallback: (e) => fallbacks.push(e), onFallbackBlocked: (e) => blocked.push(e) }
+    );
+
+    await assert.rejects(
+      () => store.historyDb.prepare('INSERT INTO price_history_v2 VALUES (1, 2, 3, "x")').run(),
+      (err) => err.code === 'TURSO_HTTP_ERROR' && err.status === status && err.executionState === 'ambiguous',
+      `Write must fail closed for HTTP ${status}`
+    );
+    assert.equal(d1.calls.length, 0, `D1 must not receive write retry on HTTP ${status}`);
+    assert.equal(fallbacks.length, 0);
+    assert.equal(blocked.length, 1);
+
+    const readRes = await store.historyDb.prepare('SELECT * FROM price_history_v2').all();
+    assert.equal(readRes.results[0].source, 'd1', `Read must safely fall back on HTTP ${status}`);
+    assert.equal(d1.calls.length, 1);
+    assert.equal(fallbacks.length, 1);
+  }
+
+  for (const status of remoteClientStatuses) {
+    const d1 = makeFakeD1('d1');
+    const tursoDb = createTursoMarketDb({
+      url: 'libsql://test.turso.io',
+      authToken: 'tok',
+      fetchImpl: async () => makeJsonResponse(`HTTP ${status}`, { status, ok: false })
+    });
+    const store = createMarketHistoryStore(
+      { DB: d1, MARKET_HISTORY_DB_MODE: 'turso_primary_d1_fallback' },
+      { tursoDb }
+    );
+
+    await assert.rejects(
+      () => store.historyDb.prepare('INSERT INTO price_history_v2 VALUES (1, 2, 3, "x")').run(),
+      (err) => err.status === status && err.executionState === 'failed_remote'
+    );
+    await assert.rejects(
+      () => store.historyDb.prepare('SELECT * FROM price_history_v2').all(),
+      (err) => err.status === status && err.executionState === 'failed_remote'
+    );
+    assert.equal(d1.calls.length, 0, `D1 must not mask HTTP ${status} protocol/client error`);
+  }
 });

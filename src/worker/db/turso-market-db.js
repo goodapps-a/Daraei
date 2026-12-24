@@ -36,9 +36,13 @@ const AMBIGUOUS_ERROR_CODES = new Set([
   'UND_ERR_ABORTED'
 ]);
 
-// HTTP 429 is intentionally excluded from guaranteed pre-execution statuses:
-// without an upstream guarantee, a 429 response must be treated as ambiguous for writes.
-const PRE_EXECUTION_HTTP_STATUSES = new Set([401, 403, 404, 405, 413, 415]);
+// Official Hrana v2 over HTTP does not formally guarantee that HTTP error status codes
+// from arbitrary proxies, CDNs, or gateways rejected a request strictly before SQL execution.
+// Only 400/422 are treated as deterministic remote client/protocol errors (never fallback).
+// All other HTTP error statuses (401, 403, 404, 405, 408, 413, 415, 429, 5xx, etc.)
+// are conservatively classified as 'ambiguous' so writes are never blindly retried on D1,
+// while side-effect-free reads may still safely fall back.
+const PRE_EXECUTION_HTTP_STATUSES = new Set();
 const REMOTE_CLIENT_HTTP_STATUSES = new Set([400, 422]);
 
 export function classifyHttpExecutionState(status) {
@@ -514,21 +518,12 @@ export function tokenizeSql(sql) {
       continue;
     }
 
-    // Single-quoted string literal (supports '' doubled quotes and backslash escapes)
+    // Single-quoted string literal (real SQLite semantics: '' doubled quotes only; backslash is literal)
     if (ch === "'") {
       i += 1;
       let closed = false;
       while (i < len) {
-        const cur = input[i];
-        if (cur === '\\') {
-          if (i + 1 >= len) {
-            i += 1;
-            break;
-          }
-          i += 2;
-          continue;
-        }
-        if (cur === "'") {
+        if (input[i] === "'") {
           if (input[i + 1] === "'") {
             i += 2;
             continue;

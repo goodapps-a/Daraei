@@ -111,7 +111,8 @@ export function getMarketHistoryDbMode(env) {
 const NON_FALLBACK_INPUT_CODES = new Set([
   'TURSO_BIND_ERROR',
   'TURSO_INVALID_SQL',
-  'TURSO_INVALID_BATCH'
+  'TURSO_INVALID_BATCH',
+  'TURSO_UNSUPPORTED_OPERATION'
 ]);
 
 const REMOTE_SQL_ERROR_CODES = new Set([
@@ -132,13 +133,16 @@ export function isWriteSqlStatement(sql) {
  * Determines whether a failed Turso operation may safely fall back to D1.
  *
  * Rules:
- * - Caller/SQL/input bugs and remote SQL/constraint errors NEVER fall back (read or write).
- * - Verified pre-execution failures (config errors, pre-connect network errors,
- *   pre-execution HTTP rejections like 401/403/404/405/413/415) may safely fall back.
- * - HTTP 429 is treated conservatively as ambiguous (never assumed unexecuted for writes).
+ * - Caller/SQL/input bugs and remote SQL/constraint errors (including HTTP 400/422)
+ *   NEVER fall back (read or write).
+ * - Verified pre-execution failures (config errors, verified pre-connect socket errors
+ *   such as ECONNREFUSED/ENOTFOUND/EAI_AGAIN) may safely fall back.
+ * - HTTP error status responses (401, 403, 404, 405, 408, 413, 415, 429, 5xx, etc.)
+ *   are treated conservatively as ambiguous because Hrana v2 over HTTP does not guarantee
+ *   pre-execution rejection across arbitrary proxies/gateways.
  * - `error.retryable` alone NEVER authorizes retrying a write operation on D1.
  * - Ambiguous failures (timeouts, response-body errors, invalid JSON/envelope,
- *   incomplete batch, 408/429/5xx, unverified network errors, unknown errors):
+ *   incomplete batch, HTTP error statuses, unverified network errors, unknown errors):
  *   ALLOWED for side-effect-free reads, BLOCKED for writes to prevent duplicate/divergent writes.
  */
 export function classifyTursoFallbackEligibility(error, { isWrite = false } = {}) {
@@ -195,10 +199,26 @@ function createDualWriteDb({ primaryDb, secondaryDb, onMirrorError = null }) {
         return makeStmt(sql, args);
       },
       async all() {
-        return bindRaw(primaryDb, sql, params).all();
+        const primaryRes = await bindRaw(primaryDb, sql, params).all();
+        if (isWriteSqlStatement(sql) && secondaryDb) {
+          try {
+            await bindRaw(secondaryDb, sql, params).run();
+          } catch (error) {
+            safeNotify(onMirrorError, { op: 'all', sql, error });
+          }
+        }
+        return primaryRes;
       },
       async first(colName) {
-        return bindRaw(primaryDb, sql, params).first(colName);
+        const primaryRes = await bindRaw(primaryDb, sql, params).first(colName);
+        if (isWriteSqlStatement(sql) && secondaryDb) {
+          try {
+            await bindRaw(secondaryDb, sql, params).run();
+          } catch (error) {
+            safeNotify(onMirrorError, { op: 'first', sql, error });
+          }
+        }
+        return primaryRes;
       },
       async run() {
         const primaryRes = await bindRaw(primaryDb, sql, params).run();
@@ -230,6 +250,24 @@ function createDualWriteDb({ primaryDb, secondaryDb, onMirrorError = null }) {
           await secondaryDb.batch(secondaryStmts);
         } catch (error) {
           safeNotify(onMirrorError, { op: 'batch', count: statements.length, error });
+        }
+      }
+      return primaryRes;
+    },
+    async exec(sql) {
+      if (typeof primaryDb.exec !== 'function') {
+        throw new TursoDatabaseError('متد exec روی دیتابیس اصلی در دسترس نیست.', {
+          code: 'TURSO_UNSUPPORTED_OPERATION',
+          stage: 'exec',
+          executionState: 'not_executed'
+        });
+      }
+      const primaryRes = await primaryDb.exec(sql);
+      if (isWriteSqlStatement(sql) && secondaryDb && typeof secondaryDb.exec === 'function') {
+        try {
+          await secondaryDb.exec(sql);
+        } catch (error) {
+          safeNotify(onMirrorError, { op: 'exec', sql, error });
         }
       }
       return primaryRes;
@@ -324,6 +362,33 @@ function createPrimaryWithFallbackDb({ primaryDb, fallbackDb, onFallback = null,
         execFallback: () => {
           const fallbackStmts = statements.map((st) => bindRaw(fallbackDb, st.sql, st.params || []));
           return fallbackDb.batch(fallbackStmts);
+        }
+      });
+    },
+    async exec(sql) {
+      return runWithSafeFallback({
+        op: 'exec',
+        sql,
+        isWrite: isWriteSqlStatement(sql),
+        execPrimary: () => {
+          if (typeof primaryDb.exec !== 'function') {
+            throw new TursoDatabaseError('متد exec روی دیتابیس اصلی در دسترس نیست.', {
+              code: 'TURSO_UNSUPPORTED_OPERATION',
+              stage: 'exec',
+              executionState: 'not_executed'
+            });
+          }
+          return primaryDb.exec(sql);
+        },
+        execFallback: () => {
+          if (typeof fallbackDb.exec !== 'function') {
+            throw new TursoDatabaseError('متد exec روی دیتابیس جایگزین در دسترس نیست.', {
+              code: 'TURSO_UNSUPPORTED_OPERATION',
+              stage: 'exec',
+              executionState: 'not_executed'
+            });
+          }
+          return fallbackDb.exec(sql);
         }
       });
     }
