@@ -36,7 +36,9 @@ const AMBIGUOUS_ERROR_CODES = new Set([
   'UND_ERR_ABORTED'
 ]);
 
-const PRE_EXECUTION_HTTP_STATUSES = new Set([401, 403, 404, 405, 413, 415, 429]);
+// HTTP 429 is intentionally excluded from guaranteed pre-execution statuses:
+// without an upstream guarantee, a 429 response must be treated as ambiguous for writes.
+const PRE_EXECUTION_HTTP_STATUSES = new Set([401, 403, 404, 405, 413, 415]);
 const REMOTE_CLIENT_HTTP_STATUSES = new Set([400, 422]);
 
 export function classifyHttpExecutionState(status) {
@@ -356,7 +358,18 @@ export function mapHranaStmtResultToD1(stmtResult, { wantRows = true, unsafeIntM
     }
     const obj = {};
     for (let c = 0; c < colNames.length; c++) {
-      obj[colNames[c]] = decodeHranaValue(rawRow[c], { unsafeIntMode });
+      const colName = colNames[c];
+      const cellValue = decodeHranaValue(rawRow[c], { unsafeIntMode });
+      if (colName === '__proto__') {
+        Object.defineProperty(obj, colName, {
+          value: cellValue,
+          writable: true,
+          enumerable: true,
+          configurable: true
+        });
+      } else {
+        obj[colName] = cellValue;
+      }
     }
     results.push(obj);
   }
@@ -386,8 +399,520 @@ export function mapHranaStmtResultToD1(stmtResult, { wantRows = true, unsafeIntM
   };
 }
 
-function isLikelyReadSql(sql) {
-  return /^\s*(?:SELECT|PRAGMA|WITH|EXPLAIN)\b/i.test(String(sql || ''));
+const READ_ONLY_NO_ARG_PRAGMAS = new Set([
+  'table_info',
+  'table_xinfo',
+  'index_list',
+  'index_info',
+  'index_xinfo',
+  'foreign_key_list',
+  'foreign_key_check',
+  'database_list',
+  'compile_options',
+  'collation_list',
+  'function_list',
+  'module_list',
+  'pragma_list',
+  'data_version',
+  'schema_version',
+  'user_version',
+  'journal_mode',
+  'foreign_keys',
+  'synchronous',
+  'cache_size',
+  'page_size',
+  'page_count',
+  'freelist_count',
+  'encoding',
+  'temp_store',
+  'busy_timeout',
+  'auto_vacuum',
+  'secure_delete',
+  'wal_autocheckpoint',
+  'locking_mode',
+  'read_uncommitted',
+  'recursive_triggers',
+  'quick_check',
+  'integrity_check'
+]);
+
+const READ_ONLY_ARG_PRAGMAS = new Set([
+  'table_info',
+  'table_xinfo',
+  'index_list',
+  'index_info',
+  'index_xinfo',
+  'foreign_key_list',
+  'foreign_key_check',
+  'quick_check',
+  'integrity_check'
+]);
+
+const TX_CONTROL_KEYWORDS = new Set([
+  'BEGIN',
+  'COMMIT',
+  'END',
+  'ROLLBACK',
+  'SAVEPOINT',
+  'RELEASE'
+]);
+
+const WRITE_DML_KEYWORDS = new Set(['INSERT', 'UPDATE', 'DELETE', 'REPLACE']);
+
+/**
+ * Lightweight SQLite-compatible SQL tokenizer.
+ * Properly separates:
+ * - single-quoted string literals (supporting both '' doubled quotes and backslash escapes)
+ * - double-quoted identifiers ("...")
+ * - backtick identifiers (`...`)
+ * - bracket identifiers ([...])
+ * - single-line comments (--)
+ * - multi-line block comments (/* ... *\/)
+ * - unquoted SQL keyword words and key punctuation
+ */
+export function tokenizeSql(sql) {
+  const input = String(sql ?? '');
+  const len = input.length;
+  const tokens = [];
+  let i = 0;
+  let unterminated = false;
+
+  while (i < len) {
+    const ch = input[i];
+
+    // Whitespace
+    if (/\s/.test(ch)) {
+      i += 1;
+      continue;
+    }
+
+    // Single-line comment: -- ... \n
+    if (ch === '-' && input[i + 1] === '-') {
+      i += 2;
+      while (i < len && input[i] !== '\n' && input[i] !== '\r') {
+        i += 1;
+      }
+      continue;
+    }
+
+    // Block comment: /* ... */
+    if (ch === '/' && input[i + 1] === '*') {
+      i += 2;
+      let closed = false;
+      while (i < len) {
+        if (input[i] === '*' && input[i + 1] === '/') {
+          i += 2;
+          closed = true;
+          break;
+        }
+        i += 1;
+      }
+      if (!closed) {
+        unterminated = true;
+        break;
+      }
+      continue;
+    }
+
+    // Single-quoted string literal (supports '' doubled quotes and backslash escapes)
+    if (ch === "'") {
+      i += 1;
+      let closed = false;
+      while (i < len) {
+        const cur = input[i];
+        if (cur === '\\') {
+          if (i + 1 >= len) {
+            i += 1;
+            break;
+          }
+          i += 2;
+          continue;
+        }
+        if (cur === "'") {
+          if (input[i + 1] === "'") {
+            i += 2;
+            continue;
+          }
+          i += 1;
+          closed = true;
+          break;
+        }
+        i += 1;
+      }
+      if (!closed) {
+        unterminated = true;
+        break;
+      }
+      tokens.push({ type: 'string' });
+      continue;
+    }
+
+    // Double-quoted identifier ("...")
+    if (ch === '"') {
+      i += 1;
+      let value = '';
+      let closed = false;
+      while (i < len) {
+        if (input[i] === '"') {
+          if (input[i + 1] === '"') {
+            value += '"';
+            i += 2;
+            continue;
+          }
+          i += 1;
+          closed = true;
+          break;
+        }
+        value += input[i];
+        i += 1;
+      }
+      if (!closed) {
+        unterminated = true;
+        break;
+      }
+      tokens.push({ type: 'ident', quote: '"', value });
+      continue;
+    }
+
+    // Backtick identifier (`...`)
+    if (ch === '`') {
+      i += 1;
+      let value = '';
+      let closed = false;
+      while (i < len) {
+        if (input[i] === '`') {
+          if (input[i + 1] === '`') {
+            value += '`';
+            i += 2;
+            continue;
+          }
+          i += 1;
+          closed = true;
+          break;
+        }
+        value += input[i];
+        i += 1;
+      }
+      if (!closed) {
+        unterminated = true;
+        break;
+      }
+      tokens.push({ type: 'ident', quote: '`', value });
+      continue;
+    }
+
+    // Bracket identifier ([...])
+    if (ch === '[') {
+      i += 1;
+      let value = '';
+      let closed = false;
+      while (i < len) {
+        if (input[i] === ']') {
+          i += 1;
+          closed = true;
+          break;
+        }
+        value += input[i];
+        i += 1;
+      }
+      if (!closed) {
+        unterminated = true;
+        break;
+      }
+      tokens.push({ type: 'ident', quote: '[', value });
+      continue;
+    }
+
+    // Key punctuation
+    if (ch === ';') {
+      tokens.push({ type: 'semi', value: ';' });
+      i += 1;
+      continue;
+    }
+    if (ch === '=') {
+      tokens.push({ type: 'eq', value: '=' });
+      i += 1;
+      continue;
+    }
+    if (ch === '(') {
+      tokens.push({ type: 'lparen', value: '(' });
+      i += 1;
+      continue;
+    }
+    if (ch === ')') {
+      tokens.push({ type: 'rparen', value: ')' });
+      i += 1;
+      continue;
+    }
+    if (ch === ',') {
+      tokens.push({ type: 'comma', value: ',' });
+      i += 1;
+      continue;
+    }
+    if (ch === '.') {
+      tokens.push({ type: 'dot', value: '.' });
+      i += 1;
+      continue;
+    }
+
+    // Unquoted SQL word/keyword
+    if (/[A-Za-z_]/.test(ch)) {
+      let start = i;
+      i += 1;
+      while (i < len && /[A-Za-z0-9_$]/.test(input[i])) {
+        i += 1;
+      }
+      tokens.push({ type: 'word', value: input.slice(start, i).toUpperCase() });
+      continue;
+    }
+
+    // Numbers or other operators/symbols
+    tokens.push({ type: 'other', value: ch });
+    i += 1;
+  }
+
+  return { tokens, unterminated };
+}
+
+function skipBalancedParens(tokens, startIdx) {
+  if (!tokens[startIdx] || tokens[startIdx].type !== 'lparen') return -1;
+  let depth = 0;
+  for (let i = startIdx; i < tokens.length; i++) {
+    if (tokens[i].type === 'lparen') depth += 1;
+    else if (tokens[i].type === 'rparen') {
+      depth -= 1;
+      if (depth === 0) return i + 1;
+    }
+  }
+  return -1;
+}
+
+function hasTopLevelKeyword(tokens, keyword) {
+  let depth = 0;
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i];
+    if (t.type === 'lparen') depth += 1;
+    else if (t.type === 'rparen') depth = Math.max(0, depth - 1);
+    else if (depth === 0 && t.type === 'word' && t.value === keyword) return true;
+  }
+  return false;
+}
+
+function analyzePragmaTokens(tokens) {
+  // Expected: PRAGMA [schema.]name [= value | (arg)]
+  let idx = 1;
+  if (!tokens[idx] || (tokens[idx].type !== 'word' && tokens[idx].type !== 'ident')) {
+    return { isWrite: true, expectsRows: false, hasTransactionControl: false };
+  }
+  let nameToken = tokens[idx];
+  idx += 1;
+  if (tokens[idx] && tokens[idx].type === 'dot') {
+    idx += 1;
+    if (!tokens[idx] || (tokens[idx].type !== 'word' && tokens[idx].type !== 'ident')) {
+      return { isWrite: true, expectsRows: false, hasTransactionControl: false };
+    }
+    nameToken = tokens[idx];
+    idx += 1;
+  }
+
+  const pragmaName = String(nameToken.value || '').toLowerCase();
+  const rest = tokens.slice(idx);
+  if (rest.some((t) => t.type === 'eq')) {
+    return { isWrite: true, expectsRows: false, hasTransactionControl: false };
+  }
+
+  if (rest.length > 0) {
+    if (rest[0].type === 'lparen') {
+      const afterParens = skipBalancedParens(rest, 0);
+      if (afterParens === rest.length && READ_ONLY_ARG_PRAGMAS.has(pragmaName)) {
+        return { isWrite: false, expectsRows: true, hasTransactionControl: false };
+      }
+      return { isWrite: true, expectsRows: false, hasTransactionControl: false };
+    }
+    // Any other trailing syntax on PRAGMA is treated conservatively as mutating
+    return { isWrite: true, expectsRows: false, hasTransactionControl: false };
+  }
+
+  if (READ_ONLY_NO_ARG_PRAGMAS.has(pragmaName)) {
+    return { isWrite: false, expectsRows: true, hasTransactionControl: false };
+  }
+  return { isWrite: true, expectsRows: false, hasTransactionControl: false };
+}
+
+function analyzeWithTokens(tokens) {
+  // Grammar: WITH [RECURSIVE] name [(cols)] AS [[NOT] MATERIALIZED] ( body ) [, ...] <main stmt>
+  let idx = 1;
+  if (tokens[idx] && tokens[idx].type === 'word' && tokens[idx].value === 'RECURSIVE') {
+    idx += 1;
+  }
+
+  let parsedAnyCte = false;
+  while (idx < tokens.length) {
+    const nameTok = tokens[idx];
+    if (!nameTok || (nameTok.type !== 'word' && nameTok.type !== 'ident')) {
+      return { isWrite: true, expectsRows: false, hasTransactionControl: false };
+    }
+    idx += 1;
+
+    // Optional column list: (col1, col2, ...)
+    if (tokens[idx] && tokens[idx].type === 'lparen') {
+      const afterCols = skipBalancedParens(tokens, idx);
+      if (afterCols === -1) {
+        return { isWrite: true, expectsRows: false, hasTransactionControl: false };
+      }
+      idx = afterCols;
+    }
+
+    if (!tokens[idx] || tokens[idx].type !== 'word' || tokens[idx].value !== 'AS') {
+      return { isWrite: true, expectsRows: false, hasTransactionControl: false };
+    }
+    idx += 1;
+
+    // Optional [NOT] MATERIALIZED
+    if (tokens[idx] && tokens[idx].type === 'word' && tokens[idx].value === 'NOT') {
+      idx += 1;
+    }
+    if (tokens[idx] && tokens[idx].type === 'word' && tokens[idx].value === 'MATERIALIZED') {
+      idx += 1;
+    }
+
+    if (!tokens[idx] || tokens[idx].type !== 'lparen') {
+      return { isWrite: true, expectsRows: false, hasTransactionControl: false };
+    }
+    const afterBody = skipBalancedParens(tokens, idx);
+    if (afterBody === -1) {
+      return { isWrite: true, expectsRows: false, hasTransactionControl: false };
+    }
+    idx = afterBody;
+    parsedAnyCte = true;
+
+    if (tokens[idx] && tokens[idx].type === 'comma') {
+      idx += 1;
+      continue;
+    }
+    break;
+  }
+
+  if (!parsedAnyCte || !tokens[idx] || tokens[idx].type !== 'word') {
+    return { isWrite: true, expectsRows: false, hasTransactionControl: false };
+  }
+
+  const mainTokens = tokens.slice(idx);
+  const mainKw = mainTokens[0].value;
+  if (mainKw === 'SELECT' || mainKw === 'VALUES') {
+    return { isWrite: false, expectsRows: true, hasTransactionControl: false };
+  }
+  if (WRITE_DML_KEYWORDS.has(mainKw)) {
+    return {
+      isWrite: true,
+      expectsRows: hasTopLevelKeyword(mainTokens, 'RETURNING'),
+      hasTransactionControl: false
+    };
+  }
+  return { isWrite: true, expectsRows: false, hasTransactionControl: false };
+}
+
+function analyzeSingleStatementTokens(tokens) {
+  const first = tokens[0];
+  if (!first || first.type !== 'word') {
+    return { isWrite: true, expectsRows: false, hasTransactionControl: false };
+  }
+  const head = first.value;
+
+  if (TX_CONTROL_KEYWORDS.has(head)) {
+    return { isWrite: true, expectsRows: false, hasTransactionControl: true };
+  }
+  if (head === 'SELECT' || head === 'VALUES' || head === 'EXPLAIN') {
+    return { isWrite: false, expectsRows: true, hasTransactionControl: false };
+  }
+  if (head === 'PRAGMA') {
+    return analyzePragmaTokens(tokens);
+  }
+  if (head === 'WITH') {
+    return analyzeWithTokens(tokens);
+  }
+  if (WRITE_DML_KEYWORDS.has(head)) {
+    return {
+      isWrite: true,
+      expectsRows: hasTopLevelKeyword(tokens, 'RETURNING'),
+      hasTransactionControl: false
+    };
+  }
+  // CREATE, ALTER, DROP, ATTACH, DETACH, VACUUM, REINDEX, ANALYZE, or any unknown command
+  return { isWrite: true, expectsRows: false, hasTransactionControl: false };
+}
+
+/**
+ * Analyzes SQL text into independent operational properties:
+ * - isWrite: true if ANY statement mutates state, controls transactions, or is ambiguous/unparseable
+ * - expectsRows: true if ANY statement produces result rows (SELECT, VALUES, read PRAGMA, WITH...SELECT, DML RETURNING)
+ * - hasTransactionControl: true if ANY statement is BEGIN/COMMIT/END/ROLLBACK/SAVEPOINT/RELEASE
+ * - unterminated: true if a string, identifier, or block comment was not properly closed
+ */
+export function analyzeSqlStatement(sql) {
+  const { tokens, unterminated } = tokenizeSql(sql);
+  if (unterminated) {
+    return {
+      isWrite: true,
+      expectsRows: false,
+      hasTransactionControl: false,
+      unterminated: true,
+      statementCount: 0
+    };
+  }
+
+  const statements = [];
+  let current = [];
+  for (let i = 0; i < tokens.length; i++) {
+    if (tokens[i].type === 'semi') {
+      if (current.length > 0) {
+        statements.push(current);
+        current = [];
+      }
+    } else {
+      current.push(tokens[i]);
+    }
+  }
+  if (current.length > 0) {
+    statements.push(current);
+  }
+
+  if (statements.length === 0) {
+    return {
+      isWrite: false,
+      expectsRows: false,
+      hasTransactionControl: false,
+      unterminated: false,
+      statementCount: 0
+    };
+  }
+
+  let isWrite = false;
+  let expectsRows = false;
+  let hasTransactionControl = false;
+
+  for (const stmtTokens of statements) {
+    const info = analyzeSingleStatementTokens(stmtTokens);
+    if (info.isWrite) isWrite = true;
+    if (info.expectsRows) expectsRows = true;
+    if (info.hasTransactionControl) hasTransactionControl = true;
+  }
+
+  return {
+    isWrite,
+    expectsRows,
+    hasTransactionControl,
+    unterminated: false,
+    statementCount: statements.length
+  };
+}
+
+export function isWriteSql(sql) {
+  return analyzeSqlStatement(sql).isWrite;
+}
+
+export function sqlExpectsRows(sql) {
+  return analyzeSqlStatement(sql).expectsRows;
 }
 
 function extractRemoteError(errObj, fallbackMsg) {
@@ -708,6 +1233,9 @@ export function createTursoMarketDb({
         );
       }
 
+      // Technical limit: JSON.parse() and envelope validation run synchronously on the JS thread
+      // and cannot be preempted mid-execution by setTimeout/AbortController; checking timedOut
+      // immediately before and after ensures an expired deadline is still enforced before returning.
       let data;
       try {
         data = JSON.parse(rawText);
@@ -730,6 +1258,14 @@ export function createTursoMarketDb({
       }
 
       validatePipelineResponseEnvelope(data, requests.length);
+      if (timedOut || controller?.signal?.aborted) {
+        throw new TursoDatabaseError(`زمان انتظار اعتبارسنجی پاسخ Turso تمام شد (${effectiveTimeoutMs}ms).`, {
+          code: 'TURSO_TIMEOUT',
+          retryable: true,
+          stage: 'decode',
+          executionState: 'ambiguous'
+        });
+      }
       return data.results;
     } finally {
       if (timeoutId !== null) {
@@ -829,14 +1365,16 @@ export function createTursoMarketDb({
             executionState: 'not_executed'
           });
         }
+        const analysis = analyzeSqlStatement(st.sql);
         return {
           sql: st.sql,
           encodedArgs: st.params.map(encodeHranaValue),
-          wantRows: isLikelyReadSql(st.sql)
+          wantRows: analysis.expectsRows,
+          hasTransactionControl: analysis.hasTransactionControl
         };
       });
 
-      const hasExplicitTx = normalized.some((s) => /^\s*(?:BEGIN|COMMIT|ROLLBACK)\b/i.test(s.sql));
+      const hasExplicitTx = normalized.some((s) => s.hasTransactionControl);
       const useTransaction = Boolean(transaction) && !hasExplicitTx;
       const plan = buildHranaBatchPayload(normalized, { useTransaction });
 

@@ -17,7 +17,10 @@ import {
   getTursoMarketConfigFromEnv,
   createTursoMarketDbFromEnv,
   isGuaranteedPreConnectError,
-  classifyHttpExecutionState
+  classifyHttpExecutionState,
+  analyzeSqlStatement,
+  isWriteSql,
+  sqlExpectsRows
 } from '../src/worker/db/turso-market-db.js';
 
 import {
@@ -1072,7 +1075,7 @@ test('turso adapter & store: classifies pre-execution, ambiguous, and remote SQL
 
   assert.equal(classifyHttpExecutionState(401), 'not_executed');
   assert.equal(classifyHttpExecutionState(403), 'not_executed');
-  assert.equal(classifyHttpExecutionState(429), 'not_executed');
+  assert.equal(classifyHttpExecutionState(429), 'ambiguous');
   assert.equal(classifyHttpExecutionState(400), 'failed_remote');
   assert.equal(classifyHttpExecutionState(422), 'failed_remote');
   assert.equal(classifyHttpExecutionState(408), 'ambiguous');
@@ -1260,4 +1263,267 @@ test('market history store: blocks unsafe write/SQL fallback to D1, allows safe 
     assert.equal(d1.calls.length, 2);
     assert.equal(turso.calls.length, 1);
   }
+});
+
+// 16. Lightweight SQL Tokenizer & independent write vs row-returning analysis
+test('turso SQL tokenizer: handles strings with -- and /* */, escaped quotes, quoted identifiers, comments, CTEs, PRAGMAs, and DDL', () => {
+  // 16a. String containing "--" before INSERT MUST be detected as write
+  assert.equal(isWriteSqlStatement("SELECT '--' AS c; INSERT INTO price_history_v2 VALUES (1, 2, 3, 'x')"), true);
+  assert.equal(isWriteSqlStatement("SELECT 'it\\'s -- not a comment'; INSERT INTO price_history_v2 VALUES (1, 2, 3, 'x')"), true);
+  assert.equal(isWriteSqlStatement("SELECT 'it''s -- still string'; INSERT INTO price_history_v2 VALUES (1, 2, 3, 'x')"), true);
+
+  // 16b. String containing "/* */" or "/*" before INSERT MUST be detected as write
+  assert.equal(isWriteSqlStatement("SELECT '/*' AS c; INSERT INTO price_history_v2 VALUES (1, 2, 3, 'x')"), true);
+  assert.equal(isWriteSqlStatement("SELECT '/* */' AS c; DELETE FROM price_history_v2"), true);
+  assert.equal(isWriteSqlStatement("SELECT 'ok /*' AS c; /* real comment */ UPDATE price_history_v2 SET price = 2"), true);
+
+  // 16c. Double-quoted, backtick, and bracket identifiers containing write keywords MUST stay reads
+  assert.equal(isWriteSqlStatement('SELECT "insert", `update`, [delete], [replace] FROM "price_history_v2"'), false);
+  assert.equal(sqlExpectsRows('SELECT "insert", `update`, [delete] FROM "price_history_v2"'), true);
+  assert.equal(
+    isWriteSqlStatement('WITH "insert" AS (SELECT 1 AS `delete`, \'UPDATE\' AS [replace]) SELECT * FROM "insert"'),
+    false
+  );
+  assert.equal(
+    sqlExpectsRows('WITH "insert" AS (SELECT 1 AS `delete`, \'UPDATE\' AS [replace]) SELECT * FROM "insert"'),
+    true
+  );
+
+  // 16d. Real comments before and after SQL
+  assert.equal(isWriteSqlStatement('/* lead */ -- line\nSELECT 1 /* tail */ -- end'), false);
+  assert.equal(sqlExpectsRows('/* lead */ -- line\nSELECT 1 /* tail */'), true);
+  assert.equal(isWriteSqlStatement('-- comment\n/* block */ VALUES (1, 2), (3, 4) -- end'), false);
+  assert.equal(sqlExpectsRows('-- comment\n/* block */ VALUES (1, 2), (3, 4) -- end'), true);
+
+  // 16e. Complex CTE writes (INSERT/UPDATE/DELETE/REPLACE) with strings, comments & quoted identifiers
+  assert.equal(
+    isWriteSqlStatement(
+      `/* header */ WITH "select" ("--", [/*]) AS (SELECT 'it''s /* ok */', 'a\\'b') INSERT INTO price_history_v2 VALUES (1, 2, 3, 's')`
+    ),
+    true
+  );
+  assert.equal(
+    sqlExpectsRows(
+      `WITH "select" AS (SELECT 'RETURNING id') INSERT INTO price_history_v2 VALUES (1, 2, 3, 's')`
+    ),
+    false
+  );
+  assert.equal(
+    isWriteSqlStatement('WITH cte AS (SELECT 1) UPDATE price_history_v2 SET price = 10 WHERE t = 1'),
+    true
+  );
+  assert.equal(
+    isWriteSqlStatement('WITH cte AS (SELECT 1) DELETE FROM price_history_v2 WHERE t = 1'),
+    true
+  );
+  assert.equal(
+    isWriteSqlStatement('WITH cte AS (SELECT 1) REPLACE INTO price_history_v2 VALUES (1, 2, 3, \'s\')'),
+    true
+  );
+  // Independent concepts: INSERT/WITH..INSERT with RETURNING is BOTH isWrite=true AND expectsRows=true
+  const returningInfo = analyzeSqlStatement('WITH cte AS (SELECT 1) INSERT INTO price_history_v2 VALUES (1, 2, 3, \'s\') RETURNING t');
+  assert.equal(returningInfo.isWrite, true);
+  assert.equal(returningInfo.expectsRows, true);
+
+  // 16f. PRAGMA read-only vs mutating & DDL commands
+  assert.equal(isWriteSqlStatement('PRAGMA table_info(price_history_v2)'), false);
+  assert.equal(isWriteSqlStatement('PRAGMA main.table_info("price_history_v2")'), false);
+  assert.equal(sqlExpectsRows('PRAGMA table_info(price_history_v2)'), true);
+  assert.equal(isWriteSqlStatement('PRAGMA user_version'), false);
+  assert.equal(isWriteSqlStatement('PRAGMA user_version = 3'), true);
+  assert.equal(isWriteSqlStatement('PRAGMA busy_timeout(5000)'), true);
+  assert.equal(isWriteSqlStatement('PRAGMA foreign_keys(1)'), true);
+  assert.equal(isWriteSqlStatement('PRAGMA optimize'), true);
+  assert.equal(isWriteSqlStatement('PRAGMA custom_unknown_flag'), true);
+  assert.equal(isWriteSqlStatement("ATTACH DATABASE 'extra.db' AS extra"), true);
+  assert.equal(isWriteSqlStatement('DETACH DATABASE extra'), true);
+  assert.equal(isWriteSqlStatement('VACUUM'), true);
+  assert.equal(isWriteSqlStatement('CREATE TABLE t (id INTEGER)'), true);
+  assert.equal(isWriteSqlStatement('ALTER TABLE t ADD COLUMN x TEXT'), true);
+  assert.equal(isWriteSqlStatement('DROP TABLE t'), true);
+
+  // 16g. Fail-closed on unterminated tokens or unknown commands
+  assert.equal(isWriteSqlStatement("SELECT 'unterminated"), true);
+  assert.equal(isWriteSqlStatement('SELECT 1 /* unclosed comment'), true);
+  assert.equal(isWriteSqlStatement('SELECT "unclosed ident'), true);
+  assert.equal(isWriteSqlStatement('SELECT `unclosed ident'), true);
+  assert.equal(isWriteSqlStatement('SELECT [unclosed ident'), true);
+  assert.equal(isWriteSqlStatement('UNKNOWN_CMD 123'), true);
+  assert.equal(isWriteSql('/* tx */ BEGIN').valueOf(), true);
+  assert.equal(analyzeSqlStatement('/* tx */ BEGIN').hasTransactionControl, true);
+  assert.equal(analyzeSqlStatement("INSERT INTO t VALUES ('BEGIN')").hasTransactionControl, false);
+});
+
+// 17. HTTP 429 & retryable=true must NEVER authorize automatic write fallback to D1
+test('turso adapter & store: HTTP 429 is ambiguous and retryable flag alone never triggers write fallback', async () => {
+  const d1 = makeFakeD1('d1');
+  const fallbacks = [];
+  const blocked = [];
+
+  const http429Turso = createTursoMarketDb({
+    url: 'libsql://test.turso.io',
+    authToken: 'tok',
+    fetchImpl: async () => makeJsonResponse('Too Many Requests', { status: 429, ok: false })
+  });
+
+  const store = createMarketHistoryStore(
+    { DB: d1, MARKET_HISTORY_DB_MODE: 'turso_primary_d1_fallback' },
+    {
+      tursoDb: http429Turso,
+      onFallback: (e) => fallbacks.push(e),
+      onFallbackBlocked: (e) => blocked.push(e)
+    }
+  );
+
+  // Write returning HTTP 429 (even though retryable: true) MUST NOT retry on D1
+  await assert.rejects(
+    () => store.historyDb.prepare('INSERT INTO price_history_v2 VALUES (1, 2, 3, "x")').run(),
+    (err) => err.code === 'TURSO_HTTP_ERROR' && err.status === 429 && err.executionState === 'ambiguous' && err.retryable === true
+  );
+  assert.equal(d1.calls.length, 0);
+  assert.equal(fallbacks.length, 0);
+  assert.equal(blocked.length, 1);
+
+  // Write batch returning HTTP 429 MUST NOT retry on D1
+  await assert.rejects(
+    () => store.historyDb.batch([
+      store.historyDb.prepare('SELECT 1'),
+      store.historyDb.prepare('INSERT INTO price_history_v2 VALUES (1, 2, 3, "x")')
+    ]),
+    (err) => err.status === 429 && err.executionState === 'ambiguous'
+  );
+  assert.equal(d1.calls.length, 0);
+  assert.equal(blocked.length, 2);
+
+  // Pure read returning HTTP 429 MAY safely fall back to D1
+  const readRes = await store.historyDb.prepare('SELECT * FROM price_history_v2').all();
+  assert.equal(readRes.results[0].source, 'd1');
+  assert.equal(d1.calls.length, 1);
+  assert.equal(fallbacks.length, 1);
+});
+
+// 18. Batch want_rows accuracy (commented SELECT, VALUES, CTE, RETURNING, explicit tx) & mixed batch fallback safety
+test('turso adapter & store: sets want_rows accurately in batch() and prevents re-executing ambiguous write batches on D1', async () => {
+  const capturedBatches = [];
+  const db = createTursoMarketDb({
+    url: 'libsql://test.turso.io',
+    authToken: 'tok',
+    fetchImpl: async (_url, init) => {
+      const payload = JSON.parse(init.body);
+      const steps = payload.requests[0].batch.steps;
+      capturedBatches.push(steps);
+      return makeJsonResponse({
+        results: [
+          {
+            type: 'ok',
+            response: {
+              type: 'batch',
+              result: {
+                step_results: steps.map((step) => {
+                  if (step.stmt.sql === 'ROLLBACK') return null;
+                  if (step.stmt.want_rows) {
+                    return { cols: [{ name: 'v' }], rows: [[{ type: 'integer', value: '7' }]], affected_row_count: 0 };
+                  }
+                  return { affected_row_count: 1, last_insert_rowid: '1' };
+                }),
+                step_errors: steps.map(() => null)
+              }
+            }
+          },
+          { type: 'ok', response: { type: 'close' } }
+        ]
+      });
+    }
+  });
+
+  const res = await db.batch([
+    db.prepare('/* leading comment */ SELECT 7 AS v'),
+    db.prepare('-- lead\nVALUES (7)'),
+    db.prepare('/* c */ WITH "insert" AS (SELECT 7 AS v) SELECT v FROM "insert"'),
+    db.prepare("WITH c AS (SELECT 1) INSERT INTO price_history_v2 VALUES (1, 2, 3, 's')"),
+    db.prepare("INSERT INTO price_history_v2 VALUES (2, 3, 4, 'BEGIN') RETURNING t")
+  ]);
+
+  const steps = capturedBatches[0];
+  // Wrapped in BEGIN ... 5 user stmts ... COMMIT ... ROLLBACK
+  assert.equal(steps.length, 8);
+  assert.equal(steps[0].stmt.sql, 'BEGIN');
+  assert.equal(steps[1].stmt.want_rows, true, 'commented SELECT must set want_rows=true');
+  assert.equal(steps[2].stmt.want_rows, true, 'VALUES must set want_rows=true');
+  assert.equal(steps[3].stmt.want_rows, true, 'WITH ... SELECT must set want_rows=true');
+  assert.equal(steps[4].stmt.want_rows, false, 'WITH ... INSERT (no RETURNING) must set want_rows=false');
+  assert.equal(steps[5].stmt.want_rows, true, 'INSERT ... RETURNING must set want_rows=true');
+  assert.equal(res[0].results[0].v, 7);
+  assert.equal(res[1].results[0].v, 7);
+  assert.equal(res[2].results[0].v, 7);
+  assert.equal(res[3].meta.changes, 1);
+  assert.equal(res[4].results[0].v, 7);
+
+  // Explicit transaction with leading comment must NOT double-wrap in BEGIN/COMMIT
+  await db.batch([db.prepare('/* explicit */ BEGIN'), db.prepare('INSERT INTO t VALUES (1)'), db.prepare('-- end\nCOMMIT')]);
+  const explicitSteps = capturedBatches[1];
+  assert.equal(explicitSteps.length, 3);
+  assert.equal(explicitSteps[0].stmt.sql, '/* explicit */ BEGIN');
+
+  // Mixed batch with ambiguous error MUST NOT re-execute on D1
+  const d1 = makeFakeD1('d1');
+  const blocked = [];
+  const mixedStore = createMarketHistoryStore(
+    { DB: d1, MARKET_HISTORY_DB_MODE: 'turso_primary_d1_fallback' },
+    {
+      tursoDb: createTursoMarketDb({
+        url: 'libsql://test.turso.io',
+        authToken: 'tok',
+        fetchImpl: async () => {
+          throw new TypeError('fetch failed', { cause: { code: 'ECONNRESET' } });
+        }
+      }),
+      onFallbackBlocked: (e) => blocked.push(e)
+    }
+  );
+
+  await assert.rejects(
+    () => mixedStore.historyDb.batch([
+      mixedStore.historyDb.prepare('/* c */ SELECT 1'),
+      mixedStore.historyDb.prepare("SELECT '--'; INSERT INTO price_history_v2 VALUES (1, 2, 3, 'x')")
+    ]),
+    (err) => err.code === 'TURSO_NETWORK_ERROR' && err.executionState === 'ambiguous'
+  );
+  assert.equal(d1.calls.length, 0);
+  assert.equal(blocked.length, 1);
+});
+
+// 19. Late Promise rejection after timeout + __proto__ column safety
+test('turso adapter: suppresses unhandled rejection when fetch/body rejects after timeout and handles __proto__ columns safely', async () => {
+  const unhandled = [];
+  const onUnhandled = (reason) => unhandled.push(reason);
+  process.on('unhandledRejection', onUnhandled);
+  try {
+    const lateRejectDb = createTursoMarketDb({
+      url: 'libsql://test.turso.io',
+      authToken: 'tok',
+      timeoutMs: 20,
+      fetchImpl: async () =>
+        new Promise((_resolve, reject) => {
+          setTimeout(() => reject(new Error('late network rejection after timeout')), 50);
+        })
+    });
+    await assert.rejects(
+      () => lateRejectDb.prepare('SELECT 1').all(),
+      (err) => err.code === 'TURSO_TIMEOUT' && err.executionState === 'ambiguous'
+    );
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(unhandled.length, 0, 'Late rejection after timeout must not emit unhandledRejection');
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
+  }
+
+  const mapped = mapHranaStmtResultToD1({
+    cols: [{ name: '__proto__' }, { name: 'price' }],
+    rows: [[{ type: 'text', value: 'safe' }, { type: 'float', value: 12.5 }]]
+  });
+  assert.equal(Object.getPrototypeOf(mapped.results[0]), Object.prototype);
+  assert.equal(Object.prototype.hasOwnProperty.call(mapped.results[0], '__proto__'), true);
+  assert.equal(mapped.results[0].__proto__, 'safe');
+  assert.equal(mapped.results[0].price, 12.5);
 });

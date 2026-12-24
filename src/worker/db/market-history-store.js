@@ -15,7 +15,8 @@ import {
   TursoDatabaseError,
   createTursoMarketDbFromEnv,
   getTursoMarketConfigFromEnv,
-  isGuaranteedPreConnectError
+  isGuaranteedPreConnectError,
+  isWriteSql
 } from './turso-market-db.js';
 
 export const DEFAULT_MARKET_HISTORY_DB_MODE = 'd1';
@@ -123,26 +124,8 @@ const PRE_EXECUTION_CONFIG_CODES = new Set([
   'TURSO_NOT_CONFIGURED'
 ]);
 
-function stripSqlCommentsAndLiterals(sql) {
-  return String(sql || '')
-    .replace(/\/\*[\s\S]*?\*\//g, ' ')
-    .replace(/--[^\r\n]*/g, ' ')
-    .replace(/'(?:''|[^'])*'/g, "''");
-}
-
 export function isWriteSqlStatement(sql) {
-  const cleaned = stripSqlCommentsAndLiterals(sql).trim();
-  if (!cleaned) return false;
-  if (/^(?:SELECT|EXPLAIN)\b/i.test(cleaned)) {
-    return false;
-  }
-  if (/^PRAGMA\b/i.test(cleaned)) {
-    return /=/.test(cleaned);
-  }
-  if (/^WITH\b/i.test(cleaned)) {
-    return /\b(?:INSERT|UPDATE|DELETE|REPLACE)\b/i.test(cleaned);
-  }
-  return true;
+  return isWriteSql(sql);
 }
 
 /**
@@ -151,9 +134,11 @@ export function isWriteSqlStatement(sql) {
  * Rules:
  * - Caller/SQL/input bugs and remote SQL/constraint errors NEVER fall back (read or write).
  * - Verified pre-execution failures (config errors, pre-connect network errors,
- *   pre-execution HTTP rejections like 401/403/404/405/413/415/429) may safely fall back.
+ *   pre-execution HTTP rejections like 401/403/404/405/413/415) may safely fall back.
+ * - HTTP 429 is treated conservatively as ambiguous (never assumed unexecuted for writes).
+ * - `error.retryable` alone NEVER authorizes retrying a write operation on D1.
  * - Ambiguous failures (timeouts, response-body errors, invalid JSON/envelope,
- *   incomplete batch, 5xx/408, unverified network errors, unknown errors):
+ *   incomplete batch, 408/429/5xx, unverified network errors, unknown errors):
  *   ALLOWED for side-effect-free reads, BLOCKED for writes to prevent duplicate/divergent writes.
  */
 export function classifyTursoFallbackEligibility(error, { isWrite = false } = {}) {
