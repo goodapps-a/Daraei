@@ -1,6 +1,60 @@
 // Pure helpers and D1/archive resolver for real purchase-date average price lookup (zero synthetic/interpolated data)
-import { applyCanonicalOhlcScale, resolveCanonicalCurrency } from '../catalog/names.js';
-const TEHRAN_OFFSET_S = 12600; // UTC+03:30
+import { applyCanonicalOhlcScale, resolveCanonicalCurrency } from '../market/index.js';
+const TEHRAN_OFFSET_S = 12600; // UTC+03:30 (current standard offset; historical dates pre-Sep 2022 used +04:30 in summer)
+
+const tehranDateFmt = (() => {
+  try {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Tehran',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit'
+    });
+  } catch {
+    return null;
+  }
+})();
+
+export function getTehranOffsetSecAt(tsSec) {
+  const sec = Number(tsSec);
+  if (!Number.isFinite(sec)) return TEHRAN_OFFSET_S;
+  try {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone: 'Asia/Tehran',
+      hourCycle: 'h23',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit'
+    }).formatToParts(new Date(sec * 1000));
+    const map = {};
+    for (const p of parts) {
+      if (p.type !== 'literal') map[p.type] = Number(p.value);
+    }
+    const asUtc = Date.UTC(map.year, map.month - 1, map.day, map.hour, map.minute, map.second);
+    return Math.round((asUtc / 1000) - sec);
+  } catch {
+    return TEHRAN_OFFSET_S;
+  }
+}
+
+export function getTehranDayStartSecFromIso(isoDate) {
+  const s = String(isoDate || '').trim();
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s);
+  if (!m) return null;
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  const utcMidnight = Math.floor(Date.UTC(year, month - 1, day) / 1000);
+  // First guess using offset at UTC midnight, refine once for DST transition days
+  let off = getTehranOffsetSecAt(utcMidnight - TEHRAN_OFFSET_S);
+  let candidate = utcMidnight - off;
+  const refinedOff = getTehranOffsetSecAt(candidate);
+  if (refinedOff !== off) candidate = utcMidnight - refinedOff;
+  return candidate;
+}
 
 export function parseIsoDateToDayBounds(isoDate) {
   const s = String(isoDate || '').trim();
@@ -20,13 +74,24 @@ export function parseIsoDateToDayBounds(isoDate) {
   }
   const utcStart = Math.floor(check.getTime() / 1000);
   const utcEnd = utcStart + 86400;
-  const tehranStart = utcStart - TEHRAN_OFFSET_S;
-  const tehranEnd = tehranStart + 86400;
+  const nextIso = new Date(utcEnd * 1000).toISOString().slice(0, 10);
+  const tehranStart = getTehranDayStartSecFromIso(s) ?? (utcStart - TEHRAN_OFFSET_S);
+  const tehranEnd = getTehranDayStartSecFromIso(nextIso) ?? (tehranStart + 86400);
   return { iso: s, utcStart, utcEnd, tehranStart, tehranEnd };
 }
 
-export function getIsoDateFromTs(tsSec, offsetSec = TEHRAN_OFFSET_S) {
-  const d = new Date((Number(tsSec) + offsetSec) * 1000);
+export function getIsoDateFromTs(tsSec, offsetSec = null) {
+  const sec = Number(tsSec);
+  if (!Number.isFinite(sec)) return '';
+  if (offsetSec === null || offsetSec === TEHRAN_OFFSET_S) {
+    if (tehranDateFmt) {
+      try {
+        return tehranDateFmt.format(new Date(sec * 1000));
+      } catch {}
+    }
+  }
+  const effOffset = offsetSec === null ? getTehranOffsetSecAt(sec) : Number(offsetSec);
+  const d = new Date((sec + effOffset) * 1000);
   const y = d.getUTCFullYear();
   const m = String(d.getUTCMonth() + 1).padStart(2, '0');
   const day = String(d.getUTCDate()).padStart(2, '0');

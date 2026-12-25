@@ -9,6 +9,7 @@ import {
 } from '../../shared/sparks/index.js';
 import { nowS } from '../http.js';
 import { hasPriceHistorySrcColumn } from '../db/migrations.js';
+import { resolveHistoryAndOpsDbs } from '../db/market-history-store.js';
 import { kvPut, hasPricesKv } from '../services/settings.js';
 import {
   getLastD1RecordedMap,
@@ -343,14 +344,15 @@ export async function buildAndPersistServerSparks(env, pricesSnap, now = nowS(),
   let useSrcCol = null;
   let d1QueryFailed = false;
 
-  if (env && env.DB && plan.hydrate1dIds.length > 0) {
-    useSrcCol = await hasPriceHistorySrcColumn(env);
+  const histDb = resolveHistoryAndOpsDbs(env).historyDb;
+  if (histDb && plan.hydrate1dIds.length > 0) {
+    useSrcCol = await hasPriceHistorySrcColumn(env, histDb);
     try {
       const placeholders1d = plan.hydrate1dIds.map(() => '?').join(', ');
       const sql1d = useSrcCol
         ? `SELECT asset_id, t, price, src FROM price_history_v2 WHERE asset_id IN (${placeholders1d}) AND t >= ? ORDER BY asset_id ASC, t ASC`
         : `SELECT asset_id, t, price FROM price_history_v2 WHERE asset_id IN (${placeholders1d}) AND t >= ? ORDER BY asset_id ASC, t ASC`;
-      const res = await env.DB.prepare(sql1d).bind(...plan.hydrate1dIds, Math.floor(now - SPARK_WINDOW_SEC)).all();
+      const res = await histDb.prepare(sql1d).bind(...plan.hydrate1dIds, Math.floor(now - SPARK_WINDOW_SEC)).all();
       for (const r of res?.results || []) {
         if (!r || !r.asset_id) continue;
         const ts = Math.floor(Number(r.t));
@@ -387,7 +389,7 @@ export async function buildAndPersistServerSparks(env, pricesSnap, now = nowS(),
         const sql7d = useSrcCol
           ? `SELECT asset_id, t, price, src FROM price_history_v2 WHERE asset_id IN (${placeholders7d}) AND t >= ? ORDER BY asset_id ASC, t ASC`
           : `SELECT asset_id, t, price FROM price_history_v2 WHERE asset_id IN (${placeholders7d}) AND t >= ? ORDER BY asset_id ASC, t ASC`;
-        const res7d = await env.DB.prepare(sql7d).bind(...sparseDomestic, Math.floor(now - 7 * 86400)).all();
+        const res7d = await histDb.prepare(sql7d).bind(...sparseDomestic, Math.floor(now - 7 * 86400)).all();
         const weekMap = new Map();
         for (const r of res7d?.results || []) {
           if (!r || !r.asset_id) continue;
@@ -420,14 +422,14 @@ export async function buildAndPersistServerSparks(env, pricesSnap, now = nowS(),
   }
 
   // جبران نقطه‌های جاافتاده، دیرهنگام یا اصلاح‌شده (فقط تیک‌های مربوط به همان دارایی‌ها از بعد از آستانه بدون اسکن کل تاریخچه)
-  if (env && env.DB && plan.deltaIds.length > 0) {
-    if (useSrcCol === null) useSrcCol = await hasPriceHistorySrcColumn(env);
+  if (histDb && plan.deltaIds.length > 0) {
+    if (useSrcCol === null) useSrcCol = await hasPriceHistorySrcColumn(env, histDb);
     try {
       const placeholdersDelta = plan.deltaIds.map(() => '?').join(', ');
       const sqlDelta = useSrcCol
         ? `SELECT asset_id, t, price, src FROM price_history_v2 WHERE asset_id IN (${placeholdersDelta}) AND t > ? ORDER BY asset_id ASC, t ASC`
         : `SELECT asset_id, t, price FROM price_history_v2 WHERE asset_id IN (${placeholdersDelta}) AND t > ? ORDER BY asset_id ASC, t ASC`;
-      const resDelta = await env.DB.prepare(sqlDelta).bind(...plan.deltaIds, Math.floor(plan.deltaSinceTs)).all();
+      const resDelta = await histDb.prepare(sqlDelta).bind(...plan.deltaIds, Math.floor(plan.deltaSinceTs)).all();
       const deltaMap = new Map();
       for (const r of resDelta?.results || []) {
         if (!r || !r.asset_id) continue;

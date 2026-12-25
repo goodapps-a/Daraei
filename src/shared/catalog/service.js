@@ -55,6 +55,10 @@ function getDb(env) {
   return env ? env["DB"] : null;
 }
 
+function getHistoryDb(env) {
+  return env?.__CATALOG_HISTORY_DB || getDb(env);
+}
+
 function nowS() {
   return Math.floor(Date.now() / 1000);
 }
@@ -832,7 +836,7 @@ export async function listCatalogAssets(env, query = {}) {
         WHERE m.asset_id IN (${placeholders})
         ORDER BY m.is_primary DESC, m.priority ASC, m.id ASC
       `).bind(...ids).all(),
-      db.prepare(`
+      getHistoryDb(env).prepare(`
         SELECT asset_id, COUNT(*) AS cnt, MIN(day_ts) AS min_ts, MAX(day_ts) AS max_ts
         FROM source_history_daily
         WHERE asset_id IN (${placeholders})
@@ -1056,8 +1060,8 @@ export async function getCatalogSummary(env) {
         SUM(CASE WHEN is_public = 1 THEN 1 ELSE 0 END) AS published
       FROM assets
     `).first(),
-    db.prepare('SELECT COUNT(*) AS cnt FROM source_history_daily').first(),
-    db.prepare('SELECT COUNT(DISTINCT asset_id) AS cnt FROM source_history_daily').first(),
+    getHistoryDb(env).prepare('SELECT COUNT(*) AS cnt FROM source_history_daily').first(),
+    getHistoryDb(env).prepare('SELECT COUNT(DISTINCT asset_id) AS cnt FROM source_history_daily').first(),
     db.prepare('SELECT * FROM sync_status').all(),
     db.prepare('SELECT * FROM import_jobs ORDER BY started_at DESC LIMIT 1').first()
   ]);
@@ -1352,6 +1356,7 @@ export async function startOrResumeTablooImport(env, opts = {}) {
     nowSec: opts.nowSec || nowS()
   });
   const stepResult = await runTablooImportStep(getDb(env), jobInfo.id, {
+    historyDb: getHistoryDb(env),
     maxSymbols: Math.max(1, Math.min(200, Number(opts.maxSymbols) || 5)),
     batchSize: Math.max(50, Math.min(500, Number(opts.batchSize) || 200)),
     dailyWriteBudget: Math.max(100, Number(opts.dailyWriteBudget) || DEFAULT_DAILY_WRITE_BUDGET),
@@ -1427,6 +1432,7 @@ export async function advanceTablooHistoryImportCron(env, opts = {}) {
     });
 
     const stepResult = await runTablooImportStep(db, jobInfo.id, {
+      historyDb: getHistoryDb(env),
       maxSymbols,
       batchSize,
       dailyWriteBudget: dailyBudget,
@@ -1488,6 +1494,7 @@ export async function retryFailedTablooImport(env, jobId = null, opts = {}) {
     : await getDb(env).prepare('SELECT id FROM import_jobs ORDER BY started_at DESC LIMIT 1').first();
   if (!targetJob) throw new HttpError(404, 'هیچ کار ایمپورتی یافت نشد.');
   const stepResult = await runTablooImportStep(getDb(env), targetJob.id, {
+    historyDb: getHistoryDb(env),
     maxSymbols: Math.max(1, Math.min(100, Number(opts.maxSymbols) || 10)),
     batchSize: Math.max(50, Math.min(500, Number(opts.batchSize) || 200)),
     dailyWriteBudget: Math.max(100, Number(opts.dailyWriteBudget) || DEFAULT_DAILY_WRITE_BUDGET),
@@ -1501,10 +1508,11 @@ export async function retryFailedTablooImport(env, jobId = null, opts = {}) {
 
 // خواندن تاریخچه روزانه واقعی یک دارایی از source_history_daily (برای بسته‌های نمودار سمت سرور؛ بدون هیچ درخواست کاربر به API خارجی)
 export async function getActiveSourceHistoryDaily(env, assetId, sinceTs = 0, source = TABLOO_HISTORY_SOURCE_TAG) {
-  if (!getDb(env) || !assetId) return [];
+  const histDb = getHistoryDb(env);
+  if (!histDb || !assetId) return [];
   try {
     const aid = String(assetId);
-    const res = await getDb(env).prepare(`
+    const res = await histDb.prepare(`
       SELECT day_ts, open_price, high_price, low_price, close_price, currency, unit
       FROM source_history_daily
       WHERE asset_id = ? AND source = ? AND day_ts >= ?
@@ -1520,14 +1528,14 @@ export async function getActiveSourceHistoryDaily(env, assetId, sinceTs = 0, sou
 }
 
 export async function getActiveSourceHistoryDailyDetailed(env, assetId, sinceTs = 0, source = null) {
-  const db = getDb(env);
+  const db = getHistoryDb(env);
   if (!db || !assetId) return [];
   try {
     const aid = String(assetId);
     const ts = Math.max(0, Math.floor(Number(sinceTs) || 0));
     const sql = source
-      ? `SELECT day_ts, close_price, source, currency, unit FROM source_history_daily WHERE asset_id = ? AND source = ? AND day_ts >= ? ORDER BY day_ts ASC`
-      : `SELECT day_ts, close_price, source, currency, unit FROM source_history_daily WHERE asset_id = ? AND day_ts >= ? ORDER BY day_ts ASC`;
+      ? `SELECT day_ts, open_price, high_price, low_price, close_price, volume, ticks, source, upstream_source, currency, unit, quality, date_jalali FROM source_history_daily WHERE asset_id = ? AND source = ? AND day_ts >= ? ORDER BY day_ts ASC`
+      : `SELECT day_ts, open_price, high_price, low_price, close_price, volume, ticks, source, upstream_source, currency, unit, quality, date_jalali FROM source_history_daily WHERE asset_id = ? AND day_ts >= ? ORDER BY day_ts ASC`;
     const res = source
       ? await db.prepare(sql).bind(aid, String(source), ts).all()
       : await db.prepare(sql).bind(aid, ts).all();
@@ -1537,7 +1545,8 @@ export async function getActiveSourceHistoryDailyDetailed(env, assetId, sinceTs 
       price: applyCanonicalPriceScale(Number(r.close_price), { id: aid }),
       src: String(r.source || ''),
       currency: resolveCanonicalCurrency({ id: aid, rawCurrency: r.currency }),
-      unit: spec.baseUnit || String(r.unit || '')
+      unit: spec.baseUnit || String(r.unit || ''),
+      quality: String(r.quality || '')
     }));
   } catch {
     return [];

@@ -157,19 +157,43 @@ export function parseTablooPriceRecord(item, { sourceFile = 'latest-toman.json',
   };
 }
 
-export function validateTablooOhlcCandle(raw, { defaultCurrency = 'UNKNOWN', defaultUnit = 'unit' } = {}) {
+function getTehranCalendarDayUtcTs(tsSec) {
+  try {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Tehran',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit'
+    }).formatToParts(new Date(tsSec * 1000));
+    const y = Number(parts.find((p) => p.type === 'year')?.value);
+    const m = Number(parts.find((p) => p.type === 'month')?.value);
+    const d = Number(parts.find((p) => p.type === 'day')?.value);
+    if (Number.isFinite(y) && Number.isFinite(m) && Number.isFinite(d)) {
+      return Math.floor(Date.UTC(y, m - 1, d) / 1000);
+    }
+  } catch {}
+  return Math.floor(tsSec / 86400) * 86400;
+}
+
+export function validateTablooOhlcCandle(raw, { defaultCurrency = 'UNKNOWN', defaultUnit = 'unit', dayBoundary = 'auto' } = {}) {
   if (!raw || typeof raw !== 'object') return { valid: false, reason: 'invalid_row' };
 
   let ts = 0;
+  let isPureIsoDate = false;
+  const isoDateOnlyRe = /^\d{4}-\d{2}-\d{2}$/;
   if (typeof raw.t === 'number' && Number.isFinite(raw.t)) {
     ts = raw.t > 1e12 ? Math.floor(raw.t / 1000) : Math.floor(raw.t);
   } else if (typeof raw.t === 'string' && raw.t.trim()) {
-    const parsed = Date.parse(raw.t);
+    const trimmed = raw.t.trim();
+    isPureIsoDate = isoDateOnlyRe.test(trimmed);
+    const parsed = Date.parse(trimmed);
     if (Number.isFinite(parsed)) ts = Math.floor(parsed / 1000);
   } else if (typeof raw.timestamp === 'number' && Number.isFinite(raw.timestamp)) {
     ts = raw.timestamp > 1e12 ? Math.floor(raw.timestamp / 1000) : Math.floor(raw.timestamp);
   } else if (typeof raw.date === 'string' && raw.date.trim()) {
-    const parsed = Date.parse(raw.date);
+    const trimmed = raw.date.trim();
+    isPureIsoDate = isoDateOnlyRe.test(trimmed);
+    const parsed = Date.parse(trimmed);
     if (Number.isFinite(parsed)) ts = Math.floor(parsed / 1000);
   }
 
@@ -178,45 +202,77 @@ export function validateTablooOhlcCandle(raw, { defaultCurrency = 'UNKNOWN', def
   if (!Number.isFinite(ts) || ts < 1262304000 || ts > maxFutureTs) {
     return { valid: false, reason: 'invalid_timestamp' };
   }
-  const dayTs = Math.floor(ts / 86400) * 86400;
+  const dayTs =
+    dayBoundary === 'utc' || isPureIsoDate
+      ? Math.floor(ts / 86400) * 86400
+      : getTehranCalendarDayUtcTs(ts);
 
   const close = parseLocaleNumericString(raw.close ?? raw.c ?? raw.price);
-  const open = parseLocaleNumericString(raw.open ?? raw.o ?? close);
-  const high = parseLocaleNumericString(raw.high ?? raw.h ?? Math.max(open, close));
-  const low = parseLocaleNumericString(raw.low ?? raw.l ?? Math.min(open, close));
-
-  if (!(close > 0) || !(open > 0) || !(high > 0) || !(low > 0)) {
+  if (!(close > 0) || !Number.isFinite(close)) {
     return { valid: false, reason: 'non_positive_ohlc' };
   }
-  if (!Number.isFinite(open) || !Number.isFinite(high) || !Number.isFinite(low) || !Number.isFinite(close)) {
+
+  const rawOpenPresent = raw.open !== null && raw.open !== undefined && raw.open !== '' || (raw.o !== null && raw.o !== undefined && raw.o !== '');
+  const rawHighPresent = raw.high !== null && raw.high !== undefined && raw.high !== '' || (raw.h !== null && raw.h !== undefined && raw.h !== '');
+  const rawLowPresent = raw.low !== null && raw.low !== undefined && raw.low !== '' || (raw.l !== null && raw.l !== undefined && raw.l !== '');
+  const allOhlcPresent = rawOpenPresent && rawHighPresent && rawLowPresent;
+  const anyOhlcPresent = rawOpenPresent || rawHighPresent || rawLowPresent;
+
+  const open = rawOpenPresent ? parseLocaleNumericString(raw.open ?? raw.o) : close;
+  const high = rawHighPresent ? parseLocaleNumericString(raw.high ?? raw.h) : Math.max(open, close);
+  const low = rawLowPresent ? parseLocaleNumericString(raw.low ?? raw.l) : Math.min(open, close);
+
+  if (!(open > 0) || !(high > 0) || !(low > 0)) {
+    return { valid: false, reason: 'non_positive_ohlc' };
+  }
+  if (!Number.isFinite(open) || !Number.isFinite(high) || !Number.isFinite(low)) {
     return { valid: false, reason: 'non_finite_ohlc' };
   }
-  const ohlcTol = Math.max(1e-9, Math.max(open, high, low, close) * 1e-6);
-  if (high + ohlcTol < Math.max(open, close) || low - ohlcTol > Math.min(open, close) || low > high) {
+  const ohlcTol = Math.max(1e-12, Math.max(open, high, low, close) * 1e-9);
+  if (high + ohlcTol < Math.max(open, close) || low - ohlcTol > Math.min(open, close) || low > high + ohlcTol) {
     return { valid: false, reason: 'inconsistent_ohlc' };
   }
 
-  const volumeRaw = raw.volume !== null && raw.volume !== undefined ? parseLocaleNumericString(raw.volume) : NaN;
+  const hasVolumeField = raw.volume !== null && raw.volume !== undefined && raw.volume !== '';
+  const volumeRaw = hasVolumeField ? parseLocaleNumericString(raw.volume) : NaN;
+  if (hasVolumeField && (!Number.isFinite(volumeRaw) || volumeRaw < 0)) {
+    return { valid: false, reason: 'invalid_volume' };
+  }
   const volume = Number.isFinite(volumeRaw) ? volumeRaw : null;
-  const ticksRaw = raw.ticks !== null && raw.ticks !== undefined ? parseLocaleNumericString(raw.ticks) : NaN;
-  const ticks = Number.isFinite(ticksRaw) ? Math.max(0, Math.floor(ticksRaw)) : null;
+
+  const hasTicksField = raw.ticks !== null && raw.ticks !== undefined && raw.ticks !== '';
+  const ticksRaw = hasTicksField ? parseLocaleNumericString(raw.ticks) : NaN;
+  if (hasTicksField && (!Number.isFinite(ticksRaw) || ticksRaw < 0)) {
+    return { valid: false, reason: 'invalid_ticks' };
+  }
+  const ticks = Number.isFinite(ticksRaw) ? Math.floor(ticksRaw) : null;
 
   const cur = String(raw.currency || defaultCurrency || 'UNKNOWN').trim().toUpperCase();
   const unit = sanitizeUnitForCurrency(cur, raw.unit || defaultUnit);
+  const qualityTokens = (Array.isArray(raw.quality) ? raw.quality : String(raw.quality || '').split(','))
+    .map((s) => String(s || '').trim())
+    .filter(Boolean);
+  if (!allOhlcPresent) {
+    const tag = anyOhlcPresent ? 'partial_ohlc' : 'close_only';
+    if (!qualityTokens.includes(tag)) qualityTokens.push(tag);
+  }
 
   return {
     valid: true,
     dayTs,
     timestamp: ts,
+    dayBoundary: dayBoundary === 'utc' || isPureIsoDate ? 'utc' : 'asia_tehran',
     openPrice: open,
     highPrice: high,
     lowPrice: low,
     closePrice: close,
+    hasOhlc: allOhlcPresent,
+    ohlcComplete: allOhlcPresent,
     volume,
     ticks,
     currency: cur,
     unit,
-    quality: Array.isArray(raw.quality) ? raw.quality.filter(Boolean).join(',') : String(raw.quality || ''),
+    quality: qualityTokens.join(','),
     origin: String(raw.origin || 'TGJU'),
     dateJalali: String(raw.date_jalali || '')
   };
@@ -402,7 +458,7 @@ export async function fetchTablooSymbolHistory(symbol, opts = {}) {
 
   const startFile = String(opts.file || `history/${upper}.json`).replace(/^\/+/, '');
   const visitedFiles = new Set();
-  const seenDays = new Set();
+  const seenDays = new Map(); // dayTs -> index in validRows
   const validRows = [];
   let rawCount = 0;
   let invalidCount = 0;
@@ -441,17 +497,35 @@ export async function fetchTablooSymbolHistory(symbol, opts = {}) {
 
     rawCount += rows.length;
     for (const row of rows) {
-      const checked = validateTablooOhlcCandle(row, { defaultCurrency: metaCurrency, defaultUnit: metaUnit });
+      const checked = validateTablooOhlcCandle(row, {
+        defaultCurrency: metaCurrency,
+        defaultUnit: metaUnit,
+        dayBoundary: opts.dayBoundary || 'auto'
+      });
       if (!checked.valid) {
         invalidCount += 1;
         continue;
       }
       if (checked.origin === 'source') checked.origin = metaSource;
-      if (seenDays.has(checked.dayTs)) {
+      const existingIdx = seenDays.get(checked.dayTs);
+      if (existingIdx !== undefined) {
         duplicateInSource += 1;
+        const prev = validRows[existingIdx];
+        const valuesChanged =
+          prev.openPrice !== checked.openPrice ||
+          prev.highPrice !== checked.highPrice ||
+          prev.lowPrice !== checked.lowPrice ||
+          prev.closePrice !== checked.closePrice ||
+          prev.volume !== checked.volume ||
+          prev.ticks !== checked.ticks;
+        const richerOhlc = checked.hasOhlc && !prev.hasOhlc;
+        const newerTs = checked.timestamp > prev.timestamp;
+        if (richerOhlc || (!prev.hasOhlc || checked.hasOhlc) && (valuesChanged || newerTs)) {
+          validRows[existingIdx] = checked;
+        }
         continue;
       }
-      seenDays.add(checked.dayTs);
+      seenDays.set(checked.dayTs, validRows.length);
       validRows.push(checked);
     }
 

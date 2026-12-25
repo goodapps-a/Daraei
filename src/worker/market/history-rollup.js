@@ -15,6 +15,7 @@ import {
   hasRollupTimestampColumns,
   isSchemaMigrationsEnsured
 } from '../db/migrations.js';
+import { resolveHistoryAndOpsDbs } from '../db/market-history-store.js';
 
 export const HOUR_SEC = 3600;
 export const FOUR_HOUR_SEC = 14400;
@@ -28,12 +29,28 @@ const DB_BATCH_CHUNK = 100;
 const DELETE_IN_CHUNK = 80;
 const CANONICAL_STEP_TABLES = new Set(['price_history_4h', 'price_history_8h', 'price_history_3d']);
 
-let lastIncrementalRollupHour = 0;
-let timeframeBucketsBootstrapped = false;
+let rollupCacheEpoch = 0;
+let rollupDbStateMap = new WeakMap();
 
-export function resetRollupState() {
-  lastIncrementalRollupHour = 0;
-  timeframeBucketsBootstrapped = false;
+function getRollupDbState(db) {
+  if (!db || typeof db !== 'object') {
+    return { epoch: rollupCacheEpoch, lastIncrementalRollupHour: 0, timeframeBucketsBootstrapped: false };
+  }
+  let st = rollupDbStateMap.get(db);
+  if (!st || st.epoch !== rollupCacheEpoch) {
+    st = { epoch: rollupCacheEpoch, lastIncrementalRollupHour: 0, timeframeBucketsBootstrapped: false };
+    rollupDbStateMap.set(db, st);
+  }
+  return st;
+}
+
+export function resetRollupState(db = null) {
+  if (db && typeof db === 'object') {
+    rollupDbStateMap.delete(db);
+    return;
+  }
+  rollupCacheEpoch += 1;
+  rollupDbStateMap = new WeakMap();
 }
 
 export function getHourBucketTs(ts) {
@@ -219,11 +236,19 @@ export function aggregateHourlyRowsToDaily(hourlyRows) {
   );
   const groups = new Map();
   for (const hr of sorted) {
+    const closeVal = Number(hr?.closePrice);
+    if (!hr?.assetId || !Number.isFinite(closeVal) || !(closeVal > 0)) continue;
     const dayTs = getDayBucketTs(hr.bucketTs);
+    if (!Number.isFinite(dayTs) || dayTs <= MIN_VALID_TS) continue;
     const key = makeBucketKey(hr.assetId, dayTs, hr.src);
-    const openVal = hr.openPrice > 0 ? hr.openPrice : hr.closePrice;
-    const highVal = hr.highPrice > 0 ? Math.max(hr.highPrice, hr.closePrice) : hr.closePrice;
-    const lowVal = hr.lowPrice > 0 ? Math.min(hr.lowPrice, hr.closePrice) : hr.closePrice;
+    const openRaw = Number(hr.openPrice);
+    const highRaw = Number(hr.highPrice);
+    const lowRaw = Number(hr.lowPrice);
+    const openVal = Number.isFinite(openRaw) && openRaw > 0 ? openRaw : closeVal;
+    const maxOC = Math.max(openVal, closeVal);
+    const minOC = Math.min(openVal, closeVal);
+    const highVal = Number.isFinite(highRaw) && highRaw > 0 ? Math.max(highRaw, maxOC) : maxOC;
+    const lowVal = Number.isFinite(lowRaw) && lowRaw > 0 ? Math.min(lowRaw, minOC) : minOC;
     const samples = Math.max(1, Math.floor(Number(hr.samples) || 1));
     const hrOpenTs = rowOpenTs(hr);
     const hrCloseTs = rowCloseTs(hr);
@@ -271,12 +296,17 @@ export function aggregateRowsToCanonicalStepBuckets(rows, stepSec) {
     const assetId = String(r?.assetId || r?.asset_id || '').trim();
     const rawTs = Math.floor(Number(r?.bucketTs ?? r?.dayTs ?? r?.bucket_ts ?? r?.day_ts ?? r?.t ?? 0));
     const closePrice = preservePricePrecision(r?.closePrice ?? r?.price);
-    if (!assetId || !(rawTs > MIN_VALID_TS) || !(closePrice > 0)) continue;
+    if (!assetId || !(rawTs > MIN_VALID_TS) || !Number.isFinite(closePrice) || !(closePrice > 0)) continue;
     const bucketTs = Math.floor(rawTs / stepSec) * stepSec;
     const src = normalizeHistorySourceTag(r?.src);
-    const openPrice = preservePricePrecision(r?.openPrice ?? r?.open_price) || closePrice;
-    const highPrice = Math.max(preservePricePrecision(r?.highPrice ?? r?.high_price) || closePrice, closePrice);
-    const lowPrice = Math.min(preservePricePrecision(r?.lowPrice ?? r?.low_price) || closePrice, closePrice);
+    const openRaw = preservePricePrecision(r?.openPrice ?? r?.open_price);
+    const highRaw = preservePricePrecision(r?.highPrice ?? r?.high_price);
+    const lowRaw = preservePricePrecision(r?.lowPrice ?? r?.low_price);
+    const openPrice = Number.isFinite(openRaw) && openRaw > 0 ? openRaw : closePrice;
+    const maxOC = Math.max(openPrice, closePrice);
+    const minOC = Math.min(openPrice, closePrice);
+    const highPrice = Number.isFinite(highRaw) && highRaw > 0 ? Math.max(highRaw, maxOC) : maxOC;
+    const lowPrice = Number.isFinite(lowRaw) && lowRaw > 0 ? Math.min(lowRaw, minOC) : minOC;
     const samples = Math.max(1, Math.floor(Number(r?.samples) || 1));
     const ot = Math.floor(Number(r?.openTs ?? r?.open_ts ?? 0));
     const ct = Math.floor(Number(r?.closeTs ?? r?.close_ts ?? 0));
@@ -1188,18 +1218,20 @@ export async function rollupAndPrunePriceHistory(env, opts = {}) {
     hasMore8h: false,
     errors: []
   };
-  if (!env || !env.DB) {
+  const { historyDb } = resolveHistoryAndOpsDbs(env);
+  if (!historyDb) {
     return { ...result, ok: false, reason: 'no_db' };
   }
 
-  if (opts.skipEnsureSchema !== true && !isSchemaMigrationsEnsured()) {
+  const isSameAsOps = Boolean(env?.DB && historyDb === env.DB);
+  if (opts.skipEnsureSchema !== true && isSameAsOps && !isSchemaMigrationsEnsured(env, historyDb)) {
     let migRes = null;
     try {
-      migRes = await ensureDatabaseMigrations(env);
+      migRes = await ensureDatabaseMigrations(env, { db: historyDb });
     } catch (err) {
       migRes = { ok: false, errors: [String(err?.message || err)] };
     }
-    if (!isSchemaMigrationsEnsured() || !migRes?.ok) {
+    if (!isSchemaMigrationsEnsured(env, historyDb) || !migRes?.ok) {
       return {
         ...result,
         ok: false,
@@ -1244,14 +1276,14 @@ export async function rollupAndPrunePriceHistory(env, opts = {}) {
   result.b4hCutoffTs = b4hCutoffTs;
   result.b8hCutoffTs = b8hCutoffTs;
 
-  const useSrcCol = await hasPriceHistorySrcColumn(env);
-  const useTsCols = await hasRollupTimestampColumns(env);
+  const useSrcCol = await hasPriceHistorySrcColumn(env, historyDb);
+  const useTsCols = await hasRollupTimestampColumns(env, historyDb);
   const rawCols = useSrcCol ? 'asset_id, t, price, src' : 'asset_id, t, price';
 
   // ۱. تبدیل پنجره فعال اخیر (پیش از انقضا) تا خلاصه‌های ساعتی، ۴ ساعته، ۸ ساعته، روزانه و ۳ روزه همیشه به‌روز باشند
   try {
     const recentStartTs = Math.max(rawCutoffTs, nowSec - recentHours * HOUR_SEC);
-    const recentRes = await rollupRecentRawWindow(env.DB, recentStartTs, nowSec + 60, useSrcCol, nowSec, useTsCols, rawCutoffTs);
+    const recentRes = await rollupRecentRawWindow(historyDb, recentStartTs, nowSec + 60, useSrcCol, nowSec, useTsCols, rawCutoffTs);
     result.rolledHourly += recentRes.rolledHourly;
     result.rolledDaily += recentRes.rolledDaily;
     result.rolled4h += recentRes.rolled4h || 0;
@@ -1266,7 +1298,7 @@ export async function rollupAndPrunePriceHistory(env, opts = {}) {
   for (let b = 0; b < maxBatches; b++) {
     let expiredRaw = [];
     try {
-      const q = await env.DB
+      const q = await historyDb
         .prepare(`SELECT ${rawCols} FROM price_history_v2 WHERE t < ? ORDER BY t ASC LIMIT ?`)
         .bind(rawCutoffTs, batchLimit)
         .all();
@@ -1291,7 +1323,7 @@ export async function rollupAndPrunePriceHistory(env, opts = {}) {
         processRows = expiredRaw.filter((r) => Math.floor(Number(r.t)) < lastHourTs);
       } else if (Number.isFinite(firstHourTs)) {
         singleHourOverride = true;
-        const singleQ = await env.DB
+        const singleQ = await historyDb
           .prepare(`SELECT ${rawCols} FROM price_history_v2 WHERE t >= ? AND t < ? ORDER BY t ASC`)
           .bind(firstHourTs, Math.min(rawCutoffTs, firstHourTs + HOUR_SEC))
           .all();
@@ -1318,14 +1350,14 @@ export async function rollupAndPrunePriceHistory(env, opts = {}) {
       const touchedHourSet = new Set(uniqueHourBuckets);
 
       try {
-        const fullHourTicks = (await fetchRawTicksInRanges(env.DB, hourRanges, useSrcCol)).filter((r) =>
+        const fullHourTicks = (await fetchRawTicksInRanges(historyDb, hourRanges, useSrcCol)).filter((r) =>
           touchedHourSet.has(getHourBucketTs(r.t))
         );
         const hourlyAggs = aggregateRawTicksToHourly(fullHourTicks);
-        result.rolledHourly += await upsertHourlyAggregates(env.DB, hourlyAggs, nowSec, useTsCols);
+        result.rolledHourly += await upsertHourlyAggregates(historyDb, hourlyAggs, nowSec, useTsCols);
 
         const touchedDays = new Set(hourlyAggs.map((a) => getDayBucketTs(a.bucketTs)));
-        const dailyOut = await rebuildDailyFromHourlyForDays(env.DB, touchedDays, nowSec, useTsCols);
+        const dailyOut = await rebuildDailyFromHourlyForDays(historyDb, touchedDays, nowSec, useTsCols);
         result.rolledDaily += dailyOut.rolledDaily;
 
         if (touchedDays.size > 0 && uniqueHourBuckets.length > 0) {
@@ -1334,7 +1366,7 @@ export async function rollupAndPrunePriceHistory(env, opts = {}) {
             const maxH = uniqueHourBuckets[uniqueHourBuckets.length - 1] + HOUR_SEC;
             const minD = Math.min(...touchedDays);
             const maxD = Math.max(...touchedDays) + DAY_SEC;
-            const synced = await syncCanonicalStepBucketsFromSourceTables(env.DB, {
+            const synced = await syncCanonicalStepBucketsFromSourceTables(historyDb, {
               minTs: minH,
               maxTs: maxH,
               minDayTs: minD,
@@ -1352,9 +1384,9 @@ export async function rollupAndPrunePriceHistory(env, opts = {}) {
         }
 
         // گیت راستی‌آزمایی مستقل از D1 پیش از هرگونه DELETE
-        const verifiedHourly = await fetchExistingHourlyMap(env.DB, hourRanges, useTsCols);
+        const verifiedHourly = await fetchExistingHourlyMap(historyDb, hourRanges, useTsCols);
         const dayRanges = buildContiguousRanges([...touchedDays].sort((a, b) => a - b), DAY_SEC);
-        const verifiedDaily = await fetchExistingDailyMap(env.DB, dayRanges, useTsCols);
+        const verifiedDaily = await fetchExistingDailyMap(historyDb, dayRanges, useTsCols);
 
         for (const r of validExpired) {
           const hKey = makeBucketKey(r.assetId, getHourBucketTs(r.t), r.src);
@@ -1393,7 +1425,7 @@ export async function rollupAndPrunePriceHistory(env, opts = {}) {
     const toDeleteRaw = [...deletableValidRows, ...invalidExpired];
     if (toDeleteRaw.length) {
       try {
-        await runStatementChunks(env.DB, buildGroupedRawDeleteStmts(env.DB, toDeleteRaw));
+        await runStatementChunks(historyDb, buildGroupedRawDeleteStmts(historyDb, toDeleteRaw));
         result.deletedRaw += deletableValidRows.length;
         result.deletedInvalidRaw += invalidExpired.length;
       } catch (err) {
@@ -1410,7 +1442,7 @@ export async function rollupAndPrunePriceHistory(env, opts = {}) {
   }
   if (rawLoopCompletedAllBatches || result.skippedUnverifiedRaw > 0) {
     try {
-      const rem = await env.DB
+      const rem = await historyDb
         .prepare('SELECT 1 AS has_more FROM price_history_v2 WHERE t < ? LIMIT 1')
         .bind(rawCutoffTs)
         .first();
@@ -1425,7 +1457,7 @@ export async function rollupAndPrunePriceHistory(env, opts = {}) {
   for (let b = 0; b < maxBatches; b++) {
     let expiredHourly = [];
     try {
-      const q = await env.DB
+      const q = await historyDb
         .prepare(
           'SELECT asset_id, bucket_ts, price, open_price, high_price, low_price, samples, src FROM price_history_hourly WHERE bucket_ts < ? ORDER BY bucket_ts ASC LIMIT ?'
         )
@@ -1452,7 +1484,7 @@ export async function rollupAndPrunePriceHistory(env, opts = {}) {
         processHourly = expiredHourly.filter((r) => Math.floor(Number(r.bucket_ts)) < lastDayTs);
       } else if (Number.isFinite(firstDayTs)) {
         singleDayOverride = true;
-        const singleDayQ = await env.DB
+        const singleDayQ = await historyDb
           .prepare(
             'SELECT asset_id, bucket_ts, price, open_price, high_price, low_price, samples, src FROM price_history_hourly WHERE bucket_ts >= ? AND bucket_ts < ? ORDER BY bucket_ts ASC'
           )
@@ -1493,7 +1525,7 @@ export async function rollupAndPrunePriceHistory(env, opts = {}) {
     if (validHourly.length) {
       const touchedDays = new Set(validHourly.map((r) => getDayBucketTs(r.bucketTs)));
       try {
-        const dailyOut = await rebuildDailyFromHourlyForDays(env.DB, touchedDays, nowSec, useTsCols);
+        const dailyOut = await rebuildDailyFromHourlyForDays(historyDb, touchedDays, nowSec, useTsCols);
         result.rolledDaily += dailyOut.rolledDaily;
 
         if (touchedDays.size > 0) {
@@ -1502,7 +1534,7 @@ export async function rollupAndPrunePriceHistory(env, opts = {}) {
             const maxH = validHourly[validHourly.length - 1].bucketTs + HOUR_SEC;
             const minD = Math.min(...touchedDays);
             const maxD = Math.max(...touchedDays) + DAY_SEC;
-            const synced = await syncCanonicalStepBucketsFromSourceTables(env.DB, {
+            const synced = await syncCanonicalStepBucketsFromSourceTables(historyDb, {
               minTs: minH,
               maxTs: maxH,
               minDayTs: minD,
@@ -1520,7 +1552,7 @@ export async function rollupAndPrunePriceHistory(env, opts = {}) {
         }
 
         const dayRanges = buildContiguousRanges([...touchedDays].sort((a, b) => a - b), DAY_SEC);
-        const verifiedDaily = await fetchExistingDailyMap(env.DB, dayRanges, useTsCols);
+        const verifiedDaily = await fetchExistingDailyMap(historyDb, dayRanges, useTsCols);
 
         for (const r of validHourly) {
           const dKey = makeBucketKey(r.assetId, getDayBucketTs(r.bucketTs), r.src);
@@ -1549,7 +1581,7 @@ export async function rollupAndPrunePriceHistory(env, opts = {}) {
     const toDeleteHourly = [...deletableHourly, ...invalidHourly];
     if (toDeleteHourly.length) {
       try {
-        await runStatementChunks(env.DB, buildGroupedHourlyDeleteStmts(env.DB, toDeleteHourly, 'price_history_hourly', true));
+        await runStatementChunks(historyDb, buildGroupedHourlyDeleteStmts(historyDb, toDeleteHourly, 'price_history_hourly', true));
         result.deletedHourly += deletableHourly.length;
       } catch (err) {
         result.errors.push(`delete_hourly: ${String(err?.message || err)}`);
@@ -1565,7 +1597,7 @@ export async function rollupAndPrunePriceHistory(env, opts = {}) {
   }
   if (hourlyLoopCompletedAllBatches || result.skippedUnverifiedHourly > 0) {
     try {
-      const rem = await env.DB
+      const rem = await historyDb
         .prepare('SELECT 1 AS has_more FROM price_history_hourly WHERE bucket_ts < ? LIMIT 1')
         .bind(hourlyCutoffTs)
         .first();
@@ -1585,7 +1617,7 @@ export async function rollupAndPrunePriceHistory(env, opts = {}) {
     for (let b = 0; b < maxBatches; b++) {
       let expiredRows = [];
       try {
-        const q = await env.DB
+        const q = await historyDb
           .prepare(
             `SELECT asset_id, bucket_ts, price, open_price, high_price, low_price, samples, src, open_ts, close_ts FROM ${tableName} WHERE bucket_ts < ? ORDER BY bucket_ts ASC LIMIT ?`
           )
@@ -1642,7 +1674,7 @@ export async function rollupAndPrunePriceHistory(env, opts = {}) {
         const touchedDays = new Set(validRows.map((r) => getDayBucketTs(r.bucketTs)));
         const dayRanges = buildContiguousRanges([...touchedDays].sort((a, b) => a - b), DAY_SEC);
         try {
-          let verifiedDaily = await fetchExistingDailyMap(env.DB, dayRanges, useTsCols);
+          let verifiedDaily = await fetchExistingDailyMap(historyDb, dayRanges, useTsCols);
           const missingRows = validRows.filter((r) => {
             const dRow = verifiedDaily.get(makeBucketKey(r.assetId, getDayBucketTs(r.bucketTs), r.src));
             return !(dRow && dRow.closePrice > 0 && dRow.samples >= 1 && dRow.highPrice >= r.highPrice && dRow.lowPrice <= r.lowPrice);
@@ -1655,7 +1687,7 @@ export async function rollupAndPrunePriceHistory(env, opts = {}) {
               const next = mergeWithExistingSummary(agg, prev, { verifiedFullRecompute: false });
               if (!next.changed) continue;
               fallbackStmts.push(
-                env.DB
+                historyDb
                   .prepare(
                     `INSERT INTO price_history_daily (asset_id, day_ts, price, open_price, high_price, low_price, samples, src, updated_at, open_ts, close_ts)
                      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -1685,15 +1717,15 @@ export async function rollupAndPrunePriceHistory(env, opts = {}) {
               );
             }
             if (fallbackStmts.length) {
-              await runStatementChunks(env.DB, fallbackStmts);
+              await runStatementChunks(historyDb, fallbackStmts);
               result.rolledDaily += fallbackStmts.length;
-              verifiedDaily = await fetchExistingDailyMap(env.DB, dayRanges, useTsCols);
+              verifiedDaily = await fetchExistingDailyMap(historyDb, dayRanges, useTsCols);
             }
           }
 
           if (touchedDays.size > 0) {
             try {
-              const synced3d = await syncCanonicalStepBucketsFromSourceTables(env.DB, {
+              const synced3d = await syncCanonicalStepBucketsFromSourceTables(historyDb, {
                 minDayTs: Math.min(...touchedDays),
                 maxDayTs: Math.max(...touchedDays) + DAY_SEC,
                 nowSec,
@@ -1731,7 +1763,7 @@ export async function rollupAndPrunePriceHistory(env, opts = {}) {
       const toDelete = [...deletable, ...invalidRows];
       if (toDelete.length) {
         try {
-          await runStatementChunks(env.DB, buildGroupedHourlyDeleteStmts(env.DB, toDelete, tableName, false));
+          await runStatementChunks(historyDb, buildGroupedHourlyDeleteStmts(historyDb, toDelete, tableName, false));
           deletedCount += deletable.length;
         } catch (err) {
           result.errors.push(`delete_${tableName}: ${String(err?.message || err)}`);
@@ -1748,7 +1780,7 @@ export async function rollupAndPrunePriceHistory(env, opts = {}) {
 
     if (loopCompletedAll || unverifiedTotal > 0) {
       try {
-        const rem = await env.DB
+        const rem = await historyDb
           .prepare(`SELECT 1 AS has_more FROM ${tableName} WHERE bucket_ts < ? LIMIT 1`)
           .bind(cutoffTs)
           .first();
@@ -1781,29 +1813,32 @@ export async function rollupAndPrunePriceHistory(env, opts = {}) {
 
 // تجمیع سبک و ساعتی کندل‌های 1h/4h/8h/1d/3d برای کاهش شدید خواندن و نوشتن در پلن رایگان Cloudflare D1
 export async function runHourlyIncrementalRollup(env, opts = {}) {
-  if (!env || !env.DB) {
+  const { historyDb } = resolveHistoryAndOpsDbs(env);
+  if (!historyDb) {
     return { ok: false, reason: 'no_db', bootstrapped: false };
   }
-  if (opts.skipEnsureSchema !== true && !isSchemaMigrationsEnsured()) {
+  const isSameAsOps = Boolean(env?.DB && historyDb === env.DB);
+  if (opts.skipEnsureSchema !== true && isSameAsOps && !isSchemaMigrationsEnsured(env, historyDb)) {
     let migRes = null;
     try {
-      migRes = await ensureDatabaseMigrations(env);
+      migRes = await ensureDatabaseMigrations(env, { db: historyDb });
     } catch (err) {
       migRes = { ok: false, errors: [String(err?.message || err)] };
     }
-    if (!isSchemaMigrationsEnsured() || !migRes?.ok) {
+    if (!isSchemaMigrationsEnsured(env, historyDb) || !migRes?.ok) {
       return { ok: false, reason: 'migration_not_ready', bootstrapped: false };
     }
   }
 
+  const st = getRollupDbState(historyDb);
   const nowSec = Math.floor(Number(opts.nowSec) || nowS());
   const hourBucket = getHourBucketTs(nowSec);
-  if (!opts.force && timeframeBucketsBootstrapped && lastIncrementalRollupHour === hourBucket) {
+  if (!opts.force && st.timeframeBucketsBootstrapped && st.lastIncrementalRollupHour === hourBucket) {
     return { ok: true, skipped: 'same_hour', bootstrapped: false, hourBucket };
   }
 
-  const useSrcCol = await hasPriceHistorySrcColumn(env);
-  const useTsCols = await hasRollupTimestampColumns(env);
+  const useSrcCol = await hasPriceHistorySrcColumn(env, historyDb);
+  const useTsCols = await hasRollupTimestampColumns(env, historyDb);
   const keepRawDays = Math.max(1, Math.min(14, Number(opts.keepRawDays || env.PRICE_HISTORY_DAYS) || 7));
   const rawCutoffTs = getHourBucketTs(nowSec - keepRawDays * DAY_SEC);
 
@@ -1815,20 +1850,20 @@ export async function runHourlyIncrementalRollup(env, opts = {}) {
   let rolled3d = 0;
 
   try {
-    if (!timeframeBucketsBootstrapped) {
-      const existing4h = await env.DB.prepare('SELECT 1 AS ok FROM price_history_4h LIMIT 1').first().catch(() => null);
+    if (!st.timeframeBucketsBootstrapped) {
+      const existing4h = await historyDb.prepare('SELECT 1 AS ok FROM price_history_4h LIMIT 1').first().catch(() => null);
       if (!existing4h) {
         const [hasRaw, hasHourly, hasDaily] = await Promise.all([
-          env.DB.prepare('SELECT 1 AS ok FROM price_history_v2 LIMIT 1').first().catch(() => null),
-          env.DB.prepare('SELECT 1 AS ok FROM price_history_hourly LIMIT 1').first().catch(() => null),
-          env.DB.prepare('SELECT 1 AS ok FROM price_history_daily LIMIT 1').first().catch(() => null)
+          historyDb.prepare('SELECT 1 AS ok FROM price_history_v2 LIMIT 1').first().catch(() => null),
+          historyDb.prepare('SELECT 1 AS ok FROM price_history_hourly LIMIT 1').first().catch(() => null),
+          historyDb.prepare('SELECT 1 AS ok FROM price_history_daily LIMIT 1').first().catch(() => null)
         ]);
         if (hasRaw || hasHourly || hasDaily) {
           didBootstrap = true;
           if (hasRaw) {
             const rawStartTs = Math.max(MIN_VALID_TS, nowSec - Math.max(3, keepRawDays) * DAY_SEC);
             const rawBootRes = await rollupRecentRawWindow(
-              env.DB,
+              historyDb,
               rawStartTs,
               nowSec + 60,
               useSrcCol,
@@ -1847,7 +1882,7 @@ export async function runHourlyIncrementalRollup(env, opts = {}) {
           if (hasHourly) {
             const hourlyStart4h = nowSec - b4hDays * DAY_SEC;
             const hourlyStart8h = nowSec - b8hDays * DAY_SEC;
-            const s4h = await syncCanonicalStepBucketsFromSourceTables(env.DB, {
+            const s4h = await syncCanonicalStepBucketsFromSourceTables(historyDb, {
               minTs: hourlyStart4h,
               maxTs: nowSec + 60,
               nowSec,
@@ -1856,7 +1891,7 @@ export async function runHourlyIncrementalRollup(env, opts = {}) {
               include8h: false,
               include3d: false
             });
-            const s8h = await syncCanonicalStepBucketsFromSourceTables(env.DB, {
+            const s8h = await syncCanonicalStepBucketsFromSourceTables(historyDb, {
               minTs: hourlyStart8h,
               maxTs: nowSec + 60,
               nowSec,
@@ -1870,7 +1905,7 @@ export async function runHourlyIncrementalRollup(env, opts = {}) {
           }
           if (hasDaily) {
             const dailyStart3y = getDayBucketTs(nowSec - 1095 * DAY_SEC);
-            const s3d = await syncCanonicalStepBucketsFromSourceTables(env.DB, {
+            const s3d = await syncCanonicalStepBucketsFromSourceTables(historyDb, {
               minDayTs: dailyStart3y,
               maxDayTs: nowSec + DAY_SEC,
               nowSec,
@@ -1883,14 +1918,14 @@ export async function runHourlyIncrementalRollup(env, opts = {}) {
           }
         }
       }
-      timeframeBucketsBootstrapped = true;
+      st.timeframeBucketsBootstrapped = true;
     }
 
     if (!didBootstrap || opts.force) {
       const windowHours = Math.max(2, Math.min(48, Math.floor(Number(opts.windowHours) || 12)));
       const windowStartTs = Math.max(MIN_VALID_TS, nowSec - windowHours * HOUR_SEC);
       const incRes = await rollupRecentRawWindow(
-        env.DB,
+        historyDb,
         windowStartTs,
         nowSec + 60,
         useSrcCol,
@@ -1905,7 +1940,7 @@ export async function runHourlyIncrementalRollup(env, opts = {}) {
       rolled3d += incRes.rolled3d || 0;
     }
 
-    lastIncrementalRollupHour = hourBucket;
+    st.lastIncrementalRollupHour = hourBucket;
     return {
       ok: true,
       bootstrapped: didBootstrap,

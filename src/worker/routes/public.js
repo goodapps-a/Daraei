@@ -30,6 +30,7 @@ import {
 } from '../market/snapshots.js';
 import { history, resolveSingleChartPayload } from '../market/history.js';
 import { resolveAssetDayAverage } from '../../shared/history/index.js';
+import { resolveHistoryAndOpsDbs } from '../db/market-history-store.js';
 
 export async function handlePublicRoute(req, env, url, ctx, { corsOrig, corsHeaders }) {
   const p = url.pathname;
@@ -277,8 +278,9 @@ export async function handlePublicRoute(req, env, url, ctx, { corsOrig, corsHead
     const liveItem = prices?.items?.[id] || null;
     const isCrypto = Boolean(liveItem?.crypto) && id !== 'usdt';
     const defaultCurrency = isCrypto ? 'USDT' : (liveItem?.unit === 'USDT' ? 'USDT' : 'IRT');
+    const historyDb = resolveHistoryAndOpsDbs(env).historyDb;
     const result = await resolveAssetDayAverage({
-      db: env?.DB || null,
+      db: historyDb || null,
       assetId: id,
       dateIso: date,
       nowSec: nowS(),
@@ -296,7 +298,7 @@ export async function handlePublicRoute(req, env, url, ctx, { corsOrig, corsHead
     });
     if (result.ok && result.found && result.currency === 'USDT' && id !== 'usd') {
       const usdAvg = await resolveAssetDayAverage({
-        db: env?.DB || null,
+        db: historyDb || null,
         assetId: 'usd',
         dateIso: date,
         nowSec: nowS(),

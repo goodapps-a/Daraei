@@ -32,6 +32,7 @@ import {
 } from '../../shared/history/index.js';
 import { nowS, json, HttpError, IN_FLIGHT_WAIT_MS, isInFlightStateActive, waitForCoordinationState } from '../http.js';
 import { kvGet, kvPut, hasPricesKv, recordKvPut, recordKvSkip } from '../services/settings.js';
+import { resolveHistoryAndOpsDbs } from '../db/market-history-store.js';
 import {
   getDomesticIntradayTicks,
   getDirtySparksSinceMap,
@@ -616,7 +617,7 @@ function buildMultiTierD1ResultFromArrays({
 }
 
 async function resolveMultiTierD1Fallback(env, assetId, minTs, nowSec, range) {
-  if (!env || !env.DB || !assetId) return { points: [], source: 'd1_intraday' };
+  if (!resolveHistoryAndOpsDbs(env).historyDb || !assetId) return { points: [], source: 'd1_intraday' };
 
   if (range === '3Y' || range === 'ALL') {
     const effectiveMinTs = range === 'ALL' ? 1262304000 : minTs;
@@ -1122,7 +1123,7 @@ export async function buildAndPersistServerHistoryBundle(env, pricesSnap, nowSec
   };
 
   const preloadDomesticD1Adapters = async (assetId, needMulti, budgetGuard = null) => {
-    if (!env || !env.DB) return null;
+    if (!resolveHistoryAndOpsDbs(env).historyDb) return null;
     try {
       const [rawPts, hourlyPts, b4hPts, b8hPts, dailyPts, b3dPts] = await Promise.all([
         queryD1DomesticHistoryRaw(env, assetId, t - (needMulti ? RANGES['1W'] : RANGES['1D']), needMulti ? 2500 : 1200),

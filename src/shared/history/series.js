@@ -9,9 +9,11 @@ import {
   IRAN_MARKET_MAP,
   preservePricePrecision,
   isTehranMarketOpen,
-  isPriceItemStale
+  isPriceItemStale,
+  applyCanonicalPriceScale,
+  applyCanonicalOhlcScale,
+  resolveCanonicalCurrency
 } from '../market/index.js';
-import { applyCanonicalPriceScale, resolveCanonicalCurrency } from '../catalog/names.js';
 
 // نرمال‌سازی یکسان زمان شروع کندل (openTime) بر حسب ثانیه در همه صرافی‌ها (بایننس، کوکوین، اوکی‌ایکس، گیت)
 export function normalizeCandleOpenTimeSec(rawTs) {
@@ -884,7 +886,8 @@ export function dedupeHistoryByTimestamp(rawPoints, {
   bucketSec = 0,
   minTs = 1262304000,
   maxTs = Number.MAX_SAFE_INTEGER,
-  maxSourceSwitchJumpPct = 0.25
+  maxSourceSwitchJumpPct = 0.25,
+  preserveOhlc = false
 } = {}) {
   if (!Array.isArray(rawPoints) || !rawPoints.length) return [];
   const prioMap = new Map();
@@ -892,6 +895,48 @@ export function dedupeHistoryByTimestamp(rawPoints, {
   const rankOf = (src) => {
     const k = normalizeHistorySourceTag(src);
     return prioMap.has(k) ? prioMap.get(k) : 999;
+  };
+
+  const extractOhlc = (pt, closePrice) => {
+    if (!pt || Array.isArray(pt) || typeof pt !== 'object') {
+      return { open: null, high: null, low: null, close: closePrice, hasOhlc: false, ohlcComplete: false, quality: 'close_only' };
+    }
+    const rawOpen = preservePricePrecision(pt.open ?? pt.openPrice ?? pt.open_price);
+    const rawHigh = preservePricePrecision(pt.high ?? pt.highPrice ?? pt.high_price);
+    const rawLow = preservePricePrecision(pt.low ?? pt.lowPrice ?? pt.low_price);
+    const qualityStr = String(pt.quality || '').trim();
+    const flaggedCloseOnly = /(?:^|,)\s*close_only\s*(?:,|$)/i.test(qualityStr);
+    const explicitFlag = typeof pt.hasOhlc === 'boolean' ? pt.hasOhlc : (typeof pt.ohlcComplete === 'boolean' ? pt.ohlcComplete : null);
+    const allPositive =
+      Number.isFinite(rawOpen) && rawOpen > 0 &&
+      Number.isFinite(rawHigh) && rawHigh > 0 &&
+      Number.isFinite(rawLow) && rawLow > 0;
+    const consistent =
+      allPositive &&
+      rawHigh >= Math.max(rawOpen, closePrice) &&
+      rawLow <= Math.min(rawOpen, closePrice) &&
+      rawHigh >= rawLow;
+    const hasOhlc = explicitFlag === false || flaggedCloseOnly ? false : consistent;
+    if (!hasOhlc) {
+      return {
+        open: null,
+        high: null,
+        low: null,
+        close: closePrice,
+        hasOhlc: false,
+        ohlcComplete: false,
+        quality: qualityStr || 'close_only'
+      };
+    }
+    return {
+      open: rawOpen,
+      high: rawHigh,
+      low: rawLow,
+      close: closePrice,
+      hasOhlc: true,
+      ohlcComplete: true,
+      quality: qualityStr || 'ohlc'
+    };
   };
 
   const byTs = new Map();
@@ -903,18 +948,54 @@ export function dedupeHistoryByTimestamp(rawPoints, {
     ts = Math.floor(ts);
     if (bucketSec > 0) ts = Math.floor(ts / bucketSec) * bucketSec;
     if (ts < minTs || ts > maxTs) continue;
-    const price = preservePricePrecision(Array.isArray(pt) ? pt[1] : (pt.price ?? pt.closePrice ?? pt.close_price));
+    const price = preservePricePrecision(Array.isArray(pt) ? pt[1] : (pt.price ?? pt.closePrice ?? pt.close_price ?? pt.close));
     if (!(price > 0)) continue;
     const src = normalizeHistorySourceTag(Array.isArray(pt) ? pt[2] : (pt.src ?? pt.source));
+    const ohlc = preserveOhlc ? extractOhlc(pt, price) : null;
+    const volume = preserveOhlc && !Array.isArray(pt) && Number.isFinite(Number(pt.volume)) && Number(pt.volume) >= 0 ? Number(pt.volume) : null;
+    const ticks = preserveOhlc && !Array.isArray(pt) && Number.isFinite(Number(pt.ticks)) && Number(pt.ticks) >= 0 ? Math.floor(Number(pt.ticks)) : null;
+    const currency = preserveOhlc && !Array.isArray(pt) && pt.currency ? String(pt.currency) : '';
+    const unit = preserveOhlc && !Array.isArray(pt) && pt.unit ? String(pt.unit) : '';
+    const dateJalali = preserveOhlc && !Array.isArray(pt) && pt.dateJalali ? String(pt.dateJalali) : (preserveOhlc && !Array.isArray(pt) && pt.date_jalali ? String(pt.date_jalali) : '');
+    const upstreamSource = preserveOhlc && !Array.isArray(pt) && (pt.upstreamSource || pt.upstream_source) ? String(pt.upstreamSource || pt.upstream_source) : '';
+
     const prev = byTs.get(ts);
-    if (!prev || rankOf(src) < rankOf(prev.src)) {
-      byTs.set(ts, { ts, price, src });
+    const shouldReplace =
+      !prev ||
+      rankOf(src) < rankOf(prev.src) ||
+      (preserveOhlc && rankOf(src) === rankOf(prev.src) && ohlc?.hasOhlc && !prev.ohlc?.hasOhlc);
+    if (shouldReplace) {
+      byTs.set(ts, { ts, price, src, ohlc, volume, ticks, currency, unit, dateJalali, upstreamSource });
     }
   }
 
   const ordered = [...byTs.values()].sort((a, b) => a.ts - b.ts);
+  const formatItem = (x) => {
+    if (preserveOhlc) {
+      return {
+        ts: x.ts,
+        open: x.ohlc?.hasOhlc ? x.ohlc.open : null,
+        high: x.ohlc?.hasOhlc ? x.ohlc.high : null,
+        low: x.ohlc?.hasOhlc ? x.ohlc.low : null,
+        close: x.price,
+        price: x.price,
+        hasOhlc: Boolean(x.ohlc?.hasOhlc),
+        ohlcComplete: Boolean(x.ohlc?.ohlcComplete),
+        quality: x.ohlc?.quality || 'close_only',
+        src: x.src,
+        ...(x.upstreamSource ? { upstreamSource: x.upstreamSource } : {}),
+        ...(x.volume !== null ? { volume: x.volume } : {}),
+        ...(x.ticks !== null ? { ticks: x.ticks } : {}),
+        ...(x.currency ? { currency: x.currency } : {}),
+        ...(x.unit ? { unit: x.unit } : {}),
+        ...(x.dateJalali ? { dateJalali: x.dateJalali } : {})
+      };
+    }
+    return x.src ? [x.ts, x.price, x.src] : [x.ts, x.price];
+  };
+
   if (ordered.length < 3 || !(maxSourceSwitchJumpPct > 0)) {
-    return ordered.map((x) => (x.src ? [x.ts, x.price, x.src] : [x.ts, x.price]));
+    return ordered.map(formatItem);
   }
 
   // گارد پرش مصنوعی در صورت تغییر منبع در یک تک‌نقطه وسط سری
@@ -934,12 +1015,13 @@ export function dedupeHistoryByTimestamp(rawPoints, {
     cleaned.push(cur);
   }
   cleaned.push(ordered[ordered.length - 1]);
-  return cleaned.map((x) => (x.src ? [x.ts, x.price, x.src] : [x.ts, x.price]));
+  return cleaned.map(formatItem);
 }
 
 /**
  * ادغام غیرمخرب تاریخچه روزانه قدیمی (`price_history_daily`) و تاریخچه خام کاتالوگ (`source_history_daily`)
  * با کنترل هم‌واحدبودن ارز/مقیاس و اولویت منبع اصلی (Tabloo) بدون تولید ردیف تکراری.
+ * در حالت پیش‌فرض آرایه `[ts, price, src]` برمی‌گرداند؛ با `preserveOhlc: true` آبجکت کندل کامل همراه `hasOhlc` برمی‌گردد.
  */
 export function mergeUnifiedDailyHistory({
   assetId = '',
@@ -948,7 +1030,8 @@ export function mergeUnifiedDailyHistory({
   expectedCurrency = 'IRT',
   preferredSources = ['tabloo', 'nerkhara', 'bonbast', 'iran_market'],
   minTs = 1262304000,
-  maxTs = Number.MAX_SAFE_INTEGER
+  maxTs = Number.MAX_SAFE_INTEGER,
+  preserveOhlc = false
 } = {}) {
   const targetCur = assetId
     ? resolveCanonicalCurrency({ id: assetId, rawCurrency: expectedCurrency || 'IRT' })
@@ -957,9 +1040,18 @@ export function mergeUnifiedDailyHistory({
 
   for (const r of (Array.isArray(legacyDailyRows) ? legacyDailyRows : [])) {
     if (Array.isArray(r)) {
-      combined.push({ ts: r[0], price: r[1], src: r[2] || '' });
+      combined.push({ ts: r[0], price: r[1], src: r[2] || '', hasOhlc: false, quality: 'close_only' });
     } else if (r && typeof r === 'object') {
-      combined.push({ ts: r.day_ts ?? r.dayTs ?? r.t, price: r.price ?? r.close_price, src: r.src ?? r.source ?? '' });
+      const scaled = assetId ? applyCanonicalOhlcScale(r, { id: assetId }) : r;
+      combined.push({
+        ts: r.day_ts ?? r.dayTs ?? r.t,
+        open: scaled.open_price ?? scaled.openPrice ?? scaled.open,
+        high: scaled.high_price ?? scaled.highPrice ?? scaled.high,
+        low: scaled.low_price ?? scaled.lowPrice ?? scaled.low,
+        price: scaled.price ?? scaled.close_price ?? scaled.closePrice,
+        src: r.src ?? r.source ?? '',
+        quality: r.quality || ''
+      });
     }
   }
 
@@ -971,12 +1063,23 @@ export function mergeUnifiedDailyHistory({
     if (targetCur && targetCur !== 'UNKNOWN' && rowCur && rowCur !== 'UNKNOWN' && rowCur !== targetCur) {
       continue;
     }
-    const rawPrice = r.close_price ?? r.closePrice ?? r.price;
-    const scaledPrice = assetId ? applyCanonicalPriceScale(rawPrice, { id: assetId }) : rawPrice;
+    const scaledRow = assetId ? applyCanonicalOhlcScale(r, { id: assetId }) : r;
+    const rawClose = scaledRow.close_price ?? scaledRow.closePrice ?? scaledRow.price;
+    const scaledPrice = assetId && scaledRow === r ? applyCanonicalPriceScale(rawClose, { id: assetId }) : rawClose;
     combined.push({
       ts: r.day_ts ?? r.dayTs ?? r.t,
+      open: scaledRow.open_price ?? scaledRow.openPrice ?? scaledRow.open,
+      high: scaledRow.high_price ?? scaledRow.highPrice ?? scaledRow.high,
+      low: scaledRow.low_price ?? scaledRow.lowPrice ?? scaledRow.low,
       price: scaledPrice,
-      src: r.source ?? r.src ?? 'tabloo'
+      src: r.source ?? r.src ?? 'tabloo',
+      upstreamSource: r.upstream_source ?? r.upstreamSource ?? '',
+      volume: r.volume,
+      ticks: r.ticks,
+      currency: rowCur || rawCur,
+      unit: r.unit || '',
+      quality: r.quality || '',
+      dateJalali: r.date_jalali ?? r.dateJalali ?? ''
     });
   }
 
@@ -984,6 +1087,7 @@ export function mergeUnifiedDailyHistory({
     preferredSources,
     bucketSec: 86400,
     minTs,
-    maxTs
+    maxTs,
+    preserveOhlc
   });
 }

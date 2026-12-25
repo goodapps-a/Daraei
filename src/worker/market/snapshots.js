@@ -17,6 +17,7 @@ import {
 } from '../../shared/sparks/index.js';
 import { nowS, json } from '../http.js';
 import { hasPriceHistorySrcColumn } from '../db/migrations.js';
+import { resolveHistoryAndOpsDbs } from '../db/market-history-store.js';
 import { kvGet, hasPricesKv, recordKvPut, recordKvSkip } from '../services/settings.js';
 import {
   serializeLastHistoryMap,
@@ -896,7 +897,8 @@ export function publicPrices(p, env = null, nowOverride = null) {
 
 // ذخیره کنترل‌شده تاریخچه کوتاه‌مدت (۱ ساعت و ۲۴ ساعت) دارایی‌های داخلی و تتر در جدول price_history_v2 دیتابیس D1
 export async function recordD1DomesticHistory(env, items, now = nowS(), forceCron = false) {
-  if (!env || !env.DB || !items) return 0;
+  const histDb = resolveHistoryAndOpsDbs(env).historyDb;
+  if (!env || !histDb || !items) return 0;
   const prevWriteTime = getLastD1HistoryWriteTime();
   // جلوگیری از نوشتن تکراری خارج از بازه ۵ دقیقه‌ای کران
   if (!forceCron && prevWriteTime > 0 && now - prevWriteTime < 260) {
@@ -927,12 +929,12 @@ export async function recordD1DomesticHistory(env, items, now = nowS(), forceCro
     );
     let useSrcCol = null;
     if (missingIds.length > 0) {
-      useSrcCol = await hasPriceHistorySrcColumn(env);
+      useSrcCol = await hasPriceHistorySrcColumn(env, histDb);
       try {
         const sqlSelect = useSrcCol
           ? 'SELECT asset_id,t,price,src FROM price_history_v2 WHERE asset_id=? ORDER BY t DESC LIMIT 1'
           : 'SELECT asset_id,t,price FROM price_history_v2 WHERE asset_id=? ORDER BY t DESC LIMIT 1';
-        const batchRes = await env.DB.batch(missingIds.map((id) => env.DB.prepare(sqlSelect).bind(id)));
+        const batchRes = await histDb.batch(missingIds.map((id) => histDb.prepare(sqlSelect).bind(id)));
         for (const res of batchRes || []) {
           const r = res && res.results && res.results[0];
           if (r && r.asset_id && Number(r.price) > 0) {
@@ -978,23 +980,23 @@ export async function recordD1DomesticHistory(env, items, now = nowS(), forceCro
     const stmts = [];
     let batchRes = [];
     if (pendingRecorded.length > 0) {
-      if (useSrcCol === null) useSrcCol = await hasPriceHistorySrcColumn(env);
+      if (useSrcCol === null) useSrcCol = await hasPriceHistorySrcColumn(env, histDb);
       for (const rec of pendingRecorded) {
         if (useSrcCol) {
           stmts.push(
-            env.DB
+            histDb
               .prepare('INSERT OR IGNORE INTO price_history_v2 (asset_id, t, price, src) VALUES (?, ?, ?, ?)')
               .bind(rec.id, rec.t, rec.price, rec.src)
           );
         } else {
           stmts.push(
-            env.DB
+            histDb
               .prepare('INSERT OR IGNORE INTO price_history_v2 (asset_id, t, price) VALUES (?, ?, ?)')
               .bind(rec.id, rec.t, rec.price)
           );
         }
       }
-      batchRes = await env.DB.batch(stmts);
+      batchRes = await histDb.batch(stmts);
     }
 
     const prevRecordedD1TsMap = getPrevRecordedD1TsMap();

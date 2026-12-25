@@ -37,40 +37,70 @@ export const REQUIRED_SCHEMA_COLUMNS = {
 
 export const CURRENT_SCHEMA_FINGERPRINT = 'v10_31t_27i_260c';
 
-let rateLimitSchemaMode = 'standard'; // 'standard' | 'legacy_altered'
-let adminRolesTableEnsured = false;
-let appAuthCodesTableEnsured = false;
-let priceHistorySrcColumnKnown = null; // null | boolean
-let rollupTimestampColumnsKnown = null; // null | boolean
-let schemaMigrationsEnsured = false;
+const DEFAULT_DB_STATE = () => ({
+  rateLimitSchemaMode: 'standard', // 'standard' | 'legacy_altered'
+  adminRolesTableEnsured: false,
+  appAuthCodesTableEnsured: false,
+  priceHistorySrcColumnKnown: null, // null | boolean
+  rollupTimestampColumnsKnown: null, // null | boolean
+  schemaMigrationsEnsured: false
+});
 
-export function getRateLimitSchemaMode() {
-  return rateLimitSchemaMode;
+let migrationCacheEpoch = 0;
+let dbStateCache = new WeakMap();
+let lastActiveDbState = DEFAULT_DB_STATE();
+
+function resolveDbHandle(env, dbOverride = null) {
+  if (dbOverride && typeof dbOverride === 'object') return dbOverride;
+  if (env && typeof env === 'object' && env.DB && typeof env.DB === 'object') return env.DB;
+  return null;
 }
 
-export function setRateLimitSchemaMode(mode) {
-  if (mode === 'standard' || mode === 'legacy_altered') {
-    rateLimitSchemaMode = mode;
+function getDbSchemaState(dbHandle) {
+  if (!dbHandle || typeof dbHandle !== 'object') return lastActiveDbState;
+  let entry = dbStateCache.get(dbHandle);
+  if (!entry || entry.epoch !== migrationCacheEpoch) {
+    entry = { epoch: migrationCacheEpoch, state: DEFAULT_DB_STATE() };
+    dbStateCache.set(dbHandle, entry);
   }
+  return entry.state;
 }
 
-export function isSchemaMigrationsEnsured() {
-  return schemaMigrationsEnsured;
+export function getRateLimitSchemaMode(env = null, dbOverride = null) {
+  const db = resolveDbHandle(env, dbOverride);
+  return db ? getDbSchemaState(db).rateLimitSchemaMode : lastActiveDbState.rateLimitSchemaMode;
 }
 
-export function resetMigrationState() {
-  rateLimitSchemaMode = 'standard';
-  adminRolesTableEnsured = false;
-  appAuthCodesTableEnsured = false;
-  priceHistorySrcColumnKnown = null;
-  rollupTimestampColumnsKnown = null;
-  schemaMigrationsEnsured = false;
+export function setRateLimitSchemaMode(mode, env = null, dbOverride = null) {
+  if (mode !== 'standard' && mode !== 'legacy_altered') return;
+  const db = resolveDbHandle(env, dbOverride);
+  if (db) {
+    getDbSchemaState(db).rateLimitSchemaMode = mode;
+  }
+  lastActiveDbState.rateLimitSchemaMode = mode;
 }
 
-export async function getTableColumnsSet(env, tableName, errors = null) {
-  if (!env || !env.DB || !/^[a-zA-Z0-9_]+$/.test(tableName)) return new Set();
+export function isSchemaMigrationsEnsured(env = null, dbOverride = null) {
+  const db = resolveDbHandle(env, dbOverride);
+  if (db) return getDbSchemaState(db).schemaMigrationsEnsured;
+  return lastActiveDbState.schemaMigrationsEnsured;
+}
+
+export function resetMigrationState(dbOverride = null) {
+  if (dbOverride && typeof dbOverride === 'object') {
+    dbStateCache.delete(dbOverride);
+    return;
+  }
+  migrationCacheEpoch += 1;
+  dbStateCache = new WeakMap();
+  lastActiveDbState = DEFAULT_DB_STATE();
+}
+
+export async function getTableColumnsSet(env, tableName, errors = null, dbOverride = null) {
+  const db = resolveDbHandle(env, dbOverride);
+  if (!db || !/^[a-zA-Z0-9_]+$/.test(tableName)) return new Set();
   try {
-    const res = await env.DB.prepare(`PRAGMA table_info(${tableName})`).all();
+    const res = await db.prepare(`PRAGMA table_info(${tableName})`).all();
     return new Set((res?.results || []).map((c) => String(c.name || '').toLowerCase()).filter(Boolean));
   } catch (err) {
     if (Array.isArray(errors)) {
@@ -80,15 +110,16 @@ export async function getTableColumnsSet(env, tableName, errors = null) {
   }
 }
 
-export async function ensureTableColumns(env, tableName, columnSpecs, errors = null) {
+export async function ensureTableColumns(env, tableName, columnSpecs, errors = null, dbOverride = null) {
   const added = [];
-  if (!env || !env.DB || !Array.isArray(columnSpecs) || !columnSpecs.length) return added;
-  const cols = await getTableColumnsSet(env, tableName, errors);
+  const db = resolveDbHandle(env, dbOverride);
+  if (!db || !Array.isArray(columnSpecs) || !columnSpecs.length) return added;
+  const cols = await getTableColumnsSet(env, tableName, errors, db);
   for (const [colName, colDef] of columnSpecs) {
     const lower = String(colName).toLowerCase();
     if (cols.size > 0 && cols.has(lower)) continue;
     try {
-      await env.DB.prepare(`ALTER TABLE ${tableName} ADD COLUMN ${colName} ${colDef}`).run();
+      await db.prepare(`ALTER TABLE ${tableName} ADD COLUMN ${colName} ${colDef}`).run();
       added.push(`${tableName}.${colName}`);
       cols.add(lower);
     } catch (err) {
@@ -105,7 +136,8 @@ export async function ensureTableColumns(env, tableName, columnSpecs, errors = n
 
 export async function ensureAdminRolesTable(env) {
   if (!env || !env.DB) throw new HttpError(503, 'دیتابیس در دسترس نیست.');
-  if (adminRolesTableEnsured) return;
+  const st = getDbSchemaState(env.DB);
+  if (st.adminRolesTableEnsured) return;
   await env.DB.prepare("CREATE TABLE IF NOT EXISTS admin_roles (user_id TEXT PRIMARY KEY, email TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'secondary_admin', granted_by TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL DEFAULT 0)").run();
   await ensureTableColumns(env, 'admin_roles', [
     ['email', "TEXT NOT NULL DEFAULT ''"],
@@ -114,16 +146,17 @@ export async function ensureAdminRolesTable(env) {
     ['created_at', 'INTEGER NOT NULL DEFAULT 0']
   ]);
   await env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_admin_roles_email ON admin_roles(email)').run();
-  adminRolesTableEnsured = true;
+  st.adminRolesTableEnsured = true;
 }
 
 export async function ensureAppAuthCodesTable(env) {
   if (!env || !env.DB) throw new HttpError(503, 'دیتابیس در دسترس نیست.');
-  if (appAuthCodesTableEnsured) return;
+  const st = getDbSchemaState(env.DB);
+  if (st.appAuthCodesTableEnsured) return;
   await env.DB.prepare('CREATE TABLE IF NOT EXISTS app_auth_codes (code_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL, session_id_hash TEXT NOT NULL, token_enc TEXT NOT NULL, expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL DEFAULT 0, consumed_at INTEGER)').run();
   await env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_app_auth_codes_expires ON app_auth_codes(expires_at)').run();
   await env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_app_auth_codes_user ON app_auth_codes(user_id)').run();
-  appAuthCodesTableEnsured = true;
+  st.appAuthCodesTableEnsured = true;
 }
 
 export async function ensureLegacyOtpSchema(env) {
@@ -166,40 +199,48 @@ export async function ensureLegacyAlertSchema(env) {
   try { await env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_alerts_active ON alerts(triggered_at)').run(); } catch {}
 }
 
-export async function hasPriceHistorySrcColumn(env) {
-  if (!env || !env.DB) return false;
-  if (priceHistorySrcColumnKnown !== null) return priceHistorySrcColumnKnown;
+export async function hasPriceHistorySrcColumn(env, dbOverride = null) {
+  const db = resolveDbHandle(env, dbOverride);
+  if (!db) return false;
+  const st = getDbSchemaState(db);
+  if (st.priceHistorySrcColumnKnown !== null) return st.priceHistorySrcColumnKnown;
   try {
-    const cols = await getTableColumnsSet(env, 'price_history_v2');
-    priceHistorySrcColumnKnown = cols.has('src');
-    return priceHistorySrcColumnKnown;
+    const cols = await getTableColumnsSet(env, 'price_history_v2', null, db);
+    if (cols.size === 0) return false;
+    st.priceHistorySrcColumnKnown = cols.has('src');
+    return st.priceHistorySrcColumnKnown;
   } catch {
     return false;
   }
 }
 
-export async function hasRollupTimestampColumns(env) {
-  if (!env || !env.DB) return false;
-  if (rollupTimestampColumnsKnown !== null) return rollupTimestampColumnsKnown;
+export async function hasRollupTimestampColumns(env, dbOverride = null) {
+  const db = resolveDbHandle(env, dbOverride);
+  if (!db) return false;
+  const st = getDbSchemaState(db);
+  if (st.rollupTimestampColumnsKnown !== null) return st.rollupTimestampColumnsKnown;
   try {
     const [hCols, dCols] = await Promise.all([
-      getTableColumnsSet(env, 'price_history_hourly'),
-      getTableColumnsSet(env, 'price_history_daily')
+      getTableColumnsSet(env, 'price_history_hourly', null, db),
+      getTableColumnsSet(env, 'price_history_daily', null, db)
     ]);
-    rollupTimestampColumnsKnown =
+    if (hCols.size === 0 || dCols.size === 0) return false;
+    st.rollupTimestampColumnsKnown =
       hCols.has('open_ts') && hCols.has('close_ts') && dCols.has('open_ts') && dCols.has('close_ts');
-    return rollupTimestampColumnsKnown;
+    return st.rollupTimestampColumnsKnown;
   } catch {
     return false;
   }
 }
 
 export async function ensureDatabaseMigrations(env, opts = {}) {
-  if (!env || !env.DB) {
+  const db = resolveDbHandle(env, opts?.db || null);
+  if (!db) {
     return { ok: false, healthy: false, reason: 'no_db', errors: ['no_db'], addedColumns: [], appliedMigrations: [] };
   }
+  const st = getDbSchemaState(db);
   const force = Boolean(opts && opts.force);
-  if (!force && schemaMigrationsEnsured) {
+  if (!force && st.schemaMigrationsEnsured) {
     return {
       ok: true,
       healthy: true,
@@ -210,7 +251,7 @@ export async function ensureDatabaseMigrations(env, opts = {}) {
       missingTables: [],
       missingColumns: [],
       missingIndexes: [],
-      rateLimitSchemaMode,
+      rateLimitSchemaMode: st.rateLimitSchemaMode,
       appliedMigrations: ['001_fix', '002_admin_roles', '003_legacy_columns', '004_schema_reconcile', '005_android_app_auth', '006_price_history_source', '007_price_history_rollups', '008_rollup_timestamps', '009_timeframe_buckets', '010_asset_catalog_and_sources']
     };
   }
@@ -218,20 +259,22 @@ export async function ensureDatabaseMigrations(env, opts = {}) {
   // مسیر سریع (Cold Start Fast-Path): در شروع مجدد محیط اجرایی جدید، فقط با ۱ کوئری PK وضعیت مهاجرت تاییدشده را بررسی کن
   if (!force) {
     try {
-      const migRow = await env.DB.prepare(
+      const migRow = await db.prepare(
         "SELECT version, status, details FROM schema_migrations WHERE version = '010_asset_catalog_and_sources' LIMIT 1"
       ).first();
       if (migRow && migRow.status === 'applied' && migRow.details) {
         const parsed = JSON.parse(migRow.details);
         if (parsed && parsed.verified === true && parsed.fingerprint === CURRENT_SCHEMA_FINGERPRINT) {
           if (parsed.rateLimitSchemaMode === 'legacy_altered' || parsed.rateLimitSchemaMode === 'standard') {
-            rateLimitSchemaMode = parsed.rateLimitSchemaMode;
+            st.rateLimitSchemaMode = parsed.rateLimitSchemaMode;
+            lastActiveDbState.rateLimitSchemaMode = parsed.rateLimitSchemaMode;
           }
-          schemaMigrationsEnsured = true;
-          priceHistorySrcColumnKnown = true;
-          rollupTimestampColumnsKnown = true;
-          adminRolesTableEnsured = true;
-          appAuthCodesTableEnsured = true;
+          st.schemaMigrationsEnsured = true;
+          st.priceHistorySrcColumnKnown = true;
+          st.rollupTimestampColumnsKnown = true;
+          st.adminRolesTableEnsured = true;
+          st.appAuthCodesTableEnsured = true;
+          lastActiveDbState = st;
           return {
             ok: true,
             healthy: true,
@@ -242,7 +285,7 @@ export async function ensureDatabaseMigrations(env, opts = {}) {
             missingTables: [],
             missingColumns: [],
             missingIndexes: [],
-            rateLimitSchemaMode,
+            rateLimitSchemaMode: st.rateLimitSchemaMode,
             appliedMigrations: ['001_fix', '002_admin_roles', '003_legacy_columns', '004_schema_reconcile', '005_android_app_auth', '006_price_history_source', '007_price_history_rollups', '008_rollup_timestamps', '009_timeframe_buckets', '010_asset_catalog_and_sources']
           };
         }
@@ -290,7 +333,7 @@ export async function ensureDatabaseMigrations(env, opts = {}) {
 
   for (const sql of tableDdls) {
     try {
-      await env.DB.prepare(sql).run();
+      await db.prepare(sql).run();
     } catch (err) {
       errors.push(`table_ddl: ${String(err?.message || err)}`);
     }
@@ -332,21 +375,22 @@ export async function ensureDatabaseMigrations(env, opts = {}) {
 
   const addedColumns = [];
   for (const [tbl, specs] of columnMatrix) {
-    const newlyAdded = await ensureTableColumns(env, tbl, specs, errors);
+    const newlyAdded = await ensureTableColumns(env, tbl, specs, errors, db);
     addedColumns.push(...newlyAdded);
   }
 
   if (addedColumns.includes('users.google_sub')) {
     try {
-      await env.DB.prepare('CREATE UNIQUE INDEX IF NOT EXISTS idx_users_google_sub ON users(google_sub) WHERE google_sub IS NOT NULL').run();
+      await db.prepare('CREATE UNIQUE INDEX IF NOT EXISTS idx_users_google_sub ON users(google_sub) WHERE google_sub IS NOT NULL').run();
     } catch (err) {
       errors.push(`idx_users_google_sub: ${String(err?.message || err)}`);
     }
   }
 
-  const rlCols = await getTableColumnsSet(env, 'rate_limits', errors);
+  const rlCols = await getTableColumnsSet(env, 'rate_limits', errors, db);
   if (rlCols.has('n') || rlCols.has('win')) {
-    rateLimitSchemaMode = 'legacy_altered';
+    st.rateLimitSchemaMode = 'legacy_altered';
+    lastActiveDbState.rateLimitSchemaMode = 'legacy_altered';
   }
 
   const indexDdls = [
@@ -380,19 +424,20 @@ export async function ensureDatabaseMigrations(env, opts = {}) {
   ];
   for (const sql of indexDdls) {
     try {
-      await env.DB.prepare(sql).run();
+      await db.prepare(sql).run();
     } catch (err) {
       errors.push(`index_ddl: ${String(err?.message || err)}`);
     }
   }
 
-  const postStatus = await getDatabaseMigrationStatus(env);
+  const postStatus = await getDatabaseMigrationStatus(env, db);
   if (Array.isArray(postStatus.errors) && postStatus.errors.length) {
     errors.push(...postStatus.errors);
   }
   const isHealthy = errors.length === 0 && Boolean(postStatus.healthy);
   const migStatusLabel = isHealthy ? 'applied' : 'failed';
 
+  const rateLimitSchemaMode = st.rateLimitSchemaMode;
   const migrationsToRecord = [
     ['001_fix', 'Base tables, alert auxiliary tables, and core indexes', JSON.stringify({ file: '001_fix.sql', verified: isHealthy })],
     ['002_admin_roles', 'Secondary and primary admin RBAC table and email index', JSON.stringify({ file: '002_admin_roles.sql', verified: isHealthy })],
@@ -442,7 +487,7 @@ export async function ensureDatabaseMigrations(env, opts = {}) {
   ];
   for (const [ver, name, details] of migrationsToRecord) {
     try {
-      await env.DB.prepare(
+      await db.prepare(
         "INSERT INTO schema_migrations(version, name, applied_at, status, details) VALUES(?, ?, ?, ?, ?) ON CONFLICT(version) DO UPDATE SET name=excluded.name, status=excluded.status, details=excluded.details, applied_at=CASE WHEN schema_migrations.applied_at > 0 THEN schema_migrations.applied_at ELSE excluded.applied_at END"
       ).bind(ver, name, now, migStatusLabel, details).run();
     } catch (err) {
@@ -451,12 +496,13 @@ export async function ensureDatabaseMigrations(env, opts = {}) {
   }
 
   const finalOk = errors.length === 0 && isHealthy;
-  schemaMigrationsEnsured = finalOk;
+  st.schemaMigrationsEnsured = finalOk;
   if (finalOk) {
-    priceHistorySrcColumnKnown = true;
-    rollupTimestampColumnsKnown = true;
-    adminRolesTableEnsured = true;
-    appAuthCodesTableEnsured = true;
+    st.priceHistorySrcColumnKnown = true;
+    st.rollupTimestampColumnsKnown = true;
+    st.adminRolesTableEnsured = true;
+    st.appAuthCodesTableEnsured = true;
+    lastActiveDbState = st;
   }
   return {
     ok: finalOk,
@@ -473,8 +519,9 @@ export async function ensureDatabaseMigrations(env, opts = {}) {
   };
 }
 
-export async function getDatabaseMigrationStatus(env) {
-  if (!env || !env.DB) {
+export async function getDatabaseMigrationStatus(env, dbOverride = null) {
+  const db = resolveDbHandle(env, dbOverride);
+  if (!db) {
     throw new HttpError(503, 'دیتابیس در دسترس نیست.');
   }
   const requiredTables = Object.keys(REQUIRED_SCHEMA_COLUMNS);
@@ -491,7 +538,7 @@ export async function getDatabaseMigrationStatus(env) {
   const errors = [];
   let masterRows = [];
   try {
-    const res = await env.DB.prepare("SELECT type, name, tbl_name FROM sqlite_master WHERE type IN ('table', 'index') AND name NOT LIKE 'sqlite_%' ORDER BY type, name").all();
+    const res = await db.prepare("SELECT type, name, tbl_name FROM sqlite_master WHERE type IN ('table', 'index') AND name NOT LIKE 'sqlite_%' ORDER BY type, name").all();
     masterRows = res?.results || [];
   } catch (err) {
     errors.push(`sqlite_master: ${String(err?.message || err)}`);
@@ -513,7 +560,7 @@ export async function getDatabaseMigrationStatus(env) {
       }
       continue;
     }
-    const colsSet = await getTableColumnsSet(env, tbl, errors);
+    const colsSet = await getTableColumnsSet(env, tbl, errors, db);
     tableColumns[tbl] = [...colsSet];
     for (const rc of reqCols) {
       if (!colsSet.has(rc.toLowerCase())) {
@@ -524,14 +571,16 @@ export async function getDatabaseMigrationStatus(env) {
 
   const rateLimitsColumns = tableColumns.rate_limits || [];
   const adminRolesColumns = tableColumns.admin_roles || [];
+  const st = getDbSchemaState(db);
   if (rateLimitsColumns.includes('n') || rateLimitsColumns.includes('win')) {
-    rateLimitSchemaMode = 'legacy_altered';
+    st.rateLimitSchemaMode = 'legacy_altered';
+    lastActiveDbState.rateLimitSchemaMode = 'legacy_altered';
   }
 
   let migrations = [];
   if (existingTables.has('schema_migrations')) {
     try {
-      const mRes = await env.DB.prepare('SELECT version, name, applied_at, status, details FROM schema_migrations ORDER BY version ASC').all();
+      const mRes = await db.prepare('SELECT version, name, applied_at, status, details FROM schema_migrations ORDER BY version ASC').all();
       migrations = mRes?.results || [];
     } catch (err) {
       errors.push(`schema_migrations_read: ${String(err?.message || err)}`);
@@ -556,7 +605,7 @@ export async function getDatabaseMigrationStatus(env) {
     tableColumns,
     rateLimitsColumns,
     adminRolesColumns,
-    rateLimitSchemaMode,
+    rateLimitSchemaMode: st.rateLimitSchemaMode,
     migrations
   };
 }

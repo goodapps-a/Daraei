@@ -31,13 +31,19 @@ import {
   getActiveSourceHistoryDaily as sharedGetActiveSourceHistoryDaily
 } from '../../shared/catalog/service.js';
 import { getSystemFeeds, saveSystemFeeds } from './settings.js';
+import { resolveHistoryAndOpsDbs } from '../db/market-history-store.js';
 import { HttpError } from '../http.js';
 
 function withWorkerEnv(env) {
-  if (!env || env.__CATALOG_LEGACY_FEEDS_ADAPTER) return env;
+  if (!env) return env;
+  const hasLegacy = Boolean(env.__CATALOG_LEGACY_FEEDS_ADAPTER);
+  const hasHist = Boolean(env.__CATALOG_HISTORY_DB);
+  if (hasLegacy && hasHist) return env;
+  const { historyDb } = resolveHistoryAndOpsDbs(env);
   return {
     ...env,
-    __CATALOG_LEGACY_FEEDS_ADAPTER: { getSystemFeeds, saveSystemFeeds }
+    ...(hasLegacy ? {} : { __CATALOG_LEGACY_FEEDS_ADAPTER: { getSystemFeeds, saveSystemFeeds } }),
+    ...(hasHist ? {} : { __CATALOG_HISTORY_DB: historyDb })
   };
 }
 

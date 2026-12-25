@@ -11,9 +11,97 @@ export function todayUtcKey(nowSec = Math.floor(Date.now() / 1000)) {
   return new Date(Number(nowSec) * 1000).toISOString().slice(0, 10);
 }
 
+export function normalizeImportSource(source) {
+  const clean = String(source ?? '').trim().toLowerCase();
+  if (!clean || !/^[a-z0-9_.:-]{1,64}$/.test(clean)) {
+    return '';
+  }
+  return clean;
+}
+
+function numsDiffer(a, b) {
+  if (a === null || a === undefined) return !(b === null || b === undefined);
+  if (b === null || b === undefined) return true;
+  const na = Number(a);
+  const nb = Number(b);
+  if (!Number.isFinite(na) || !Number.isFinite(nb)) return String(a) !== String(b);
+  if (na === nb) return false;
+  const tol = Math.max(1e-12, Math.max(Math.abs(na), Math.abs(nb)) * 1e-12);
+  return Math.abs(na - nb) > tol;
+}
+
+function strsDiffer(a, b) {
+  return String(a ?? '').trim() !== String(b ?? '').trim();
+}
+
+function hasDistinctOhlcValues(candle) {
+  if (!candle || typeof candle !== 'object') return false;
+  if (candle.hasOhlc === false || candle.ohlcComplete === false) return false;
+  const q = String(candle.quality || '');
+  if (/(?:^|,)\s*(close_only|partial_ohlc)\s*(?:,|$)/i.test(q)) return false;
+  const o = Number(candle.openPrice);
+  const h = Number(candle.highPrice);
+  const l = Number(candle.lowPrice);
+  const c = Number(candle.closePrice);
+  if (!(o > 0 && h > 0 && l > 0 && c > 0)) return false;
+  return h > l || o !== c || h !== c || l !== c;
+}
+
+function isValidCandleForImport(c) {
+  if (!c || typeof c !== 'object') return { ok: false, reason: 'invalid_object' };
+  const ts = Math.floor(Number(c.dayTs));
+  if (!Number.isFinite(ts) || ts < 1262304000) return { ok: false, reason: 'invalid_day_ts' };
+  const close = Number(c.closePrice);
+  if (!Number.isFinite(close) || close <= 0) return { ok: false, reason: 'invalid_close' };
+  const hasRealOhlc =
+    c.openPrice !== null && c.openPrice !== undefined &&
+    c.highPrice !== null && c.highPrice !== undefined &&
+    c.lowPrice !== null && c.lowPrice !== undefined;
+  const open = c.openPrice !== null && c.openPrice !== undefined ? Number(c.openPrice) : close;
+  const high = c.highPrice !== null && c.highPrice !== undefined ? Number(c.highPrice) : Math.max(open, close);
+  const low = c.lowPrice !== null && c.lowPrice !== undefined ? Number(c.lowPrice) : Math.min(open, close);
+  if (!(Number.isFinite(open) && open > 0 && Number.isFinite(high) && high > 0 && Number.isFinite(low) && low > 0)) {
+    return { ok: false, reason: 'invalid_ohlc' };
+  }
+  const tol = Math.max(1e-12, Math.max(open, high, low, close) * 1e-9);
+  if (high + tol < Math.max(open, close) || low - tol > Math.min(open, close) || low > high + tol) {
+    return { ok: false, reason: 'inconsistent_ohlc' };
+  }
+  const vol = c.volume !== null && c.volume !== undefined ? Number(c.volume) : null;
+  if (vol !== null && (!Number.isFinite(vol) || vol < 0)) {
+    return { ok: false, reason: 'invalid_volume' };
+  }
+  const ticks = c.ticks !== null && c.ticks !== undefined ? Math.floor(Number(c.ticks)) : null;
+  if (ticks !== null && (!Number.isFinite(ticks) || ticks < 0)) {
+    return { ok: false, reason: 'invalid_ticks' };
+  }
+  let quality = Array.isArray(c.quality) ? c.quality.filter(Boolean).join(',') : String(c.quality || '').trim();
+  if ((!hasRealOhlc || c.hasOhlc === false) && !/(?:^|,)\s*close_only\s*(?:,|$)/i.test(quality)) {
+    quality = quality ? `${quality},close_only` : 'close_only';
+  }
+  return {
+    ok: true,
+    dayTs: ts,
+    openPrice: open,
+    highPrice: high,
+    lowPrice: low,
+    closePrice: close,
+    volume: vol,
+    ticks,
+    currency: String(c.currency || 'IRT').trim().toUpperCase(),
+    unit: String(c.unit || 'unit').trim().toLowerCase(),
+    quality,
+    origin: String(c.origin || '').trim(),
+    dateJalali: String(c.dateJalali || '').trim(),
+    hasOhlc: hasRealOhlc && c.hasOhlc !== false && !/(?:^|,)\s*close_only\s*(?:,|$)/i.test(quality)
+  };
+}
+
 /**
- * ذخیره دسته‌ای کندل‌های روزانه با بررسی رکوردهای موجود (tabloo و iran_market/TGJU مشترک)
- * از ایجاد رکورد تکراری جلوگیری می‌کند و اختلاف دانلود/ذخیره/تکراری را دقیق برمی‌گرداند.
+ * ذخیره دسته‌ای کندل‌های روزانه با کلید یکتای `(asset_id, day_ts, source)` و Upsert بدون نوشتن تکراری.
+ * - اگر رکوردی برای همان `(asset_id, day_ts, source)` با مقادیر کاملاً یکسان وجود داشته باشد، ۰ write مصرف می‌شود.
+ * - اگر هر فیلد واقعی (OHLC، حجم، تیک، ارز، واحد، کیفیت، تاریخ شمسی یا منبع بالادستی) اصلاح شده باشد، به‌صورت idempotent به‌روزرسانی می‌شود.
+ * - رکورد قدیمی `price_history_daily` تنها زمانی باعث صرف‌نظر می‌شود که کندل ورودی فاقد OHLC متمایز باشد و `close` یکسان باشد؛ کندل‌های دارای OHLC واقعی هرگز به‌خاطر جدول قدیمی حذف نمی‌شوند.
  */
 export async function saveValidatedHistoryBatch(db, {
   assetId,
@@ -24,69 +112,210 @@ export async function saveValidatedHistoryBatch(db, {
   importedAt = Math.floor(Date.now() / 1000),
   maxWrites = 500
 } = {}) {
+  const emptyRes = {
+    saved: 0,
+    inserted: 0,
+    updated: 0,
+    unchanged: 0,
+    duplicates: 0,
+    invalid: 0,
+    writesUsed: 0,
+    skippedForBudget: 0,
+    lastTs: 0,
+    externalSymbol
+  };
   if (!db || !assetId || !Array.isArray(candles) || !candles.length) {
-    return { saved: 0, duplicates: 0, writesUsed: 0, skippedForBudget: 0, lastTs: 0 };
+    return emptyRes;
   }
 
+  const normalizedSource = normalizeImportSource(source);
+  if (!normalizedSource) {
+    return {
+      ...emptyRes,
+      invalid: candles.length,
+      error: 'invalid_source'
+    };
+  }
+
+  const cleanAssetId = String(assetId).trim();
+  if (!cleanAssetId) {
+    return { ...emptyRes, invalid: candles.length, error: 'invalid_asset_id' };
+  }
+
+  // Dedupe within the incoming batch by (dayTs, normalizedSource), preferring later valid/richer correction
   let minTs = Infinity;
   let maxTs = -Infinity;
-  for (const c of candles) {
-    const ts = Number(c?.dayTs);
-    if (!Number.isFinite(ts)) continue;
-    if (ts < minTs) minTs = ts;
-    if (ts > maxTs) maxTs = ts;
-  }
-  if (!Number.isFinite(minTs) || !Number.isFinite(maxTs)) {
-    return { saved: 0, duplicates: 0, writesUsed: 0, skippedForBudget: 0, lastTs: 0 };
+  let invalid = 0;
+  const dedupedInBatch = new Map();
+  let inBatchDuplicates = 0;
+
+  for (const raw of candles) {
+    const v = isValidCandleForImport(raw);
+    if (!v.ok) {
+      invalid++;
+      continue;
+    }
+    const prev = dedupedInBatch.get(v.dayTs);
+    if (prev) {
+      inBatchDuplicates++;
+      const incomingRicher = v.hasOhlc && !prev.hasOhlc;
+      const sameQualityOrBetter = !(prev.hasOhlc && !v.hasOhlc);
+      if (incomingRicher || sameQualityOrBetter) {
+        dedupedInBatch.set(v.dayTs, v);
+      }
+    } else {
+      dedupedInBatch.set(v.dayTs, v);
+    }
+    if (v.dayTs < minTs) minTs = v.dayTs;
+    if (v.dayTs > maxTs) maxTs = v.dayTs;
   }
 
-  // ۱. بررسی رکوردهای قبلاً ذخیره‌شده در source_history_daily برای این دارایی
-  const existingMap = new Map(); // dayTs -> closePrice
+  if (!dedupedInBatch.size || !Number.isFinite(minTs) || !Number.isFinite(maxTs)) {
+    return { ...emptyRes, invalid, duplicates: inBatchDuplicates };
+  }
+
+  const orderedCandles = [...dedupedInBatch.values()].sort((a, b) => a.dayTs - b.dayTs);
+
+  // ۱. بررسی رکوردهای قبلاً ذخیره‌شده در source_history_daily دقیقاً برای همین (asset_id, source)
+  const existingMap = new Map(); // `${dayTs}\0${normalizedSource}` -> full row
   const existingRes = await db
-    .prepare('SELECT day_ts, close_price, source FROM source_history_daily WHERE asset_id = ? AND day_ts >= ? AND day_ts <= ?')
-    .bind(assetId, minTs, maxTs)
+    .prepare(
+      `SELECT day_ts, open_price, high_price, low_price, close_price, volume, ticks,
+              source, upstream_source, currency, unit, quality, date_jalali
+       FROM source_history_daily
+       WHERE asset_id = ? AND source = ? AND day_ts >= ? AND day_ts <= ?`
+    )
+    .bind(cleanAssetId, normalizedSource, minTs, maxTs)
     .all();
   for (const r of existingRes?.results || []) {
-    existingMap.set(Number(r.day_ts), { close: Number(r.close_price), source: String(r.source || '') });
+    const rowSrc = normalizeImportSource(r.source) || normalizedSource;
+    const key = `${Number(r.day_ts)}\u0000${rowSrc}`;
+    existingMap.set(key, r);
   }
 
-  // ۲. بررسی تاریخچه قبلی IranMarket/TGJU در price_history_daily تا داده یکسان دو بار درج نشود
+  // ۲. بررسی تاریخچه قبلی IranMarket/TGJU در price_history_daily
+  // فقط در صورتی که کندل ورودی دقیقاً هم‌قیمت و فاقد OHLC متمایز باشد از درج تکراری صرف‌نظر می‌شود؛
+  // کندل‌های دارای OHLC واقعی یا منبع مستقل همیشه در source_history_daily حفظ می‌شوند.
   const legacyImMap = new Map();
-  try {
-    const legacyRes = await db
-      .prepare("SELECT day_ts, price, src FROM price_history_daily WHERE asset_id = ? AND day_ts >= ? AND day_ts <= ? AND src IN ('iran_market', 'tabloo')")
-      .bind(assetId, minTs, maxTs)
-      .all();
-    for (const r of legacyRes?.results || []) {
-      legacyImMap.set(Number(r.day_ts), { close: Number(r.price), src: String(r.src || '') });
+  if (normalizedSource === TABLOO_HISTORY_SOURCE_TAG) {
+    try {
+      const legacyRes = await db
+        .prepare("SELECT day_ts, price, open_price, high_price, low_price, src FROM price_history_daily WHERE asset_id = ? AND day_ts >= ? AND day_ts <= ? AND src IN ('iran_market', 'tabloo')")
+        .bind(cleanAssetId, minTs, maxTs)
+        .all();
+      for (const r of legacyRes?.results || []) {
+        const lPrice = Number(r.price);
+        const lOpen = Number(r.open_price || lPrice);
+        const lHigh = Number(r.high_price || lPrice);
+        const lLow = Number(r.low_price || lPrice);
+        legacyImMap.set(Number(r.day_ts), {
+          close: lPrice,
+          hasLegacyOhlc: lHigh > lLow || lOpen !== lPrice,
+          src: String(r.src || '')
+        });
+      }
+    } catch {
+      // در صورت نبود جدول قدیمی مشکلی ایجاد نمی‌شود
     }
-  } catch {
-    // در صورت نبود جدول قدیمی مشکلی ایجاد نمی‌شود
   }
 
-  let saved = 0;
-  let duplicates = 0;
+  let inserted = 0;
+  let updated = 0;
+  let unchanged = 0;
+  let duplicates = inBatchDuplicates;
   let skippedForBudget = 0;
   let lastTs = 0;
   let hitBudget = false;
   const stmts = [];
+  const stmtKinds = [];
 
-  for (const c of candles) {
+  for (const c of orderedCandles) {
     if (hitBudget) {
       skippedForBudget++;
       continue;
     }
 
-    const existing = existingMap.get(c.dayTs);
+    const rowKey = `${c.dayTs}\u0000${normalizedSource}`;
+    const existing = existingMap.get(rowKey);
+    const nextUpstream = c.origin || String(upstreamSource || 'TGJU').trim();
+
     if (existing) {
-      duplicates++;
+      const changed =
+        numsDiffer(existing.open_price, c.openPrice) ||
+        numsDiffer(existing.high_price, c.highPrice) ||
+        numsDiffer(existing.low_price, c.lowPrice) ||
+        numsDiffer(existing.close_price, c.closePrice) ||
+        numsDiffer(existing.volume, c.volume) ||
+        numsDiffer(existing.ticks, c.ticks) ||
+        strsDiffer(existing.upstream_source, nextUpstream) ||
+        strsDiffer(existing.currency, c.currency) ||
+        strsDiffer(existing.unit, c.unit) ||
+        strsDiffer(existing.quality, c.quality) ||
+        strsDiffer(existing.date_jalali, c.dateJalali);
+
+      if (!changed) {
+        duplicates++;
+        unchanged++;
+        lastTs = Math.max(lastTs, c.dayTs);
+        continue;
+      }
+
+      if (stmts.length >= maxWrites) {
+        hitBudget = true;
+        skippedForBudget++;
+        continue;
+      }
+
+      stmts.push(
+        db.prepare(
+          `INSERT INTO source_history_daily (
+            asset_id, day_ts, open_price, high_price, low_price, close_price,
+            volume, ticks, source, upstream_source, currency, unit, quality, date_jalali, imported_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(asset_id, day_ts, source) DO UPDATE SET
+            open_price = excluded.open_price,
+            high_price = excluded.high_price,
+            low_price = excluded.low_price,
+            close_price = excluded.close_price,
+            volume = excluded.volume,
+            ticks = excluded.ticks,
+            upstream_source = excluded.upstream_source,
+            currency = excluded.currency,
+            unit = excluded.unit,
+            quality = excluded.quality,
+            date_jalali = excluded.date_jalali,
+            imported_at = excluded.imported_at`
+        ).bind(
+          cleanAssetId,
+          c.dayTs,
+          c.openPrice,
+          c.highPrice,
+          c.lowPrice,
+          c.closePrice,
+          c.volume,
+          c.ticks,
+          normalizedSource,
+          nextUpstream,
+          c.currency,
+          c.unit,
+          c.quality,
+          c.dateJalali,
+          importedAt
+        )
+      );
+      stmtKinds.push('update');
       lastTs = Math.max(lastTs, c.dayTs);
       continue;
     }
 
     const legacy = legacyImMap.get(c.dayTs);
-    if (legacy && Math.abs(legacy.close - c.closePrice) / Math.max(1, Math.abs(legacy.close)) < 1e-6) {
+    if (
+      legacy &&
+      !hasDistinctOhlcValues(c) &&
+      Math.abs(legacy.close - c.closePrice) / Math.max(1, Math.abs(legacy.close)) < 1e-6
+    ) {
       duplicates++;
+      unchanged++;
       lastTs = Math.max(lastTs, c.dayTs);
       continue;
     }
@@ -100,36 +329,52 @@ export async function saveValidatedHistoryBatch(db, {
 
     stmts.push(
       db.prepare(
-        `INSERT OR IGNORE INTO source_history_daily (
+        `INSERT INTO source_history_daily (
           asset_id, day_ts, open_price, high_price, low_price, close_price,
           volume, ticks, source, upstream_source, currency, unit, quality, date_jalali, imported_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(asset_id, day_ts, source) DO UPDATE SET
+          open_price = excluded.open_price,
+          high_price = excluded.high_price,
+          low_price = excluded.low_price,
+          close_price = excluded.close_price,
+          volume = excluded.volume,
+          ticks = excluded.ticks,
+          upstream_source = excluded.upstream_source,
+          currency = excluded.currency,
+          unit = excluded.unit,
+          quality = excluded.quality,
+          date_jalali = excluded.date_jalali,
+          imported_at = excluded.imported_at`
       ).bind(
-        assetId,
+        cleanAssetId,
         c.dayTs,
-        c.openPrice ?? c.closePrice,
-        c.highPrice ?? c.closePrice,
-        c.lowPrice ?? c.closePrice,
+        c.openPrice,
+        c.highPrice,
+        c.lowPrice,
         c.closePrice,
-        c.volume ?? null,
-        c.ticks ?? null,
-        source,
-        c.origin || upstreamSource || 'TGJU',
-        c.currency || 'IRT',
-        c.unit || 'unit',
-        c.quality || '',
-        c.dateJalali || '',
+        c.volume,
+        c.ticks,
+        normalizedSource,
+        nextUpstream,
+        c.currency,
+        c.unit,
+        c.quality,
+        c.dateJalali,
         importedAt
       )
     );
+    stmtKinds.push('insert');
     lastTs = Math.max(lastTs, c.dayTs);
   }
 
   // اجرای دسته‌ای با رعایت اندازه امن batch در D1/SQLite
   const chunkSize = 80;
   let writesUsed = 0;
+  let saved = 0;
   for (let i = 0; i < stmts.length; i += chunkSize) {
     const slice = stmts.slice(i, i + chunkSize);
+    const kindSlice = stmtKinds.slice(i, i + chunkSize);
     if (typeof db.batch === 'function') {
       await db.batch(slice);
     } else {
@@ -137,11 +382,19 @@ export async function saveValidatedHistoryBatch(db, {
     }
     writesUsed += slice.length;
     saved += slice.length;
+    for (const k of kindSlice) {
+      if (k === 'update') updated++;
+      else inserted++;
+    }
   }
 
   return {
     saved,
+    inserted,
+    updated,
+    unchanged,
     duplicates,
+    invalid,
     writesUsed,
     skippedForBudget,
     lastTs,
@@ -241,19 +494,25 @@ export async function createOrResumeTablooImportJob(db, {
 }
 
 export async function runTablooImportStep(db, jobId, {
+  historyDb = null,
   maxSymbolsPerRun = 10,
   maxSymbols = null,
   batchSize: overrideBatchSize = null,
   dailyWriteBudget: overrideBudget = null,
   maxWritesPerRun = null,
   retryFailed = false,
+  overlapDays = 30,
+  checkFullWindow = false,
+  source = TABLOO_HISTORY_SOURCE_TAG,
   fetchHistoryFn = fetchTablooSymbolHistory,
   fetchJson = null,
   nowFn = () => Math.floor(Date.now() / 1000)
 } = {}) {
+  const opsDb = db;
+  const histDb = historyDb || db;
   const nowSec = nowFn();
   const dayKey = todayUtcKey(nowSec);
-  const job = await db.prepare('SELECT * FROM import_jobs WHERE id = ?').bind(jobId).first();
+  const job = await opsDb.prepare('SELECT * FROM import_jobs WHERE id = ?').bind(jobId).first();
   if (!job) return { ok: false, error: 'جاب ایمپورت یافت نشد.' };
   if (job.status === 'paused') {
     return { ok: true, status: 'paused', processed: 0, job };
@@ -263,7 +522,7 @@ export async function runTablooImportStep(db, jobId, {
   }
 
   if (retryFailed) {
-    await db
+    await opsDb
       .prepare("UPDATE import_progress SET status = 'pending', updated_at = ? WHERE job_id = ? AND status = 'failed'")
       .bind(nowSec, jobId)
       .run();
@@ -275,8 +534,9 @@ export async function runTablooImportStep(db, jobId, {
   const batchSize = Math.max(20, Number(overrideBatchSize ?? job.batch_size ?? DEFAULT_IMPORT_BATCH_SIZE));
   const parsedRunCap = Number(maxWritesPerRun);
   const runWriteCap = Number.isFinite(parsedRunCap) && parsedRunCap > 0 ? Math.floor(parsedRunCap) : Infinity;
+  const overlapSec = Math.max(0, Math.floor(Number(overlapDays) || 0)) * 86400;
 
-  const pendingRes = await db
+  const pendingRes = await opsDb
     .prepare("SELECT * FROM import_progress WHERE job_id = ? AND status IN ('pending', 'in_progress') ORDER BY CASE WHEN status = 'in_progress' THEN 0 ELSE 1 END, external_symbol ASC LIMIT ?")
     .bind(jobId, effectiveLimit)
     .all();
@@ -287,13 +547,17 @@ export async function runTablooImportStep(db, jobId, {
   let pausedForRunLimit = false;
   let writesUsedInRun = 0;
   let totalSavedInRun = 0;
+  let totalInsertedInRun = 0;
+  let totalUpdatedInRun = 0;
+  let totalUnchangedInRun = 0;
+  let totalInvalidInRun = 0;
   let totalDuplicatesInRun = 0;
   let totalDownloadedInRun = 0;
   const touchedAssetIds = [];
 
   for (const row of queue) {
     // بررسی وضعیت توقف کنترل‌شده بین نمادها
-    const latestJob = await db.prepare('SELECT status FROM import_jobs WHERE id = ?').bind(jobId).first();
+    const latestJob = await opsDb.prepare('SELECT status FROM import_jobs WHERE id = ?').bind(jobId).first();
     if (latestJob?.status === 'paused') {
       return {
         ok: true,
@@ -306,6 +570,10 @@ export async function runTablooImportStep(db, jobId, {
         dailyWriteBudget: budget,
         touchedAssetIds,
         saved: totalSavedInRun,
+        inserted: totalInsertedInRun,
+        updated: totalUpdatedInRun,
+        unchanged: totalUnchangedInRun,
+        invalid: totalInvalidInRun,
         duplicates: totalDuplicatesInRun,
         downloaded: totalDownloadedInRun,
         totalSavedInRun,
@@ -324,14 +592,14 @@ export async function runTablooImportStep(db, jobId, {
     }
 
     if (row.asset_id === 'usdt' || isExcludedTablooCrypto(row.external_symbol, '')) {
-      await db.prepare(
+      await opsDb.prepare(
         "UPDATE import_progress SET status = 'skipped', last_error = 'excluded_crypto_or_usdt', updated_at = ? WHERE job_id = ? AND asset_id = ?"
       ).bind(nowFn(), jobId, row.asset_id).run();
       processed++;
       continue;
     }
 
-    await db
+    await opsDb
       .prepare('UPDATE import_jobs SET current_symbol = ?, updated_at = ? WHERE id = ?')
       .bind(row.external_symbol, nowFn(), jobId)
       .run();
@@ -349,14 +617,27 @@ export async function runTablooImportStep(db, jobId, {
       const expectedCount = Number(hist?.expectedCount ?? hist?.validCount ?? row.expected_rows) || 0;
       const dupInSource = Number(row.last_ts || 0) > 0 ? 0 : (Number(hist?.duplicateInSource ?? hist?.duplicateInFile ?? 0) || 0);
       const isComplete = hist?.complete !== false;
-      const candles = Number(row.last_ts || 0) > 0
-        ? allCandles.filter((c) => Number(c.dayTs) > Number(row.last_ts))
-        : allCandles;
+      const prevLastTs = Number(row.last_ts || 0);
+      // هنگام ازسرگیری، یک پنجره همپوشانی (یا کل بازه در صورت درخواست) بررسی می‌شود تا اصلاحات تاریخی
+      // بدون از دست رفتن اعمال شوند؛ رکوردهای بدون تغییر صفر write مصرف می‌کنند.
+      const windowFloorTs =
+        prevLastTs > 0 && !checkFullWindow
+          ? Math.max(0, prevLastTs - overlapSec)
+          : 0;
+      const candles =
+        prevLastTs > 0 && !checkFullWindow && overlapSec >= 0
+          ? allCandles.filter((c) => Number(c.dayTs) >= windowFloorTs)
+          : allCandles;
 
       let symSaved = 0;
+      let symInserted = 0;
+      let symUpdated = 0;
+      let symUnchanged = 0;
+      let symInvalid = Number(hist?.invalidCount || 0);
       let symDup = dupInSource;
-      let lastTs = Number(row.last_ts || 0);
+      let lastTs = prevLastTs;
       let symStoppedEarly = false;
+      let symBatchFailed = null;
 
       for (let i = 0; i < candles.length; i += batchSize) {
         const allowDaily = budget - writesToday;
@@ -369,19 +650,34 @@ export async function runTablooImportStep(db, jobId, {
           break;
         }
         const slice = candles.slice(i, i + batchSize);
-        const batchRes = await saveValidatedHistoryBatch(db, {
-          assetId: row.asset_id,
-          externalSymbol: row.external_symbol,
-          candles: slice,
-          source: TABLOO_HISTORY_SOURCE_TAG,
-          upstreamSource: hist?.upstreamSource || 'TGJU',
-          importedAt: nowFn(),
-          maxWrites: allow
-        });
+        let batchRes;
+        try {
+          batchRes = await saveValidatedHistoryBatch(histDb, {
+            assetId: row.asset_id,
+            externalSymbol: row.external_symbol,
+            candles: slice,
+            source,
+            upstreamSource: hist?.upstreamSource || 'TGJU',
+            importedAt: nowFn(),
+            maxWrites: allow
+          });
+        } catch (batchErr) {
+          // در صورت خطای ذخیره، lastTs این دسته جلو نمی‌رود و وضعیت روی failed می‌ماند تا قابل Retry باشد
+          symBatchFailed = batchErr;
+          break;
+        }
         symSaved += batchRes.saved;
+        symInserted += batchRes.inserted || 0;
+        symUpdated += batchRes.updated || 0;
+        symUnchanged += batchRes.unchanged || 0;
+        symInvalid += batchRes.invalid || 0;
         symDup += batchRes.duplicates;
         writesToday += batchRes.writesUsed;
         writesUsedInRun += batchRes.writesUsed;
+        if (batchRes.error) {
+          symBatchFailed = new Error(batchRes.error);
+          break;
+        }
         if (batchRes.lastTs > lastTs) lastTs = batchRes.lastTs;
         if (batchRes.skippedForBudget > 0) {
           symStoppedEarly = true;
@@ -391,8 +687,36 @@ export async function runTablooImportStep(db, jobId, {
         }
       }
 
+      if (symBatchFailed) {
+        await opsDb.prepare(
+          `UPDATE import_progress SET
+            status = 'failed', saved_rows = saved_rows + ?, duplicate_rows = duplicate_rows + ?,
+            last_ts = ?, attempts = attempts + 1, last_error = ?, updated_at = ?
+          WHERE job_id = ? AND asset_id = ?`
+        ).bind(
+          symSaved,
+          symDup,
+          lastTs,
+          String(symBatchFailed?.message || symBatchFailed).slice(0, 300),
+          nowFn(),
+          jobId,
+          row.asset_id
+        ).run();
+        if (symSaved > 0) touchedAssetIds.push(row.asset_id);
+        totalSavedInRun += symSaved;
+        totalInsertedInRun += symInserted;
+        totalUpdatedInRun += symUpdated;
+        totalUnchangedInRun += symUnchanged;
+        totalInvalidInRun += symInvalid;
+        totalDuplicatesInRun += symDup;
+        totalDownloadedInRun += dlCount;
+        processed++;
+        continue;
+      }
+
       const nextStatus = symStoppedEarly || !isComplete ? 'in_progress' : 'completed';
-      await db.prepare(
+      const nextCursor = symStoppedEarly ? (row.last_cursor || '') : (hist?.nextCursor || '');
+      await opsDb.prepare(
         `UPDATE import_progress SET
           status = ?, expected_rows = ?, downloaded_rows = MAX(downloaded_rows, ?),
           saved_rows = saved_rows + ?, duplicate_rows = duplicate_rows + ?,
@@ -404,7 +728,7 @@ export async function runTablooImportStep(db, jobId, {
         dlCount,
         symSaved,
         symDup,
-        hist?.nextCursor || '',
+        nextCursor,
         lastTs,
         nowFn(),
         jobId,
@@ -416,25 +740,29 @@ export async function runTablooImportStep(db, jobId, {
       }
 
       try {
-        const statRow = await db
+        const statRow = await histDb
           .prepare('SELECT COUNT(*) AS cnt FROM source_history_daily WHERE asset_id = ? AND source = ?')
-          .bind(row.asset_id, TABLOO_HISTORY_SOURCE_TAG)
+          .bind(row.asset_id, normalizeImportSource(source) || TABLOO_HISTORY_SOURCE_TAG)
           .first();
         const cnt = Number(statRow?.cnt || 0);
         const hStatus = cnt > 0 ? (nextStatus === 'completed' ? 'active' : 'partial') : (nextStatus === 'completed' ? 'no_history' : 'partial');
-        await db
+        await opsDb
           .prepare('UPDATE assets SET history_status = ?, updated_at = ? WHERE id = ?')
           .bind(hStatus, nowFn(), row.asset_id)
           .run();
       } catch {}
 
       totalSavedInRun += symSaved;
+      totalInsertedInRun += symInserted;
+      totalUpdatedInRun += symUpdated;
+      totalUnchangedInRun += symUnchanged;
+      totalInvalidInRun += symInvalid;
       totalDuplicatesInRun += symDup;
       totalDownloadedInRun += dlCount;
       processed++;
       if (pausedForBudget || pausedForRunLimit) break;
     } catch (err) {
-      await db.prepare(
+      await opsDb.prepare(
         `UPDATE import_progress SET
           status = 'failed', attempts = attempts + 1, last_error = ?, updated_at = ?
         WHERE job_id = ? AND asset_id = ?`
@@ -444,7 +772,7 @@ export async function runTablooImportStep(db, jobId, {
   }
 
   // محاسبه دقیق وضعیت کل جاب از روی جدول پیشرفت
-  const aggRes = await db.prepare(
+  const aggRes = await opsDb.prepare(
     `SELECT
       SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) AS completed_cnt,
       SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed_cnt,
@@ -467,7 +795,7 @@ export async function runTablooImportStep(db, jobId, {
     finishedAt = nowFn();
   }
 
-  await db.prepare(
+  await opsDb.prepare(
     `UPDATE import_jobs SET
       status = ?, completed_symbols = ?, failed_symbols = ?, skipped_symbols = ?,
       downloaded_rows = ?, saved_rows = ?, duplicate_rows = ?,
@@ -488,7 +816,7 @@ export async function runTablooImportStep(db, jobId, {
     jobId
   ).run();
 
-  const updatedJob = await db.prepare('SELECT * FROM import_jobs WHERE id = ?').bind(jobId).first();
+  const updatedJob = await opsDb.prepare('SELECT * FROM import_jobs WHERE id = ?').bind(jobId).first();
   return {
     ok: true,
     status: nextJobStatus,
@@ -502,6 +830,10 @@ export async function runTablooImportStep(db, jobId, {
     remainingBudgetToday: Math.max(0, budget - writesToday),
     touchedAssetIds,
     saved: totalSavedInRun,
+    inserted: totalInsertedInRun,
+    updated: totalUpdatedInRun,
+    unchanged: totalUnchangedInRun,
+    invalid: totalInvalidInRun,
     duplicates: totalDuplicatesInRun,
     downloaded: totalDownloadedInRun,
     totalSavedInRun,
