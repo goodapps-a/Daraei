@@ -20,7 +20,28 @@ function authWire(go){
   $$('#modalBody input').forEach(i=>i.addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();go()}}));
 }
 const authErr=(m,t)=>{m.className='auth-msg err';m.textContent=t};
-async function authCall(path,body,btn,msg){btn.disabled=true;msg.className='auth-msg';msg.textContent='لطفاً صبر کن…';try{const j=await api(path,{method:'POST',body:JSON.stringify(body)});if(j&&j.token)setStoredAuthToken(j.token);if(j&&j.user&&j.user.email){switchAccountContext(j.user);}msg.textContent='';return j}catch(e){authErr(msg,e.message==='no_api'?'سرور در دسترس نیست؛ ورود فقط در نسخهٔ منتشرشده کار می‌کند.':e.message);return null}finally{btn.disabled=false}}
+let turnstileLoadPromise=null;
+function ensureTurnstileScript(){
+  if(typeof window!=='undefined'&&window.turnstile&&typeof window.turnstile.render==='function')return Promise.resolve(window.turnstile);
+  if(turnstileLoadPromise)return turnstileLoadPromise;
+  turnstileLoadPromise=new Promise((resolve,reject)=>{
+    if(typeof document==='undefined')return reject(new Error('no_dom'));
+    const existing=document.querySelector('script[data-malet-turnstile="1"]');
+    if(existing){
+      existing.addEventListener('load',()=>window.turnstile?resolve(window.turnstile):reject(new Error('turnstile_load_failed')),{once:true});
+      existing.addEventListener('error',()=>reject(new Error('turnstile_load_failed')),{once:true});
+      return;
+    }
+    const s=document.createElement('script');
+    s.src='https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
+    s.async=true;s.defer=true;s.dataset.maletTurnstile='1';
+    s.onload=()=>window.turnstile?resolve(window.turnstile):reject(new Error('turnstile_load_failed'));
+    s.onerror=()=>{turnstileLoadPromise=null;reject(new Error('turnstile_load_failed'));};
+    document.head.appendChild(s);
+  });
+  return turnstileLoadPromise;
+}
+async function authCall(path,body,btn,msg,onError){btn.disabled=true;msg.className='auth-msg';msg.textContent='لطفاً صبر کن…';try{const j=await api(path,{method:'POST',body:JSON.stringify(body)});if(j&&j.token)setStoredAuthToken(j.token);if(j&&j.user&&j.user.email){switchAccountContext(j.user);}msg.textContent='';return j}catch(e){authErr(msg,e.message==='no_api'?'سرور در دسترس نیست؛ ورود فقط در نسخهٔ منتشرشده کار می‌کند.':e.message);if(typeof onError==='function')onError(e);return null}finally{btn.disabled=false}}
 const authDone=async(t)=>{
   closeModal();
   await checkSession(true);
@@ -40,8 +61,12 @@ function authModal(initialOpt = 'email', prefill = {}) {
     pass: '',
     secret: '',
     hasPassword: true,
-    hasGoogle: false
+    hasGoogle: false,
+    turnstileRequired: false,
+    turnstileSiteKey: (window.authConfig && window.authConfig.turnstileSiteKey) || '',
+    turnstileToken: ''
   };
+  let turnstileWidgetId = null;
   if (typeof initialOpt === 'object' && initialOpt !== null) {
     step = initialOpt.step || (initialOpt.email ? 'login' : 'email');
     formState.email = initialOpt.email || formState.email;
@@ -187,6 +212,7 @@ function authModal(initialOpt = 'email', prefill = {}) {
                 <button type="button" class="pw-toggle" data-pw="aPass" aria-label="نمایش رمز">${eyeSvg}</button>
               </div>
             </div>
+            ${formState.turnstileRequired ? `<div id="regTurnstileBox" style="display:flex;justify-content:center;min-height:65px"></div>` : ''}
             <div class="auth-msg" id="aMsg" style="margin-top:0"></div>
             <button class="btn btn-dark" type="button" id="aSubmit" style="height:44px;font-size:13.5px;font-weight:800;border-radius:13px">ثبت‌نام و ادامه</button>
           </form>
@@ -195,6 +221,26 @@ function authModal(initialOpt = 'email', prefill = {}) {
     }
 
     openModal(title, bodyHtml);
+    if (!isEmailStep && !isLogin && !isClaimAdmin && formState.turnstileRequired) {
+      const box = $('#regTurnstileBox');
+      const siteKey = formState.turnstileSiteKey || (window.authConfig && window.authConfig.turnstileSiteKey) || '';
+      if (box && siteKey) {
+        ensureTurnstileScript().then((ts) => {
+          if (!document.body.contains(box)) return;
+          turnstileWidgetId = ts.render(box, {
+            sitekey: siteKey,
+            action: 'register',
+            theme: document.documentElement.dataset.theme === 'light' ? 'light' : 'dark',
+            callback: (tok) => { formState.turnstileToken = tok || ''; },
+            'expired-callback': () => { formState.turnstileToken = ''; },
+            'error-callback': () => { formState.turnstileToken = ''; }
+          });
+        }).catch(() => {
+          const msgEl = $('#aMsg');
+          if (msgEl) authErr(msgEl, 'بارگذاری تأیید امنیتی ناموفق بود؛ لطفاً دوباره تلاش کنید.');
+        });
+      }
+    }
 
     const saveInputs = () => {
       if ($('#aEmail')) formState.email = $('#aEmail').value;
@@ -299,7 +345,29 @@ function authModal(initialOpt = 'email', prefill = {}) {
       } else {
         const name = formState.name.trim();
         if (name.length < 2) return authErr(m, 'نام و نام خانوادگی را وارد کن.');
-        if (await authCall('/api/auth/register/start', { name, email, password }, btn, m)) {
+        if (formState.turnstileRequired && !formState.turnstileToken) {
+          return authErr(m, 'برای ادامه ثبت‌نام، لطفاً تأیید امنیتی را تکمیل کن.');
+        }
+        const payload = { name, email, password };
+        if (formState.turnstileToken) payload.turnstileToken = formState.turnstileToken;
+        const ok = await authCall('/api/auth/register/start', payload, btn, m, (err) => {
+          const d = err && err.data;
+          if (d && d.turnstileRequired) {
+            formState.turnstileRequired = true;
+            if (d.siteKey) formState.turnstileSiteKey = d.siteKey;
+            formState.turnstileToken = '';
+            if (window.turnstile && turnstileWidgetId !== null) {
+              try { window.turnstile.reset(turnstileWidgetId); } catch {}
+            } else {
+              renderAuthModal();
+            }
+          } else if (window.turnstile && turnstileWidgetId !== null) {
+            formState.turnstileToken = '';
+            try { window.turnstile.reset(turnstileWidgetId); } catch {}
+          }
+        });
+        if (ok) {
+          formState.turnstileToken = '';
           authOtp('register', email, { name, email, password });
         }
       }

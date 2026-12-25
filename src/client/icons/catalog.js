@@ -343,6 +343,10 @@ function getClientCryptoSymbolCounts() {
   _clientCryptoSymCountsDirty = false;
   return counts;
 }
+const TETHER_CIRCLE_SVG_DATA = '/logos/crypto/usdt.svg';
+function tetherCircleSvg() {
+  return `<svg width="30" height="30" viewBox="0 0 64 64" class="crypto-logo-img" role="img" aria-label="Tether USDT"><circle cx="32" cy="32" r="32" fill="#1BA27A"/><path fill="#FFFFFF" d="M35.84 34.43v-.01c-.21.02-1.32.08-3.79.08-1.97 0-3.36-.06-3.85-.08v.01c-7.59-.33-13.26-1.65-13.26-3.22 0-1.57 5.67-2.89 13.26-3.22v5.13c.5.04 1.92.12 3.88.12 2.36 0 3.55-.1 3.76-.12v-5.13c7.57.34 13.23 1.65 13.23 3.22 0 1.56-5.66 2.88-13.23 3.22Zm0-6.98v-4.59h10.5v-7.01H17.7v7.01h10.5v4.59c-8.54.39-14.96 2.08-14.96 4.1 0 2.02 6.42 3.71 14.96 4.1v14.69h7.64V35.65c8.52-.39 14.93-2.08 14.93-4.1 0-2.01-6.41-3.71-14.93-4.1Z"/></svg>`;
+}
 function getCryptoIcon(assetOrId) {
   if (!assetOrId) return '';
   const isObj = typeof assetOrId === 'object';
@@ -355,6 +359,9 @@ function getCryptoIcon(assetOrId) {
   const isSymAmbiguous = Boolean(effectiveSym && symbolCounts[effectiveSym] > 1);
 
   // ۱. اولویت قطعی با شناسه یکتای دارایی (asset.id)
+  if (id === 'usdt') {
+    return TETHER_CIRCLE_SVG_DATA;
+  }
   if (id) {
     if (LOCAL_CRYPTO_ICONS[id]) return LOCAL_CRYPTO_ICONS[id];
     if (ARZ_DIGITAL_ICONS[id]) return ARZ_DIGITAL_ICONS[id];
@@ -589,7 +596,7 @@ function goldBarSvg(label = '999.9', isSilver = false) {
 
 function goldCoinSvg(badge = '') {
   const uid = 'gc_' + (badge || 'full') + '_' + Math.random().toString(36).slice(2, 6);
-  return `<svg width="34" height="34" viewBox="0 0 36 36" fill="none" style="display:block">
+  return `<svg width="30" height="30" viewBox="3 3 30 30" fill="none" style="display:block">
     <defs>
       <linearGradient id="${uid}_rim" x1="3" y1="3" x2="33" y2="33" gradientUnits="userSpaceOnUse">
         <stop offset="0%" stop-color="#fef9c3"/>
@@ -740,8 +747,13 @@ function assetIcon(a, opts = {}) {
     }
   }
 
-  // 5. Cryptocurrencies official logos resolved by unique asset ID (including Tether USDT)
-  if (cat === 'crypto' || id === 'usdt') {
+  // 5. Tether (USDT) crisp circular emerald vector emblem matching reference design
+  if (id === 'usdt') {
+    return `<span class="asset-icon asset-icon-crypto">${tetherCircleSvg()}</span>`;
+  }
+
+  // 6. Cryptocurrencies official logos resolved by unique asset ID
+  if (cat === 'crypto') {
     const iconUrl = safeImgUrl(getCryptoIcon(a));
     const badgeText = (a.symbol || sym || a.name || '?').slice(0, 3).toUpperCase();
     const [c1, c2] = getBadgeColors(badgeText);

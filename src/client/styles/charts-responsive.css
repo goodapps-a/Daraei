@@ -230,8 +230,10 @@
   border-radius: 16px !important;
   transition: transform 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease !important;
 }
-.holding-card-responsive:hover {
-  border-color: var(--primary) !important;
+@media (hover: hover) and (pointer: fine) {
+  .holding-card-responsive:hover {
+    border-color: var(--primary) !important;
+  }
 }
 .holding-info-col {
   display: flex !important;
@@ -241,8 +243,7 @@
   flex: 1 !important;
 }
 .holding-info-col .asset-icon {
-  width: 32px !important;
-  height: 32px !important;
+  --logo-size: 32px;
   font-size: 11px !important;
 }
 .holding-meta {

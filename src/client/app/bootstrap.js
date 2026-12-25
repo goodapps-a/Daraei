@@ -252,7 +252,8 @@ document.addEventListener('visibilitychange',()=>{
       return;
     }
     if ($('#modalBackdrop')?.classList.contains('open')) {
-      closeModal();
+      if (typeof closeModalAnimated === 'function') closeModalAnimated({ fromPopstate: true });
+      else closeModal({ fromPopstate: true });
       ensureBackGuard();
       return;
     }
@@ -288,17 +289,17 @@ document.addEventListener('visibilitychange',()=>{
     const tmEl = pill.querySelector('.server-status-time');
     if (stEl) {
       const oldText = stEl.textContent;
-      if (oldText !== 'در حال بروزرسانی قیمت‌ها') {
+      if (oldText !== 'در حال بروزرسانی قیمت') {
         stEl.style.transition = 'opacity 0.25s ease, transform 0.25s cubic-bezier(.22,1,.36,1)';
         stEl.style.opacity = '0';
         stEl.style.transform = 'translateY(-4px)';
         setTimeout(() => {
-          stEl.textContent = 'در حال بروزرسانی قیمت‌ها';
+          stEl.textContent = 'در حال بروزرسانی قیمت';
           stEl.style.opacity = '1';
           stEl.style.transform = 'translateY(0)';
         }, 120);
       } else {
-        stEl.textContent = 'در حال بروزرسانی قیمت‌ها';
+        stEl.textContent = 'در حال بروزرسانی قیمت';
       }
     }
     if (tmEl) tmEl.textContent = '';

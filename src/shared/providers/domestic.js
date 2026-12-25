@@ -81,7 +81,9 @@ export function parseIranMarketLatest(imData, nowSec = Math.floor(Date.now() / 1
     for (const x of allList) {
       if (x && x.symbol && Number(x.price) > 0) {
         const itemTs = parseUtcTimestamp(x.timestamp, nowSec) || imGenTs;
-        imDict[x.symbol] = { ...x, srcTs: itemTs };
+        if (!itemTs || (nowSec - itemTs <= 72 * 3600)) {
+          imDict[x.symbol] = { ...x, srcTs: itemTs };
+        }
       }
     }
   }
@@ -148,11 +150,16 @@ export async function fetchTetherRate({
   systemFeeds = [],
   tetherWsTick = null,
   fetchTetherWs = null,
+  prevItem = null,
   wsSnapshotTimeoutMs = 3500
 } = {}) {
   const fetcher = typeof fetchJson === 'function' ? fetchJson : createFetchJson();
   const { tetherFeedOrder } = resolveDomesticFeedOrder(systemFeeds);
-  const order = tetherFeedOrder.length ? tetherFeedOrder : ['nobitex_ws', 'wallex', 'nerkhara', 'nobitex', 'tetherland', 'bitpin', 'wallex_depth_mid'];
+  const baseOrder = tetherFeedOrder.length ? tetherFeedOrder : ['nobitex_ws', 'wallex', 'nerkhara', 'nobitex', 'tetherland', 'bitpin', 'wallex_depth_mid'];
+  const prevSrc = String(prevItem?.src || '').trim().toLowerCase().replace(/^f_/, '').replace(/-/g, '_');
+  const order = (prevSrc && baseOrder.length > 2 && baseOrder[0] !== prevSrc && baseOrder.includes(prevSrc))
+    ? [baseOrder[0], prevSrc, ...baseOrder.slice(1).filter((k) => k !== prevSrc)]
+    : baseOrder;
   let fallbackReason = null;
 
   const formatUsdtPrice = (v) => {
@@ -422,17 +429,15 @@ export function resolvePrimaryDomesticAssets({
     extra: { priceType: 'last' }
   });
 
-  const hasCandFor = (srcKey, id) => {
-    if (srcKey === 'tabloo') return Boolean(tablooEnabled && tablooDict[id]?.price > 0 && !tablooDict[id]?.stale);
-    if (srcKey === 'nerkhara') return Boolean(NERKHARA_MAP[id] && naDict[NERKHARA_MAP[id]]?.price > 0);
-    if (srcKey === 'bonbast') return Boolean(BONBAST_MAP[id] && bbDict[id]?.price > 0);
-    if (srcKey === 'iran_market') {
-      const sym = (IRAN_MARKET_MAP[id] || [])[0];
-      return Boolean(sym && imDict[sym]?.price > 0);
-    }
-    return false;
+  const buildBonbastFirstOrder = (order) => {
+    const preferred = ['bonbast', 'nerkhara', 'tabloo'];
+    const activeSet = new Set(order);
+    return [
+      ...preferred.filter((k) => activeSet.has(k)),
+      ...order.filter((k) => !preferred.includes(k))
+    ];
   };
-  const pairedUsdEurSrc = effectiveOrder.find((s) => hasCandFor(s, 'usd') && hasCandFor(s, 'eur')) || null;
+  const fxPreferredOrder = buildBonbastFirstOrder(effectiveOrder);
 
   for (const id of ALL_DOMESTIC_IDS) {
     const meta = DOMESTIC_META[id];
@@ -443,14 +448,8 @@ export function resolvePrimaryDomesticAssets({
     const naItem = naKey ? naDict[naKey] : null;
     const bbItem = BONBAST_MAP[id] ? bbDict[id] : null;
 
-    const hasValidTablooUsd = Boolean(tablooEnabled && tablooDict.usd?.price > 0 && !tablooDict.usd?.stale);
-    const hasValidTablooEur = Boolean(tablooEnabled && tablooDict.eur?.price > 0 && !tablooDict.eur?.stale);
-    const usePairedOverride = (id === 'usd' || id === 'eur') && pairedUsdEurSrc && (
-      effectiveOrder[0] !== 'tabloo' || (!hasValidTablooUsd && !hasValidTablooEur)
-    );
-    const itemOrder = usePairedOverride
-      ? [pairedUsdEurSrc, ...effectiveOrder.filter((s) => s !== pairedUsdEurSrc)]
-      : effectiveOrder;
+    const isBonbastCurrency = Boolean(meta?.cat === 'currency' && BONBAST_MAP[id]);
+    const itemOrder = isBonbastCurrency ? fxPreferredOrder : effectiveOrder;
 
     const decision = selectEffectiveNonCryptoSource({
       assetId: id,
@@ -639,7 +638,8 @@ export async function fetchDomesticAndTetherBatch({
     imDict,
     systemFeeds,
     tetherWsTick,
-    fetchTetherWs
+    fetchTetherWs,
+    prevItem: prevItems?.usdt || null
   });
   const prevClosesMap = await getPrevCloses();
 

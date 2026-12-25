@@ -6472,8 +6472,11 @@ test('worker-modules: reserved email quota pools and alerts never silently set t
   __resetWorkerStateForTests();
   const mailMod = await import('../src/worker/services/mail.js');
   const { resolveHistoryAndOpsDbs } = await import('../src/worker/db/market-history-store.js');
-  assert.ok(mailMod.DAILY_REGISTER_EMAIL_CAP < mailMod.DAILY_AUTH_EMAIL_CAP);
-  assert.ok(mailMod.DAILY_AUTH_EMAIL_CAP < mailMod.DAILY_TOTAL_EMAIL_CAP);
+  const defaultPolicy = mailMod.getMailQuotaPolicy({});
+  assert.ok(defaultPolicy.maxRegisterBudget > 50, 'Default register budget must exceed removed fixed 50/day ceiling');
+  assert.ok(defaultPolicy.maxAuthCap < defaultPolicy.totalCap, 'Alert reserve must remain strictly protected');
+  assert.equal(defaultPolicy.totalCap - defaultPolicy.maxAuthCap, mailMod.DAILY_ALERT_EMAIL_RESERVE);
+  assert.equal(defaultPolicy.maxAuthCap - defaultPolicy.maxRegisterBudget, mailMod.DAILY_RESET_EMAIL_RESERVE);
 
   const schemaSql = fs.readFileSync(path.join(rootDir, 'schema.sql'), 'utf8');
   const DB = createSqliteD1(schemaSql);
@@ -6481,10 +6484,10 @@ test('worker-modules: reserved email quota pools and alerts never silently set t
   const nowSec = Math.floor(Date.now() / 1000);
   const dayKey = new Date().toISOString().slice(0, 10);
 
-  // Exhaust registration daily bucket completely -> reset and alert MUST still be allowed
+  // Exhaust registration daily budget completely -> reset and alert MUST still be allowed
   db.prepare('INSERT INTO rate_limits (k, count, reset_at) VALUES (?, ?, ?)').run(
     `email_register_daily:${dayKey}`,
-    mailMod.DAILY_REGISTER_EMAIL_CAP,
+    defaultPolicy.maxRegisterBudget,
     nowSec + 86400
   );
   const env = {

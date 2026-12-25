@@ -229,13 +229,42 @@ test('2. Domestic provider priority, admin override, paired usd/eur check, and f
   });
 
   const byId1 = Object.fromEntries(batch1.domesticRecords.map((r) => [r.id, r]));
-  assert.equal(byId1.usd.src, 'nerkhara');
-  assert.equal(byId1.eur.src, 'nerkhara');
+  assert.equal(byId1.usd.src, 'bonbast');
+  assert.equal(byId1.eur.src, 'bonbast');
   assert.equal(byId1.gbp.src, 'bonbast');
   assert.equal(byId1.cad.src, 'iran_market');
   assert.equal(byId1.silver999.src, 'nerkhsanj');
   assert.equal(byId1.gold18.src, 'persiantoolbox');
   assert.equal(byId1.gold18.price, 6500000); // Rial / 10 -> Toman
+
+  // Explicit FX currency priority: bonbast -> nerkhara -> tabloo -> iran_market
+  const fxOrderRes = providers.resolvePrimaryDomesticAssets({
+    tablooDict: {
+      usd: { price: 90900, srcTs: nowSec, unit: 'toman', currency: 'IRT' },
+      eur: { price: 99100, srcTs: nowSec, unit: 'toman', currency: 'IRT' },
+      gbp: { price: 116500, srcTs: nowSec, unit: 'toman', currency: 'IRT' },
+      try: { price: 2500, srcTs: nowSec, unit: 'toman', currency: 'IRT' }
+    },
+    naDict: {
+      eur: { price: 99300, srcTs: nowSec },
+      gbp: { price: 116800, srcTs: nowSec }
+    },
+    bbDict: {
+      usd: { price: 91500, srcTs: nowSec }
+    },
+    imDict: {
+      CAD_IRR_FREE: { price: 66000, srcTs: nowSec },
+      TRY_IRR_FREE: { price: 2490, srcTs: nowSec }
+    },
+    domesticFeedOrder: ['tabloo', 'nerkhara', 'bonbast', 'iran_market'],
+    nowSec
+  });
+  const fxById = Object.fromEntries(fxOrderRes.records.map((r) => [r.id, r]));
+  assert.equal(fxById.usd.src, 'bonbast');
+  assert.equal(fxById.eur.src, 'nerkhara');
+  assert.equal(fxById.gbp.src, 'nerkhara');
+  assert.equal(fxById.try.src, 'tabloo');
+  assert.equal(fxById.cad.src, 'iran_market');
 
   // Admin priority override: move Bonbast ahead of NerkhAra
   const customFeeds = market.DEFAULT_SYSTEM_FEEDS.map((f) => {

@@ -365,6 +365,7 @@ export function createTetherWsMonitor({
     lastPriceType: 'last',
     lastChange: null,
     lastValidAt: 0,
+    lastSourceTimestamp: null,
     lastMessageAt: 0,
     lastConnectedAt: 0,
     lastDisconnectedAt: 0,
@@ -451,6 +452,7 @@ export function createTetherWsMonitor({
           status.lastPriceType = item.priceType || 'last';
           status.lastChange = item.change ?? status.lastChange;
           status.lastValidAt = nowSec;
+          status.lastSourceTimestamp = item.sourceTimestamp || null;
           status.effectiveSource = 'nobitex_ws';
           status.fallbackReason = null;
           if (typeof onPrice === 'function') {
@@ -461,7 +463,7 @@ export function createTetherWsMonitor({
                 change: item.change,
                 src: 'nobitex_ws',
                 priceType: item.priceType || 'last',
-                sourceTimestamp: item.sourceTimestamp || nowSec,
+                sourceTimestamp: item.sourceTimestamp || null,
                 receivedAt: nowSec,
                 unit: 'IRT'
               });
@@ -501,7 +503,7 @@ export function createTetherWsMonitor({
         price: status.lastPrice,
         change: status.lastChange,
         priceType: status.lastPriceType || 'last',
-        sourceTimestamp: status.lastValidAt,
+        sourceTimestamp: status.lastSourceTimestamp || null,
         receivedAt: status.lastValidAt,
         mode: 'persistent'
       };

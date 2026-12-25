@@ -231,6 +231,43 @@ export function expandDailyArchiveToSubdailySlots(
   return expanded;
 }
 
+// پرکردن صرفاً بخش خالی ابتدای بازه تا اولین کندل زیرروزانه واقعی با آخرین قیمت ثبت‌شدهٔ روز قبل،
+// تنها زمانی که واقعاً تاریخچهٔ معتبر پیش از آن روز وجود داشته باشد (بدون ساخت داده پیش از قدیمی‌ترین تاریخچه).
+export function buildLeftBoundaryBridge(dailyPts, firstRealSubdailyTs, range, { minTs = 0 } = {}) {
+  const stepSec = SUBDAILY_BACKFILL_STEP_BY_RANGE[range];
+  if (!stepSec || !Array.isArray(dailyPts) || !dailyPts.length) return [];
+  const firstSub = Number(firstRealSubdailyTs);
+  if (!Number.isFinite(firstSub) || firstSub <= 1500000000) return [];
+  const effMinSlot = Math.floor(Number(minTs) / stepSec) * stepSec;
+  const bridgeEnd = Math.floor(firstSub / stepSec) * stepSec;
+  if (!(effMinSlot > 1500000000) || bridgeEnd <= effMinSlot) return [];
+  const firstSubDayStart = Math.floor(firstSub / 86400) * 86400;
+  let anchor = null;
+  let oldestTs = Infinity;
+  for (let i = 0; i < dailyPts.length; i++) {
+    const pt = dailyPts[i];
+    if (!Array.isArray(pt) || pt.length < 2) continue;
+    const ts = Math.floor(Number(pt[0]));
+    const val = preservePricePrecision(pt[1]);
+    if (!Number.isFinite(ts) || ts <= 1500000000 || !(val > 0)) continue;
+    if (ts < oldestTs) oldestTs = ts;
+    if (ts < firstSubDayStart && (!anchor || ts >= anchor[0])) {
+      anchor = [ts, val];
+    }
+  }
+  if (!anchor || !Number.isFinite(oldestTs)) return [];
+  const gapFromAnchor = firstSub - anchor[0];
+  if (!(gapFromAnchor > stepSec) || gapFromAnchor > 4 * 86400) return [];
+  // Never emit any point earlier than the oldest real recorded date
+  const bridgeStart = Math.max(effMinSlot, firstSubDayStart, Math.floor(oldestTs / stepSec) * stepSec);
+  if (bridgeEnd <= bridgeStart) return [];
+  const out = [];
+  for (let sTs = bridgeStart; sTs < bridgeEnd; sTs += stepSec) {
+    out.push([sTs, anchor[1]]);
+  }
+  return out;
+}
+
 // استخراج تاریخچه واقعی طلا، سکه و ارز بدون هیچ‌گونه نقطه مصنوعی، خط فرضی، یا ترکیب منابع ناسازگار
 export async function resolveArchiveHistory({
   id,
@@ -391,8 +428,7 @@ export async function resolveArchiveHistory({
           || out[0];
         const anchorVal = Number(anchorBar?.[1] || 0);
         const selSrc = normalizeHistorySourceTag(tailSel.canonicalSource);
-        const hasArchSrcTick = sortedTail.some((p) => normalizeHistorySourceTag(p[2]) === archSource);
-        const maxAnchorDiff = (selSrc === archSource || hasArchSrcTick) ? 0.20 : 0.03;
+        const maxAnchorDiff = (selSrc && archSource && selSrc === archSource) ? 0.20 : (selSrc ? 0.03 : 0.015);
         if (anchorVal > 0 && Math.abs(firstTailVal - anchorVal) / anchorVal <= maxAnchorDiff) {
           activeTail = candTail.map((p) => [p[0], p[1]]);
           tailUsedSource = selSrc || archSource;
@@ -405,7 +441,7 @@ export async function resolveArchiveHistory({
       const ptSrc = normalizeHistorySourceTag(pt[2]);
       const refVal = out.at(-1)?.[1] || 0;
       const domCompat = isDomesticProviderSource(ptSrc) && isDomesticProviderSource(archSource);
-      if (ptVal > 0 && (ptSrc === archSource || (refVal > 0 && Math.abs(ptVal - refVal) / refVal <= (domCompat ? 0.025 : 0.015)))) {
+      if (ptVal > 0 && ((ptSrc && archSource && ptSrc === archSource) || (domCompat && refVal > 0 && Math.abs(ptVal - refVal) / refVal <= 0.025) || (!ptSrc && refVal > 0 && Math.abs(ptVal - refVal) / refVal <= 0.015))) {
         activeTail = [[ptTs, ptVal]];
         tailUsedSource = ptSrc || archSource;
       }
@@ -418,11 +454,14 @@ export async function resolveArchiveHistory({
     const expandedEarlierDaily = (range === '3D' || range === '1W' || range === '1M') && rawEarlierDaily.length
       ? expandDailyArchiveToSubdailySlots(rawEarlierDaily, firstSubdailyTs, range, { minTs, nowSec })
       : rawEarlierDaily;
+    const bridgeSlots = (activeTail.length >= 2 && (range === '3D' || range === '1W' || range === '1M'))
+      ? buildLeftBoundaryBridge(rawEarlierDaily, firstSubdailyTs, range, { minTs })
+      : [];
     const minTailAfter = activeTail.length >= 2 ? 0 : (out.at(-1)?.[0] || 0);
     const tailToAppend = activeTail.length >= 2
       ? activeTail
       : activeTail.filter((p) => p[0] > minTailAfter);
-    const merged = dedupeSortedPairs([...expandedEarlierDaily, ...tailToAppend]);
+    const merged = dedupeSortedPairs([...expandedEarlierDaily, ...bridgeSlots, ...tailToAppend]);
 
     if (curPrice > 0 && curTs >= minTs && curTs <= nowSec + 60) {
       const lastTs = merged.at(-1)?.[0] || 0;
@@ -519,13 +558,13 @@ export async function resolveArchiveHistory({
     const spanSec = Math.max(0, lastTs - firstTs);
     // Tolerance allows weekends/holidays or 2-day archive lag without rejecting a full-range archive
     const fullStartGrace = range === '3D'
-      ? 12 * 3600
+      ? 5 * 3600
       : range === '1W'
-        ? 36 * 3600
+        ? 12 * 3600
         : range === '1M'
-          ? 5 * 86400
+          ? 2 * 86400
           : range === '1Y'
-            ? 45 * 86400
+            ? 30 * 86400
             : range === 'ALL'
               ? 365 * 86400
               : 120 * 86400;
@@ -603,8 +642,8 @@ export function hasSufficientD1MultiDayCoverage(points, range, nowSec = Math.flo
   const firstTs = Number(points[0]?.[0] || 0);
   const lastTs = Number(points[points.length - 1]?.[0] || 0);
   if (!(firstTs > 1500000000) || !(lastTs > firstTs)) return false;
-  if (range === '3D') return points.length >= 6 && firstTs <= nowSec - 60 * 3600;
-  if (range === '1W') return points.length >= 10 && firstTs <= nowSec - 5.5 * 86400;
+  if (range === '3D') return points.length >= 6 && firstTs <= nowSec - 67 * 3600;
+  if (range === '1W') return points.length >= 10 && firstTs <= nowSec - 6.5 * 86400;
   if (range === '1M') return points.length >= 15 && firstTs <= nowSec - 25 * 86400;
   if (range === '1Y') return points.length >= 15 && firstTs <= nowSec - 300 * 86400;
   if (range === '3Y') return points.length >= 15 && firstTs <= nowSec - 400 * 86400;

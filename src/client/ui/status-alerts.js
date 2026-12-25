@@ -4,17 +4,19 @@ function fitStatusPillText() {
   const slot = topbar?.querySelector('.brand-live-slot');
   const pill = $('#homeServerStatus');
   if (!topbar || !slot || !pill) return;
-  const slotW = slot.clientWidth || 168;
-  const maxW = Math.min(168, Math.max(92, slotW - 4));
+  const slotW = slot.clientWidth || 196;
+  const maxW = Math.min(196, Math.max(96, slotW - 2));
   topbar.style.setProperty('--pill-max-w', maxW + 'px');
-  topbar.style.setProperty('--pill-detail-max-w', Math.max(66, maxW - 26) + 'px');
+  topbar.style.setProperty('--pill-detail-max-w', Math.max(70, maxW - 24) + 'px');
   if (!topbar.classList.contains('is-status-expanded')) {
     pill.style.fontSize = '';
     return;
   }
+  const detail = pill.querySelector('.brand-status-detail');
+  const detailMaxW = Math.max(70, maxW - 24);
   let fs = 10;
   pill.style.fontSize = fs + 'px';
-  while (pill.scrollWidth > maxW + 1 && fs > 7) {
+  while ((pill.scrollWidth > maxW + 1 || (detail && detail.scrollWidth > detailMaxW + 1)) && fs > 7) {
     fs -= 0.5;
     pill.style.fontSize = fs + 'px';
   }
@@ -54,7 +56,7 @@ function updateTrust(){
       const stEl = bar.querySelector('.server-status-state');
       const sepEl = bar.querySelector('.server-status-sep');
       const tmEl = bar.querySelector('.server-status-time');
-      if (stEl) stEl.textContent = 'در حال بروزرسانی قیمت‌ها';
+      if (stEl) stEl.textContent = 'در حال بروزرسانی قیمت';
       if (tmEl) tmEl.textContent = '';
       if (sepEl) sepEl.style.display = 'none';
       return;
@@ -64,7 +66,7 @@ function updateTrust(){
     const stEl = bar.querySelector('.server-status-state');
     const sepEl = bar.querySelector('.server-status-sep');
     const tmEl = bar.querySelector('.server-status-time');
-    const wasRefreshingText = stEl && stEl.textContent === 'در حال بروزرسانی قیمت‌ها';
+    const wasRefreshingText = stEl && stEl.textContent === 'در حال بروزرسانی قیمت';
     if (wasRefreshingText) {
       if (stEl) {
         stEl.style.transition = 'opacity 0.24s ease, transform 0.24s cubic-bezier(.22,1,.36,1)';
@@ -137,5 +139,8 @@ function evaluateAlerts(){
   if (changed) {
     persist();
     renderAlertsPreview();
+    if (typeof drawDetail === 'function' && typeof activeDetailId !== 'undefined' && activeDetailId && document.querySelector('#detailChart')) {
+      drawDetail();
+    }
   }
 }

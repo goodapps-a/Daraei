@@ -1,46 +1,104 @@
 // Worker email delivery (Mail Webhook / Resend / Cloudflare Email) with daily quota caps
 import { isSafePublicUrl } from '../../shared/security/index.js';
-import { esc, HttpError } from '../http.js';
-import { rateLimit } from '../db/rate-limit.js';
+import { esc, HttpError, nowS } from '../http.js';
+import { consumeRateLimitBounded } from '../db/rate-limit.js';
 
-export const DAILY_REGISTER_EMAIL_CAP = 50; // سقف روزانه ایمیل‌های ثبت‌نام تا ثبت‌نام جعلی نتواند سهمیه بازیابی رمز یا هشدار قیمت‌ها را مصرف کند
-export const DAILY_AUTH_EMAIL_CAP = 75; // سقف روزانه کل ایمیل‌های احراز هویت (ثبت‌نام + بازیابی رمز) برای حفظ حداقل ۲۳ سهمیه جهت هشدار قیمت‌ها
+// Real email provider safety caps (configurable via env when upgrading from Apps Script ~100/day to Resend/SMTP).
+// No fixed 50/day registration ceiling is enforced; registration scales with MAIL_DAILY_TOTAL_CAP
+// while reserved pools guarantee password resets and price alerts are never starved.
 export const DAILY_TOTAL_EMAIL_CAP = 98;
+export const DAILY_ALERT_EMAIL_RESERVE = 23;
+export const DAILY_RESET_EMAIL_RESERVE = 15;
+
+function parseQuotaInt(raw, fallback) {
+  if (raw === undefined || raw === null || raw === '') return fallback;
+  const n = Math.floor(Number(raw));
+  if (!Number.isFinite(n) || n < 0 || n > 10_000_000) return fallback;
+  return n;
+}
+
+export function getMailQuotaPolicy(env = {}) {
+  const totalCap = parseQuotaInt(env?.MAIL_DAILY_TOTAL_CAP, DAILY_TOTAL_EMAIL_CAP);
+  const alertReserve = parseQuotaInt(env?.MAIL_ALERT_RESERVE, DAILY_ALERT_EMAIL_RESERVE);
+  const resetReserve = parseQuotaInt(env?.MAIL_RESET_RESERVE, DAILY_RESET_EMAIL_RESERVE);
+  const maxAuthCap = totalCap > 0 ? Math.max(0, totalCap - alertReserve) : 0;
+  const maxRegisterBudget = totalCap > 0 ? Math.max(0, totalCap - alertReserve - resetReserve) : 0;
+  return {
+    totalCap,
+    alertReserve,
+    resetReserve,
+    maxAuthCap,
+    maxRegisterBudget
+  };
+}
 
 function makeMailQuotaError(bucket, retryAfterSec = 3600) {
-  const err = new HttpError(429, 'سهمیه روزانه ارسال ایمیل موقتاً تکمیل شده است؛ لطفاً کمی بعد دوباره تلاش کنید.');
+  const err = new HttpError(429, 'سهمیه روزانه ارسال ایمیل موقتاً تکمیل شده است؛ لطفاً کمی بعد دوباره تلاش کنید.', {
+    code: 'MAIL_QUOTA_EXCEEDED',
+    bucket,
+    retryAfter: retryAfterSec
+  });
   err.code = 'MAIL_QUOTA_EXCEEDED';
   err.bucket = bucket;
   err.retryAfterSec = retryAfterSec;
   return err;
 }
 
-export async function consumeDailyEmailQuota(env, isAlert = false, category = '') {
-  const dayKey = new Date().toISOString().slice(0, 10);
+export async function consumeDailyEmailQuota(env, isAlert = false, category = '', opts = {}) {
+  const policy = getMailQuotaPolicy(env);
+  if (policy.totalCap === 0) return { allowed: true, policy };
+  const now = Number.isFinite(opts.now) ? Math.floor(opts.now) : nowS();
+  const d = new Date(now * 1000);
+  const dayKey = d.toISOString().slice(0, 10);
+  const nextUtcMidnightSec = Math.max(
+    60,
+    Math.ceil((Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1) - now * 1000) / 1000)
+  );
   const resolvedCategory = category || (isAlert ? 'alert' : 'auth');
-  const nextUtcMidnightSec = Math.max(60, Math.ceil((Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth(), new Date().getUTCDate() + 1) - Date.now()) / 1000));
+
   if (resolvedCategory === 'register') {
-    try {
-      await rateLimit(env, `email_register_daily:${dayKey}`, DAILY_REGISTER_EMAIL_CAP, 86400, true);
-    } catch (e) {
-      if (e instanceof HttpError && e.status === 429) throw makeMailQuotaError('register_daily', nextUtcMidnightSec);
-      throw e;
+    if (policy.maxRegisterBudget <= 0) {
+      throw makeMailQuotaError('register_budget', nextUtcMidnightSec);
+    }
+    const regBudget = await consumeRateLimitBounded(
+      env,
+      `email_register_daily:${dayKey}`,
+      policy.maxRegisterBudget,
+      86400,
+      { now }
+    );
+    if (!regBudget.allowed) {
+      throw makeMailQuotaError('register_budget', nextUtcMidnightSec);
     }
   }
+
   if (resolvedCategory !== 'alert') {
-    try {
-      await rateLimit(env, `email_auth_daily:${dayKey}`, DAILY_AUTH_EMAIL_CAP, 86400, true);
-    } catch (e) {
-      if (e instanceof HttpError && e.status === 429) throw makeMailQuotaError('auth_daily', nextUtcMidnightSec);
-      throw e;
+    if (policy.maxAuthCap <= 0) {
+      throw makeMailQuotaError('auth_daily', nextUtcMidnightSec);
+    }
+    const authBudget = await consumeRateLimitBounded(
+      env,
+      `email_auth_daily:${dayKey}`,
+      policy.maxAuthCap,
+      86400,
+      { now }
+    );
+    if (!authBudget.allowed) {
+      throw makeMailQuotaError('auth_daily', nextUtcMidnightSec);
     }
   }
-  try {
-    await rateLimit(env, `email_total_daily:${dayKey}`, DAILY_TOTAL_EMAIL_CAP, 86400, true);
-  } catch (e) {
-    if (e instanceof HttpError && e.status === 429) throw makeMailQuotaError('total_daily', nextUtcMidnightSec);
-    throw e;
+
+  const totalBudget = await consumeRateLimitBounded(
+    env,
+    `email_total_daily:${dayKey}`,
+    policy.totalCap,
+    86400,
+    { now }
+  );
+  if (!totalBudget.allowed) {
+    throw makeMailQuotaError('total_daily', nextUtcMidnightSec);
   }
+  return { allowed: true, policy, totalCount: totalBudget.count };
 }
 
 export async function sendMail(env, { to, subject, html, text, deliveryId, isAlert = false, category = '' }) {

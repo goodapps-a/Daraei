@@ -505,8 +505,8 @@ export function selectConsistentIntradaySeries(rawPoints, opts = {}) {
             edgeMaxAdjDiff = Math.max(rel, relAlt);
           }
         }
-        const maxEdge = count >= 4 ? 0.20 : domesticSingleTickMaxDiff;
-        const effectiveDiff = count < 4 && edgeMaxAdjDiff > 0 ? Math.max(edgeDiff, edgeMaxAdjDiff) : edgeDiff;
+        const maxEdge = domesticSingleTickMaxDiff;
+        const effectiveDiff = edgeMaxAdjDiff > 0 ? Math.max(edgeDiff, edgeMaxAdjDiff) : edgeDiff;
         if (effectiveDiff <= maxEdge) {
           let prevAccepted = 0;
           for (const pt of list) {
@@ -641,7 +641,7 @@ export function validateHistoryPoints(rawPoints, range, now, isDomestic, refPric
         : range === 'ALL'
           ? 7 * 86400
           : 86400;
-  const domesticBucketLead = range === '3D' ? 3600 : (range === '1W' ? 14400 : (range === '1M' ? 28800 : 0));
+  const domesticBucketLead = (range === '3D' || range === '1W' || range === '1M') ? 86400 : 0;
   const minTs = range === 'ALL' ? 1262304000 : (isDomestic ? (now - span - domesticBucketLead) : (now - span - cryptoBucketLead));
   const maxTs = now + (isIntraday ? 60 : 3600);
   const pts = despiked.filter((p) => p[0] >= minTs && p[0] <= maxTs);

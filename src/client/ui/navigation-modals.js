@@ -99,7 +99,12 @@ function goto(page, opts = {}){
 }
 
 let activeDetailId = null, modalCleanup = null;
-function openModal(title,html,onClose=null){if(typeof modalCleanup==='function'){try{modalCleanup()}catch{}}modalCleanup=typeof onClose==='function'?onClose:null;activeDetailId=null;$('#modalTitle').textContent=title;$('#modalBody').innerHTML=html;$('#modalBackdrop').classList.add('open');document.body.classList.add('modal-open');document.body.style.overflow='hidden';ensureBackGuard();if(!matchMedia('(pointer:coarse)').matches)setTimeout(()=>($('#assetSearch')||$('#modalBody input, #modalBody select'))?.focus(),60)}function askConfirm(msg,yes){openModal('تأیید',`<p style="margin:0 0 4px">${escapeHtml(msg)}</p><div class="form-actions"><button class="btn btn-danger" type="button" id="cYes">بله، حذف شود</button><button class="btn btn-soft" type="button" id="cNo">انصراف</button></div>`);$('#cNo').onclick=closeModal;$('#cYes').onclick=()=>{closeModal();yes()}}function closeModal(){if(typeof modalCleanup==='function'){try{modalCleanup()}catch{}modalCleanup=null}activeDetailId=null;$('#modalBackdrop').classList.remove('open');document.body.classList.remove('modal-open');document.body.style.overflow=''}
+let modalClosingTimer=0;
+function openModal(title,html,onClose=null){if(modalClosingTimer){clearTimeout(modalClosingTimer);modalClosingTimer=0;}if(typeof modalCleanup==='function'){try{modalCleanup()}catch{}}modalCleanup=typeof onClose==='function'?onClose:null;activeDetailId=null;const modalEl=document.querySelector('#modalBackdrop .modal');if(modalEl){modalEl.removeAttribute('data-sheet-state');modalEl.classList.remove('is-sheet-dragging','is-sheet-closing');modalEl.style.removeProperty('--sheet-h');modalEl.style.removeProperty('--sheet-radius');}$('#modalTitle').textContent=title;$('#modalBody').innerHTML=html;$('#modalBackdrop').classList.add('open');document.body.classList.add('modal-open');document.body.style.overflow='hidden';ensureBackGuard();if(!matchMedia('(pointer:coarse)').matches)setTimeout(()=>($('#assetSearch')||$('#modalBody input, #modalBody select'))?.focus(),60)}
+function askConfirm(msg,yes){openModal('تأیید',`<p style="margin:0 0 4px">${escapeHtml(msg)}</p><div class="form-actions"><button class="btn btn-danger" type="button" id="cYes">بله، حذف شود</button><button class="btn btn-soft" type="button" id="cNo">انصراف</button></div>`);$('#cNo').onclick=closeModal;$('#cYes').onclick=()=>{closeModal();yes()}}
+function clearStickyCardFocus(){try{const ae=document.activeElement;if(ae&&typeof ae.blur==='function'&&ae!==document.body&&ae!==document.documentElement)ae.blur();}catch{}}
+function closeModal(opts=null){if(modalClosingTimer){clearTimeout(modalClosingTimer);modalClosingTimer=0;}const cb=modalCleanup;modalCleanup=null;if(typeof cb==='function'){try{cb(opts)}catch{}}activeDetailId=null;const modalEl=document.querySelector('#modalBackdrop .modal');if(modalEl){modalEl.removeAttribute('data-sheet-state');modalEl.classList.remove('is-sheet-dragging','is-sheet-closing');modalEl.style.removeProperty('--sheet-h');modalEl.style.removeProperty('--sheet-radius');}$('#modalBackdrop').classList.remove('open');document.body.classList.remove('modal-open');document.body.style.overflow='';clearStickyCardFocus();}
+function closeModalAnimated(opts=null){const modalEl=document.querySelector('#modalBackdrop .modal');if(!modalEl||!modalEl.querySelector('.detail-v2')){closeModal(opts);return;}if(modalClosingTimer)return;modalEl.classList.remove('is-sheet-dragging');modalEl.classList.add('is-sheet-closing');modalClosingTimer=setTimeout(()=>{modalClosingTimer=0;modalEl.classList.remove('is-sheet-closing');closeModal(opts);},220);}
 
 function setupDragToScroll() {
   document.querySelectorAll('.market-strip, #winners, #losers, .admin-tabs').forEach(el => {
@@ -1038,6 +1043,392 @@ function restoreDefaultSeo() {
   if (descEl && defaultSeoDesc !== null) descEl.setAttribute('content', defaultSeoDesc);
   setCanonicalUrl(`${location.origin}/`);
 }
+function getAssetBubbleFormula(item) {
+  const aid = String(item?.id || '').toLowerCase();
+  const MESGHAL_G = 4.6083;
+  if (aid === 'gold18' || aid === 'tb_gold_18k_irr' || aid === 'gold_used' || aid === 'tb_gold_used_irr') {
+    return { metal: 'gold', factor: 0.75, label: aid.includes('used') ? 'حباب طلای دست‌دوم' : 'حباب طلای ۱۸ عیار' };
+  }
+  if (aid === 'tb_gold_18k_740_irr') {
+    return { metal: 'gold', factor: 0.74, label: 'حباب طلای ۱۸ عیار (۷۴۰)' };
+  }
+  if (aid === 'gold24' || aid === 'tb_gold_24k_irr') {
+    return { metal: 'gold', factor: 1.0, label: 'حباب طلای ۲۴ عیار' };
+  }
+  if (aid === 'gram' || aid === 'mesghal' || aid === 'tb_gold_mesghal_irr' || aid === 'tb_gold_17_coin') {
+    return { metal: 'gold', factor: MESGHAL_G * 0.705, label: aid === 'tb_gold_17_coin' ? 'حباب آبشده سکه' : 'حباب مثقال طلا' };
+  }
+  if (aid === 'coin' || aid === 'emami' || aid === 'bahar' || aid === 'tb_coin_emami_retail_irr' || aid === 'tb_coin_bahar_retail_irr') {
+    return { metal: 'gold', factor: 8.133 * 0.9, label: aid.includes('bahar') ? 'حباب سکه بهار آزادی' : 'حباب سکه' };
+  }
+  if (aid === 'half' || aid === 'halfcoin' || aid === 'tb_coin_half_retail_irr') {
+    return { metal: 'gold', factor: 4.0665 * 0.9, label: 'حباب نیم‌سکه' };
+  }
+  if (aid === 'quarter' || aid === 'quartercoin' || aid === 'tb_coin_quarter_retail_irr') {
+    return { metal: 'gold', factor: 2.03325 * 0.9, label: 'حباب ربع‌سکه' };
+  }
+  if (aid === 'grami' || aid === 'gramcoin' || aid === 'tb_coin_grami_retail_irr') {
+    return { metal: 'gold', factor: 1.01 * 0.916, label: 'حباب سکه گرمی' };
+  }
+  if (aid === 'silver999' || aid === 'tb_silver_999_irr') {
+    return { metal: 'silver', factor: 0.999, label: 'حباب نقره ۹۹۹' };
+  }
+  return null;
+}
+
+function setupDetailSheetBehavior() {
+  const modal = document.querySelector('#modalBackdrop .modal');
+  const head = modal?.querySelector('.modal-head');
+  const scrollBody = modal?.querySelector('.detail-scroll-body');
+  if (!modal || !head) return () => {};
+
+  const getVh = () => Math.max(480, window.innerHeight || document.documentElement.clientHeight || 800);
+  const computeHalfHeight = () => {
+    const vh = getVh();
+    const headH = head.offsetHeight || 26;
+    const targetEl = modal.querySelector('.detail-tv-actions') || modal.querySelector('#detailRanges') || modal.querySelector('.detail-lohi-bar');
+    let contentNeed = 0;
+    if (targetEl && scrollBody) {
+      const tRect = targetEl.getBoundingClientRect();
+      const sRect = scrollBody.getBoundingClientRect();
+      if (tRect.bottom > sRect.top) {
+        contentNeed = (tRect.bottom - sRect.top) + 22;
+      }
+    }
+    const desired = contentNeed > 160 ? Math.round(headH + contentNeed) : Math.round(vh * 0.78);
+    return Math.round(Math.max(Math.min(vh * 0.68, 600), Math.min(vh * 0.88, desired)));
+  };
+
+  let halfH = computeHalfHeight();
+  let sheetState = 'half';
+  let closingTimer = 0;
+  const applyHeight = (h, dragging = false) => {
+    const vh = getVh();
+    const clampedH = Math.max(160, Math.min(vh, h));
+    const progress = Math.max(0, Math.min(1, (clampedH - halfH) / Math.max(1, vh - halfH)));
+    const radius = Math.round(28 * (1 - progress));
+    modal.style.setProperty('--sheet-h', clampedH + 'px');
+    modal.style.setProperty('--sheet-radius', radius + 'px');
+    if (dragging) {
+      modal.classList.add('is-sheet-dragging');
+    } else {
+      modal.classList.remove('is-sheet-dragging');
+    }
+  };
+
+  const setSheetState = (next) => {
+    sheetState = next;
+    modal.setAttribute('data-sheet-state', next);
+    modal.classList.remove('is-sheet-dragging', 'is-sheet-closing');
+    if (next === 'expanded') {
+      modal.style.setProperty('--sheet-h', '100dvh');
+      modal.style.setProperty('--sheet-radius', '0px');
+    } else {
+      halfH = computeHalfHeight();
+      modal.style.setProperty('--sheet-h', halfH + 'px');
+      modal.style.setProperty('--sheet-radius', '28px');
+    }
+  };
+
+  const smoothCloseSheet = () => {
+    if (closingTimer) return;
+    modal.classList.remove('is-sheet-dragging');
+    modal.classList.add('is-sheet-closing');
+    closingTimer = setTimeout(() => {
+      closingTimer = 0;
+      modal.classList.remove('is-sheet-closing');
+      closeModal();
+    }, 220);
+  };
+
+  setSheetState('half');
+  requestAnimationFrame(() => {
+    if (modal.getAttribute('data-sheet-state') === 'half') {
+      halfH = computeHalfHeight();
+      modal.style.setProperty('--sheet-h', halfH + 'px');
+    }
+  });
+
+  let dragActive = false;
+  let dragFromBody = false;
+  let touchOnChart = false;
+  let touchOnInteractive = false;
+  let touchIntent = 'none'; // 'none' | 'pending' | 'vertical' | 'horizontal' | 'scroll'
+  let touchStartX = 0;
+  let touchStartY = 0;
+  let startY = 0;
+  let startH = halfH;
+  let lastY = 0;
+  let lastTs = 0;
+  let velocity = 0;
+  let moved = false;
+  let suppressClickUntil = 0;
+
+  const isHardBlocked = (target) => {
+    if (!target || typeof target.closest !== 'function') return true;
+    return Boolean(target.closest('#detailAlertOverlay, .chart-alert-draft-handle, .chart-alert-draft-price, .chart-alert-draft-confirm, input, select, textarea'));
+  };
+  const isBlocked = (target) => {
+    if (!target || typeof target.closest !== 'function') return true;
+    return Boolean(target.closest('.close, #detailAlertOverlay, .chart-alert-draft-handle, .chart-alert-draft-price, .chart-alert-draft-confirm, button, input, select, textarea, a, label'));
+  };
+
+  const startDrag = (clientY, fromBody) => {
+    dragActive = true;
+    dragFromBody = fromBody;
+    startY = clientY;
+    lastY = clientY;
+    lastTs = performance.now();
+    velocity = 0;
+    moved = false;
+    startH = modal.getBoundingClientRect().height || halfH;
+  };
+
+  const moveDrag = (clientY, e) => {
+    if (!dragActive) return false;
+    const dy = clientY - startY;
+    if (dragFromBody) {
+      if (sheetState === 'expanded') {
+        // When expanded, only pull down to collapse if user is at the very top of scroll body
+        if (!scrollBody || scrollBody.scrollTop > 2 || dy < 0) {
+          dragActive = false;
+          return false;
+        }
+      }
+    }
+    if (Math.abs(dy) > 4) moved = true;
+    if (!moved) return false;
+    if (e && e.cancelable) e.preventDefault();
+    const now = performance.now();
+    const dt = Math.max(1, now - lastTs);
+    velocity = (clientY - lastY) / dt;
+    lastY = clientY;
+    lastTs = now;
+    const targetH = startH - dy;
+    applyHeight(targetH, true);
+    return true;
+  };
+
+  const endDrag = (clientY) => {
+    if (!dragActive) return;
+    const dy = clientY - startY;
+    const wasMoved = moved;
+    const wasInteractive = touchOnInteractive;
+    const vel = velocity;
+    dragActive = false;
+    moved = false;
+    touchIntent = 'none';
+    touchOnChart = false;
+    touchOnInteractive = false;
+    modal.classList.remove('is-sheet-dragging');
+    if (!wasMoved) return;
+    if (wasInteractive) suppressClickUntil = Date.now() + 360;
+    const vh = getVh();
+    const curH = modal.getBoundingClientRect().height || startH;
+    // Effortless upward expand: short 40px pull OR gentle upward flick
+    if (sheetState === 'half' && (vel < -0.18 || dy < -40 || curH >= halfH + (vh - halfH) * 0.16)) {
+      setSheetState('expanded');
+      return;
+    }
+    if (sheetState === 'expanded' && (vel > 0.3 || dy > 85 || curH < vh - 95)) {
+      setSheetState('half');
+      if (scrollBody) scrollBody.scrollTop = 0;
+      return;
+    }
+    if (sheetState === 'half' && (vel > 0.45 || dy > 110 || curH < halfH - 110)) {
+      smoothCloseSheet();
+      return;
+    }
+    setSheetState(curH >= halfH + (vh - halfH) * 0.22 ? 'expanded' : 'half');
+  };
+
+  const onHeadPointerDown = (e) => {
+    if (isBlocked(e.target)) return;
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    startDrag(e.clientY, false);
+    try { head.setPointerCapture(e.pointerId); } catch {}
+  };
+  const onHeadPointerMove = (e) => { moveDrag(e.clientY, e); };
+  const onHeadPointerUp = (e) => {
+    const wasMoved = moved;
+    endDrag(e.clientY);
+    if (!wasMoved && !isBlocked(e.target)) {
+      setSheetState(sheetState === 'expanded' ? 'half' : 'expanded');
+    }
+  };
+  const onHeadPointerCancel = () => {
+    if (dragActive) {
+      dragActive = false;
+      moved = false;
+      touchIntent = 'none';
+      touchOnChart = false;
+      touchOnInteractive = false;
+      setSheetState(sheetState);
+    }
+  };
+
+  const onBodyTouchStart = (e) => {
+    if (!e.touches || e.touches.length !== 1) return;
+    if (modal.classList.contains('is-alert-drafting') || isHardBlocked(e.target)) {
+      touchOnChart = false;
+      touchOnInteractive = false;
+      touchIntent = 'none';
+      dragActive = false;
+      return;
+    }
+    const t = e.touches[0];
+    touchStartX = t.clientX;
+    touchStartY = t.clientY;
+    lastY = t.clientY;
+    const onChart = Boolean(e.target && e.target.closest && e.target.closest('#detailChart'));
+    if (onChart) {
+      touchOnChart = true;
+      touchOnInteractive = false;
+      touchIntent = 'pending';
+      dragActive = false;
+      dragFromBody = true;
+      return;
+    }
+    touchOnChart = false;
+    touchOnInteractive = Boolean(e.target && e.target.closest && e.target.closest('button, a, label, #detailRanges'));
+    dragFromBody = true;
+    dragActive = false;
+    touchIntent = 'pending';
+  };
+  const onBodyTouchMove = (e) => {
+    if (!e.touches || !e.touches.length) return;
+    const t = e.touches[0];
+    if (touchIntent === 'none' || touchIntent === 'horizontal' || touchIntent === 'scroll') return;
+
+    if (touchOnChart) {
+      const chartEl = modal.querySelector('#detailChart');
+      const chartMode = chartEl?.dataset?.gestureMode || '';
+      if (chartMode === 'scrub') {
+        touchIntent = 'horizontal';
+        dragActive = false;
+        return;
+      }
+      if (touchIntent === 'pending') {
+        const dx = t.clientX - touchStartX;
+        const dy = t.clientY - touchStartY;
+        if (Math.max(Math.abs(dx), Math.abs(dy)) < 7) return;
+        if (Math.abs(dy) <= Math.abs(dx) * 1.1) {
+          touchIntent = 'horizontal';
+          dragActive = false;
+          return;
+        }
+        if (sheetState === 'expanded') {
+          if (scrollBody && scrollBody.scrollTop <= 2 && dy > 0) {
+            touchIntent = 'vertical';
+            startDrag(touchStartY, true);
+          } else {
+            // Let browser handle smooth vertical scroll natively over the chart
+            touchIntent = 'scroll';
+            dragActive = false;
+            return;
+          }
+        } else {
+          touchIntent = 'vertical';
+          startDrag(touchStartY, true);
+        }
+      }
+      if (touchIntent !== 'vertical' || !dragActive) return;
+      moveDrag(t.clientY, e);
+      return;
+    }
+
+    if (touchIntent === 'pending') {
+      const dx = t.clientX - touchStartX;
+      const dy = t.clientY - touchStartY;
+      if (Math.max(Math.abs(dx), Math.abs(dy)) < 7) return;
+      if (Math.abs(dy) <= Math.abs(dx) * 1.1) {
+        touchIntent = 'horizontal';
+        dragActive = false;
+        return;
+      }
+      if (sheetState === 'expanded') {
+        if (scrollBody && scrollBody.scrollTop <= 2 && dy > 0) {
+          touchIntent = 'vertical';
+          startDrag(touchStartY, true);
+        } else {
+          // Let native scroll happen seamlessly over buttons, pills, and cards
+          touchIntent = 'scroll';
+          dragActive = false;
+          return;
+        }
+      } else {
+        touchIntent = 'vertical';
+        startDrag(touchStartY, true);
+      }
+    }
+    if (!dragActive || !dragFromBody) return;
+    moveDrag(t.clientY, e);
+  };
+  const onBodyTouchEnd = (e) => {
+    const endY = (e.changedTouches && e.changedTouches[0]) ? e.changedTouches[0].clientY : lastY;
+    if (!dragActive || !dragFromBody) {
+      touchOnChart = false;
+      touchOnInteractive = false;
+      touchIntent = 'none';
+      return;
+    }
+    endDrag(endY);
+  };
+  const onBodyClickCapture = (e) => {
+    if (suppressClickUntil && Date.now() < suppressClickUntil) {
+      suppressClickUntil = 0;
+      e.preventDefault();
+      e.stopPropagation();
+    }
+  };
+  // Smooth scroll-to-expand on desktop/trackpad/scroll wheel while in half state (works even over #detailChart)
+  const onBodyWheel = (e) => {
+    if (sheetState === 'half' && e.deltaY > 4) {
+      if (e.cancelable) e.preventDefault();
+      setSheetState('expanded');
+    }
+  };
+
+  const onResize = () => {
+    if (sheetState === 'half') {
+      halfH = computeHalfHeight();
+      modal.style.setProperty('--sheet-h', halfH + 'px');
+    }
+  };
+
+  head.addEventListener('pointerdown', onHeadPointerDown);
+  head.addEventListener('pointermove', onHeadPointerMove);
+  head.addEventListener('pointerup', onHeadPointerUp);
+  head.addEventListener('pointercancel', onHeadPointerCancel);
+  if (scrollBody) {
+    scrollBody.addEventListener('touchstart', onBodyTouchStart, { passive: true });
+    scrollBody.addEventListener('touchmove', onBodyTouchMove, { passive: false });
+    scrollBody.addEventListener('touchend', onBodyTouchEnd, { passive: true });
+    scrollBody.addEventListener('touchcancel', onBodyTouchEnd, { passive: true });
+    scrollBody.addEventListener('click', onBodyClickCapture, true);
+    scrollBody.addEventListener('wheel', onBodyWheel, { passive: false });
+  }
+  window.addEventListener('resize', onResize, { passive: true });
+
+  return () => {
+    if (closingTimer) { clearTimeout(closingTimer); closingTimer = 0; }
+    modal.classList.remove('is-sheet-closing', 'is-sheet-dragging');
+    head.removeEventListener('pointerdown', onHeadPointerDown);
+    head.removeEventListener('pointermove', onHeadPointerMove);
+    head.removeEventListener('pointerup', onHeadPointerUp);
+    head.removeEventListener('pointercancel', onHeadPointerCancel);
+    if (scrollBody) {
+      scrollBody.removeEventListener('touchstart', onBodyTouchStart);
+      scrollBody.removeEventListener('touchmove', onBodyTouchMove);
+      scrollBody.removeEventListener('touchend', onBodyTouchEnd);
+      scrollBody.removeEventListener('touchcancel', onBodyTouchEnd);
+      scrollBody.removeEventListener('click', onBodyClickCapture, true);
+      scrollBody.removeEventListener('wheel', onBodyWheel);
+    }
+    window.removeEventListener('resize', onResize);
+  };
+}
+
 function detail(id) {
   const a = asset(id);
   if (!a || !a.id) return;
@@ -1111,51 +1502,20 @@ function detail(id) {
         isComputed: false,
       };
     }
-    const aid = String(item.id || '').toLowerCase();
+    const formula = getAssetBubbleFormula(item);
+    if (!formula) return null;
     const usdRate = Number(asset('usd').price) > 0 ? Number(asset('usd').price) : (Number(asset('usdt').price) || 0);
-    const xauPrice = Number(asset('xau').price) || Number(asset('tb_xau_usd').price) || 0;
-    const silverPrice = Number(asset('silver').price) || Number(asset('tb_silver').price) || Number(asset('tb_xag_usd').price) || 0;
+    const metalPrice = formula.metal === 'silver'
+      ? (Number(asset('silver').price) || Number(asset('tb_silver').price) || Number(asset('tb_xag_usd').price) || 0)
+      : (Number(asset('xau').price) || Number(asset('tb_xau_usd').price) || 0);
     const TROY_OZ_G = 31.1034768;
-    const MESGHAL_G = 4.6083;
-    let intrinsic = 0;
-    let label = 'حباب';
-    if (usdRate > 0 && xauPrice > 0) {
-      const gram24 = (xauPrice * usdRate) / TROY_OZ_G;
-      if (aid === 'gold18' || aid === 'tb_gold_18k_irr' || aid === 'gold_used' || aid === 'tb_gold_used_irr') {
-        intrinsic = gram24 * 0.75;
-        label = aid.includes('used') ? 'حباب طلای دست‌دوم' : 'حباب طلای ۱۸ عیار';
-      } else if (aid === 'tb_gold_18k_740_irr') {
-        intrinsic = gram24 * 0.74;
-        label = 'حباب طلای ۱۸ عیار (۷۴۰)';
-      } else if (aid === 'gold24' || aid === 'tb_gold_24k_irr') {
-        intrinsic = gram24;
-        label = 'حباب طلای ۲۴ عیار';
-      } else if (aid === 'gram' || aid === 'mesghal' || aid === 'tb_gold_mesghal_irr' || aid === 'tb_gold_17_coin') {
-        intrinsic = gram24 * MESGHAL_G * 0.705;
-        label = aid === 'tb_gold_17_coin' ? 'حباب آبشده سکه' : 'حباب مثقال طلا';
-      } else if (aid === 'coin' || aid === 'emami' || aid === 'bahar' || aid === 'tb_coin_emami_retail_irr' || aid === 'tb_coin_bahar_retail_irr') {
-        intrinsic = gram24 * 8.133 * 0.9;
-        label = aid.includes('bahar') ? 'حباب سکه بهار آزادی' : 'حباب سکه';
-      } else if (aid === 'half' || aid === 'halfcoin' || aid === 'tb_coin_half_retail_irr') {
-        intrinsic = gram24 * 4.0665 * 0.9;
-        label = 'حباب نیم‌سکه';
-      } else if (aid === 'quarter' || aid === 'quartercoin' || aid === 'tb_coin_quarter_retail_irr') {
-        intrinsic = gram24 * 2.03325 * 0.9;
-        label = 'حباب ربع‌سکه';
-      } else if (aid === 'grami' || aid === 'gramcoin' || aid === 'tb_coin_grami_retail_irr') {
-        intrinsic = gram24 * 1.01 * 0.916;
-        label = 'حباب سکه گرمی';
-      }
-    }
-    if (!intrinsic && usdRate > 0 && silverPrice > 0 && (aid === 'silver999' || aid === 'tb_silver_999_irr')) {
-      intrinsic = ((silverPrice * usdRate) / TROY_OZ_G) * 0.999;
-      label = 'حباب نقره ۹۹۹';
-    }
+    if (!(usdRate > 0 && metalPrice > 0)) return null;
+    const intrinsic = ((metalPrice * usdRate) / TROY_OZ_G) * formula.factor;
     if (!(intrinsic > 0) || !Number.isFinite(intrinsic)) return null;
     const val = price - intrinsic;
     const pct = (val / intrinsic) * 100;
     if (!Number.isFinite(pct) || Math.abs(pct) > 200) return null;
-    return { label, value: val, intrinsic, isComputed: true };
+    return { label: formula.label, value: val, intrinsic, isComputed: true };
   };
 
   const t = assetTitles(a);
@@ -1196,23 +1556,77 @@ function detail(id) {
   const openLabelInit = Number(a.dayOpen) > 0 ? 'قیمت شروع روز' : (Number(a.prevClose) > 0 ? 'پایان روز قبل' : 'قیمت شروع بازه');
   const initDiffAmt = (openValInit > 0 && a.price > 0) ? (a.price - openValInit) : NaN;
   const initDiffSign = Number.isFinite(initDiffAmt) ? (initDiffAmt >= 0 ? '+' : '-') + formatPlainPrice(a, Math.abs(initDiffAmt)) : '';
-  const initPctStr = Number.isFinite(a.change) ? `${isUpInit ? '▲' : '▼'} ${fmtPctSign(a.change)}` : '—';
+  const initPctStr = Number.isFinite(a.change) ? fmtPctSign(a.change) : '—';
+  const symText = String(a.symbol || a.id).toUpperCase();
+  const srcTextRaw = a.source ? formatApiSourceName(a.source) : '';
+  const tvSubtitle = srcTextRaw && srcTextRaw !== 'نامشخص' ? `${symText} • ${srcTextRaw}` : symText;
+  const dotClass = staleInit ? 'is-stale' : 'is-live';
+  const showRangeRowInit = defaultRange !== '1D';
 
+  let cleanupDetailSheet = null;
+  let cleanupAlertSlider = null;
   openModal(modalTitle, `
     <div class="detail-scroll-body">
-      <div class="detail-hero detail-v2">
-        <div class="detail-hero-top">
+      <div class="detail-hero detail-v2 detail-tv">
+        <div class="detail-tv-head">
           <div class="detail-hero-icon">${assetIcon(a,{loading:'eager'})}</div>
-          <div class="detail-hero-price-block">
-            <div class="detail-hero-price" data-detail-live>${quote(a)}</div>
-            <div id="detailStackedChange" class="detail-stacked-change ${isUpInit ? 'up' : 'down'}">
-              <strong id="detailChgAmount" dir="ltr">${initDiffSign || '—'}</strong>
-              <small id="detailChgPct" dir="ltr">${initPctStr}</small>
+          <div class="detail-tv-identity">
+            <div class="detail-tv-title">${escapeHtml(modalTitle)}</div>
+            <div class="detail-tv-sub" dir="ltr">
+              <span>${escapeHtml(tvSubtitle)}</span>
+              <span class="detail-tv-dot ${dotClass}" aria-hidden="true"></span>
+            </div>
+          </div>
+          <button class="detail-tv-star ${state.featured.includes(id) ? 'detail-watch-active' : ''}" type="button" id="detailWatch" aria-pressed="${state.featured.includes(id)}"></button>
+        </div>
+
+        <div class="detail-tv-price-wrap">
+          <div class="detail-hero-price" data-detail-live>${quote(a)}</div>
+          <div id="detailTodayChange" class="detail-change-line ${isUpInit ? 'up' : 'down'}">
+            <b id="detailTodayAmt" dir="ltr">${initDiffSign || '—'}</b>
+            <b id="detailTodayPct" dir="ltr">${initPctStr}</b>
+            <span class="detail-chg-period">امروز</span>
+          </div>
+          <div id="detailStackedChange" class="detail-change-line is-range ${isUpInit ? 'up' : 'down'}"${showRangeRowInit ? '' : ' hidden'}>
+            <b id="detailChgAmount" dir="ltr">—</b>
+            <b id="detailChgPct" dir="ltr">—</b>
+            <span id="detailChgPeriod" class="detail-chg-period">${escapeHtml(RANGE_LABEL[defaultRange] || '۱ هفته اخیر')}</span>
+          </div>
+        </div>
+
+        <div class="detail-chart-stage" id="detailChartStage">
+          <div class="detail-chart" id="detailChart"></div>
+          <div class="chart-alert-overlay" id="detailAlertOverlay" hidden>
+            <div class="chart-alert-draft-line" id="detailAlertDraftLine">
+              <div class="chart-alert-draft-center">
+                <button type="button" class="chart-alert-draft-price" id="detailAlertPriceBtn" aria-label="ویرایش عدد هشدار">
+                  <span id="detailAlertPriceText" dir="ltr">—</span>
+                  <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>
+                </button>
+                <input id="detailAlertPriceInput" class="chart-alert-draft-input" type="text" inputmode="decimal" autocomplete="off" hidden aria-label="قیمت هدف هشدار">
+                <button type="button" class="chart-alert-draft-handle" id="detailAlertDragHandle" aria-label="کشیدن خط هشدار">
+                  <svg width="16" height="12" viewBox="0 0 16 12" fill="currentColor" aria-hidden="true"><circle cx="3" cy="3" r="1.4"/><circle cx="8" cy="3" r="1.4"/><circle cx="13" cy="3" r="1.4"/><circle cx="3" cy="9" r="1.4"/><circle cx="8" cy="9" r="1.4"/><circle cx="13" cy="9" r="1.4"/></svg>
+                </button>
+              </div>
+              <button type="button" class="chart-alert-draft-confirm" id="detailAlertConfirmBtn" aria-label="ثبت هشدار قیمت" title="ثبت هشدار قیمت">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>
+              </button>
             </div>
           </div>
         </div>
 
-        <div class="detail-chart" id="detailChart"></div>
+        <div class="detail-chart-toolbar" id="detailChartToolbar">
+          <div class="detail-toolbar-btns" id="detailToolbarBtns">
+            <button type="button" class="detail-tool-pill" id="detailAlert" aria-label="ثبت هشدار قیمت" title="ثبت هشدار قیمت">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="13" r="8"/><path d="M5 3 2 6"/><path d="m22 6-3-3"/><path d="M12 9v4l2 2"/><path d="M19 14v6"/><path d="M16 17h6"/></svg>
+            </button>
+            <button type="button" class="detail-tool-pill is-soon" id="detailCandleToggle" aria-label="نمای کندل‌استیک (به‌زودی)" aria-disabled="true" title="نمای کندل‌استیک (به‌زودی)">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="8" y1="3" x2="8" y2="21"/><rect x="5.5" y="7" width="5" height="9" rx="1"/><line x1="16" y1="4" x2="16" y2="20"/><rect x="13.5" y="9" width="5" height="7" rx="1" fill="currentColor" opacity="0.28"/></svg>
+            </button>
+          </div>
+          <div class="detail-alert-hint" id="detailAlertHint" hidden>برای انصراف خارج از خط هشدار بزنید</div>
+        </div>
+
         <div class="detail-chart-caption" dir="ltr"><span id="detailRangeStart">—</span><span>—</span><span>—</span><span>—</span></div>
 
         <div class="detail-segmented-ranges" id="detailRanges" dir="rtl" role="tablist" aria-label="بازه زمانی نمودار">
@@ -1226,25 +1640,31 @@ function detail(id) {
           <button type="button" dir="rtl" data-detail-range="ALL">همه</button>
         </div>
 
-        <div class="detail-lohi-bar" dir="ltr">
-          <div class="detail-lohi-end">
-            <small>کمترین قیمت</small>
-            <b id="detailLowPrice">${Number(a.dayLow) > 0 ? escapeHtml(formatPlainPrice(a, a.dayLow)) : '—'}</b>
-          </div>
-          <div class="detail-lohi-mid">
-            <div class="detail-lohi-track">
-              <span class="detail-lohi-dot" id="detailLoHiDot" style="left:50%"></span>
-            </div>
-            <small id="detailLoHiLabel">بازه امروز</small>
-          </div>
-          <div class="detail-lohi-end is-high">
-            <small>بیشترین قیمت</small>
-            <b id="detailHighPrice">${Number(a.dayHigh) > 0 ? escapeHtml(formatPlainPrice(a, a.dayHigh)) : '—'}</b>
-          </div>
+        <div class="detail-tv-actions">
+          <button class="btn detail-buy-btn" type="button" id="detailBuy"><span>خرید</span></button>
+          <button class="btn detail-icon-btn" type="button" id="detailShare" aria-label="اشتراک‌گذاری نمودار" title="اشتراک‌گذاری نمودار"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/></svg></button>
+          <button class="btn detail-icon-btn" type="button" id="detailCalc" aria-label="محاسبه در ماشین حساب" title="محاسبه در ماشین حساب"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="2" width="16" height="20" rx="2"/><line x1="8" y1="6" x2="16" y2="6"/><line x1="8" y1="10" x2="8.01" y2="10"/><line x1="12" y1="10" x2="12.01" y2="10"/><line x1="16" y1="10" x2="16.01" y2="10"/><line x1="8" y1="14" x2="8.01" y2="14"/><line x1="12" y1="14" x2="12.01" y2="14"/><line x1="16" y1="14" x2="16.01" y2="14"/><line x1="8" y1="18" x2="12" y2="18"/><line x1="16" y1="18" x2="16.01" y2="18"/></svg></button>
         </div>
-
-        <div class="table-note" id="detailNote">در حال بارگذاری نمودار…</div>
       </div>
+
+      <div class="detail-lohi-bar" dir="ltr">
+        <div class="detail-lohi-end">
+          <small>کمترین قیمت</small>
+          <b id="detailLowPrice">${Number(a.dayLow) > 0 ? escapeHtml(formatPlainPrice(a, a.dayLow)) : '—'}</b>
+        </div>
+        <div class="detail-lohi-mid">
+          <div class="detail-lohi-track">
+            <span class="detail-lohi-dot" id="detailLoHiDot" style="left:50%"></span>
+          </div>
+          <small id="detailLoHiLabel">بازه امروز</small>
+        </div>
+        <div class="detail-lohi-end is-high">
+          <small>بیشترین قیمت</small>
+          <b id="detailHighPrice">${Number(a.dayHigh) > 0 ? escapeHtml(formatPlainPrice(a, a.dayHigh)) : '—'}</b>
+        </div>
+      </div>
+
+      <div class="table-note" id="detailNote">در حال بارگذاری نمودار…</div>
 
       ${bubbleObj ? `
         <div class="detail-bubble-card ${bubbleVal >= 0 ? 'is-pos' : 'is-neg'}">
@@ -1288,54 +1708,90 @@ function detail(id) {
               </div>
             </div>
           ` : ''}
+          <button type="button" class="detail-bubble-overlay-btn" id="detailBubbleOverlayToggle" aria-pressed="false">
+            <span class="detail-bubble-overlay-lead">
+              <span class="bubble-dash-swatch" aria-hidden="true"></span>
+              <span>نمایش قیمت جهانی روی نمودار</span>
+            </span>
+            <span class="detail-bubble-overlay-switch" aria-hidden="true"></span>
+          </button>
         </div>
       ` : ''}
 
-      <div class="asset-detail-grid detail-v2-grid">
-        <div class="detail-metric">
-          <small id="detailOpenLabel">${openLabelInit}</small>
-          <b id="detailOpenPrice">${openValInit > 0 ? quote(a, openValInit) : '—'}</b>
-        </div>
-        <div class="detail-metric">
-          <small id="detailCloseLabel">قیمت پایان / فعلی</small>
-          <b id="detailClosePrice" data-detail-live>${quote(a)}</b>
-        </div>
-        <div class="detail-metric">
-          <small>${escapeHtml(altLabel || 'نرخ برابری')}</small>
-          <b style="color:var(--primary)">${altVal || '—'}</b>
-        </div>
-        <div class="detail-metric">
-          <small>دسته‌بندی</small>
-          <b>${escapeHtml(catName(a.cat))}</b>
-        </div>
-        <div class="detail-metric">
-          <small>واحد قیمت</small>
-          <b>${escapeHtml(specUnitText)}</b>
-        </div>
-        <div class="detail-metric">
-          <small>نماد</small>
-          <b dir="ltr">${escapeHtml(String(a.symbol || a.id).toUpperCase())}</b>
+      <div class="detail-tv-overview-card" role="region" aria-label="اطلاعات کلیدی">
+        <div class="tv-ov-title">اطلاعات کلیدی</div>
+        <div class="tv-ov-rows">
+          <div class="tv-ov-row">
+            <span class="tv-ov-label" id="detailCloseLabel">قیمت فعلی</span>
+            <b class="tv-ov-val" id="detailClosePrice" data-detail-live>${quote(a)}</b>
+          </div>
+          <div class="tv-ov-row">
+            <span class="tv-ov-label" id="detailOpenLabel">${openLabelInit}</span>
+            <b class="tv-ov-val" id="detailOpenPrice">${openValInit > 0 ? quote(a, openValInit) : '—'}</b>
+          </div>
+          <div class="tv-ov-row">
+            <span class="tv-ov-label">پایان روز قبل</span>
+            <b class="tv-ov-val" id="detailPrevClose">${Number(a.prevClose) > 0 ? quote(a, a.prevClose) : '—'}</b>
+          </div>
+          <div class="tv-ov-row">
+            <span class="tv-ov-label">بازه امروز</span>
+            <b class="tv-ov-val" id="detailDayRangeText" dir="ltr">${(Number(a.dayLow) > 0 && Number(a.dayHigh) > 0) ? escapeHtml(`${formatPlainPrice(a, a.dayLow)} — ${formatPlainPrice(a, a.dayHigh)}`) : '—'}</b>
+          </div>
+          <div class="tv-ov-row">
+            <span class="tv-ov-label" id="detailOvRangeLbl">بازه نمودار</span>
+            <b class="tv-ov-val" id="detailSelRangeText" dir="ltr">—</b>
+          </div>
+          <div class="tv-ov-row">
+            <span class="tv-ov-label" id="detailOvChgLbl">تغییر بازه</span>
+            <b class="tv-ov-val" id="detailOverviewChg" dir="ltr">—</b>
+          </div>
+          <div class="tv-ov-row">
+            <span class="tv-ov-label">میانگین بازه</span>
+            <b class="tv-ov-val" id="detailAvgPrice">—</b>
+          </div>
+          <div class="tv-ov-row">
+            <span class="tv-ov-label">دامنه نوسان بازه</span>
+            <b class="tv-ov-val" id="detailRangeVolPct" dir="ltr">—</b>
+          </div>
+          <div class="tv-ov-row">
+            <span class="tv-ov-label">${escapeHtml(altLabel || 'نرخ برابری')}</span>
+            <b class="tv-ov-val is-accent">${altVal || '—'}</b>
+          </div>
+          <div class="tv-ov-row">
+            <span class="tv-ov-label">واحد قیمت</span>
+            <b class="tv-ov-val">${escapeHtml(specUnitText)}</b>
+          </div>
+          <div class="tv-ov-row">
+            <span class="tv-ov-label">دسته‌بندی</span>
+            <b class="tv-ov-val">${escapeHtml(catName(a.cat))}</b>
+          </div>
+          <div class="tv-ov-row">
+            <span class="tv-ov-label">نماد</span>
+            <b class="tv-ov-val" dir="ltr">${escapeHtml(symText)}</b>
+          </div>
+          <div class="tv-ov-row">
+            <span class="tv-ov-label">تعداد نقاط ثبت‌شده</span>
+            <b class="tv-ov-val" id="detailPointsCount">—</b>
+          </div>
         </div>
       </div>
 
-      <div class="detail-source-meta" id="detailSourceMeta">
-        <div class="detail-meta-item"><small>منبع قیمت</small><b>—</b></div>
-        <div class="detail-meta-item"><small>آخرین داده واقعی</small><b>—</b></div>
-        <div class="detail-meta-item"><small>دقت نمونه‌برداری</small><b>—</b></div>
-        <div class="detail-meta-item"><small>وضعیت داده</small><b>—</b></div>
+      <div class="detail-tv-overview-card detail-tv-source-card">
+        <div class="tv-ov-title">منبع و وضعیت داده</div>
+        <div class="detail-source-meta" id="detailSourceMeta">
+          <div class="detail-meta-item"><small>منبع قیمت</small><b>—</b></div>
+          <div class="detail-meta-item"><small>آخرین داده واقعی</small><b>—</b></div>
+          <div class="detail-meta-item"><small>دقت نمونه‌برداری</small><b>—</b></div>
+          <div class="detail-meta-item"><small>وضعیت داده</small><b>—</b></div>
+        </div>
       </div>
     </div>
-
-    <div class="page-actions detail-actions">
-      <button class="btn btn-lime detail-buy-btn" type="button" id="detailBuy"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg><span>خرید</span></button>
-      <button class="btn btn-soft detail-icon-btn" type="button" id="detailShare" aria-label="اشتراک‌گذاری نمودار" title="اشتراک‌گذاری نمودار"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/></svg></button>
-      <button class="btn btn-soft detail-icon-btn" type="button" id="detailCalc" aria-label="محاسبه در ماشین حساب" title="محاسبه در ماشین حساب"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="2" width="16" height="20" rx="2"/><line x1="8" y1="6" x2="16" y2="6"/><line x1="8" y1="10" x2="8.01" y2="10"/><line x1="12" y1="10" x2="12.01" y2="10"/><line x1="16" y1="10" x2="16.01" y2="10"/><line x1="8" y1="14" x2="8.01" y2="14"/><line x1="12" y1="14" x2="12.01" y2="14"/><line x1="16" y1="14" x2="16.01" y2="14"/><line x1="8" y1="18" x2="12" y2="18"/><line x1="16" y1="18" x2="16.01" y2="18"/></svg></button>
-      <button class="btn btn-soft detail-icon-btn" type="button" id="detailAlert" aria-label="ثبت هشدار قیمت" title="ثبت هشدار قیمت"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg></button>
-      <button class="btn btn-soft detail-icon-btn ${state.featured.includes(id) ? 'detail-watch-active' : ''}" type="button" id="detailWatch" aria-pressed="${state.featured.includes(id)}"></button>
-    </div>
-  `, () => {
+  `, (closeOpts) => {
+    if (typeof cleanupAlertSlider === 'function') { try { cleanupAlertSlider(); } catch {} }
+    if (typeof cleanupDetailSheet === 'function') { try { cleanupDetailSheet(); } catch {} }
+    if (typeof resetDetailBubbleOverlay === 'function') resetDetailBubbleOverlay();
     restoreDefaultSeo();
-    if (detailPriorUrl !== null && location.pathname.startsWith('/price/')) {
+    if (!closeOpts?.fromPopstate && detailPriorUrl !== null && location.pathname.startsWith('/price/')) {
       const restore = detailPriorUrl || '/';
       detailPriorUrl = null;
       try { history.replaceState({ darayiGuard: true }, '', restore); } catch {}
@@ -1343,8 +1799,320 @@ function detail(id) {
       detailPriorUrl = null;
     }
   });
+  if (typeof resetDetailBubbleOverlay === 'function') resetDetailBubbleOverlay();
+  if (bubbleObj && bubbleObj.intrinsic > 0 && typeof activeDetailBubbleIntrinsic !== 'undefined') {
+    activeDetailBubbleIntrinsic = Number(bubbleObj.intrinsic) || 0;
+  }
   activeDetailId = id;
   updateDetailWatchBtn(id);
+  cleanupDetailSheet = setupDetailSheetBehavior();
+
+  // Interactive TradingView-style on-chart price alert slider
+  cleanupAlertSlider = (() => {
+    const modal = document.querySelector('#modalBackdrop .modal');
+    const stage = $('#detailChartStage');
+    const overlay = $('#detailAlertOverlay');
+    const lineEl = $('#detailAlertDraftLine');
+    const priceBtn = $('#detailAlertPriceBtn');
+    const priceText = $('#detailAlertPriceText');
+    const priceInput = $('#detailAlertPriceInput');
+    const handle = $('#detailAlertDragHandle');
+    const confirmBtn = $('#detailAlertConfirmBtn');
+    const toolbarBtns = $('#detailToolbarBtns');
+    const hintEl = $('#detailAlertHint');
+    const alertBtn = $('#detailAlert');
+    if (!modal || !stage || !overlay || !lineEl || !priceBtn || !priceText || !priceInput || !handle || !confirmBtn || !alertBtn) {
+      return () => {};
+    }
+
+    let drafting = false;
+    let draftPrice = 0; // stored in asset native currency (IRT for domestic, USDT for crypto)
+    let draggingLine = false;
+    let editingInput = false;
+
+    const getUnitMult = () => (a.currency === 'IRT' && typeof rialOn === 'function' && rialOn() ? 10 : 1);
+    const getScale = () => {
+      if (typeof activeDetailChartScale !== 'undefined' && activeDetailChartScale && activeDetailChartScale.assetId === id) {
+        return activeDetailChartScale;
+      }
+      const p = Number(a.price) > 0 ? Number(a.price) : 100;
+      return { assetId: id, currency: a.currency || 'IRT', min: p * 0.96, max: p * 1.04, span: p * 0.08, currentPrice: p };
+    };
+    const formatDraftPrice = (nativeVal) => {
+      const displayVal = Number(nativeVal) * getUnitMult();
+      if (!(displayVal > 0)) return '—';
+      const dec = displayVal >= 1000 ? 0 : (displayVal >= 1 ? (countDecimals(displayVal) > 0 ? Math.min(4, countDecimals(displayVal)) : 2) : Math.min(6, Math.max(2, countDecimals(displayVal))));
+      return formatEnPrice(displayVal, dec);
+    };
+    const priceToTopPct = (nativeVal) => {
+      const sc = getScale();
+      const gy = 168 - ((nativeVal - sc.min) / (sc.span || 1)) * 140;
+      const clampedGy = Math.max(12, Math.min(168, gy));
+      return (clampedGy / 180) * 100;
+    };
+    const clientYToPrice = (clientY) => {
+      const rect = stage.getBoundingClientRect();
+      const h = rect.height || 220;
+      const py = Math.max(10, Math.min(h - 10, clientY - rect.top));
+      const gy = (py / h) * 180;
+      const sc = getScale();
+      const raw = sc.min + ((168 - gy) / 140) * sc.span;
+      return Math.max(sc.min * 0.5, raw);
+    };
+    const syncDraftUI = () => {
+      lineEl.style.top = priceToTopPct(draftPrice).toFixed(2) + '%';
+      priceText.textContent = formatDraftPrice(draftPrice);
+    };
+    const stopInputEdit = (commit = true) => {
+      if (!editingInput) return;
+      editingInput = false;
+      if (commit) {
+        const parsed = parseValue(priceInput.value);
+        if (parsed > 0) {
+          draftPrice = parsed / getUnitMult();
+        }
+      }
+      priceInput.hidden = true;
+      priceBtn.hidden = false;
+      syncDraftUI();
+    };
+    const closeDraft = () => {
+      if (!drafting) return;
+      stopInputEdit(false);
+      drafting = false;
+      draggingLine = false;
+      overlay.hidden = true;
+      modal.classList.remove('is-alert-drafting');
+      if (toolbarBtns) toolbarBtns.hidden = false;
+      if (hintEl) hintEl.hidden = true;
+    };
+    const openDraft = () => {
+      if (!state.user || !state.user.remote) {
+        toast('برای تنظیم هشدار ابتدا باید وارد حساب کاربری شوید.');
+        authModal('login');
+        return;
+      }
+      const sc = getScale();
+      draftPrice = sc.currentPrice > 0 ? sc.currentPrice : (sc.min + sc.span * 0.5);
+      // Place slightly inside visible range so the handle & price pill sit cleanly on-screen
+      if (Math.abs(priceToTopPct(draftPrice) - 50) > 36) {
+        draftPrice = sc.min + sc.span * 0.5;
+      }
+      drafting = true;
+      editingInput = false;
+      priceInput.hidden = true;
+      priceBtn.hidden = false;
+      overlay.hidden = false;
+      modal.classList.add('is-alert-drafting');
+      if (toolbarBtns) toolbarBtns.hidden = true;
+      if (hintEl) hintEl.hidden = false;
+      syncDraftUI();
+    };
+    const saveDraftAlert = () => {
+      if (editingInput) stopInputEdit(true);
+      if (!(draftPrice > 0)) {
+        toast('قیمت هدف معتبر نیست.');
+        return;
+      }
+      const curNow = Number(a.price) > 0 ? Number(a.price) : getScale().currentPrice;
+      const direction = draftPrice < curNow ? 'below' : 'above';
+      const data = {
+        id: uid(),
+        assetId: id,
+        direction,
+        price: draftPrice,
+        currency: a.currency || 'IRT',
+        triggeredAt: null
+      };
+      if (!Array.isArray(state.alerts)) state.alerts = [];
+      state.alerts.push(data);
+      if (!state.featured.includes(id)) {
+        state.featured.push(id);
+        state.featuredCustomized = true;
+      }
+      state.watch = state.featured.slice();
+      closeDraft();
+      evaluateAlerts();
+      persist();
+      renderAll();
+      if (typeof drawDetail === 'function') drawDetail();
+      toast('هشدار قیمت ذخیره شد');
+    };
+
+    const onHandleDown = (e) => {
+      if (!drafting) return;
+      e.preventDefault();
+      e.stopPropagation();
+      draggingLine = true;
+      handle.classList.add('is-dragging');
+      try { handle.setPointerCapture(e.pointerId); } catch {}
+    };
+    const onHandleMove = (e) => {
+      if (!draggingLine || !drafting) return;
+      e.preventDefault();
+      e.stopPropagation();
+      draftPrice = clientYToPrice(e.clientY);
+      syncDraftUI();
+    };
+    const onHandleUp = (e) => {
+      if (!draggingLine) return;
+      e.stopPropagation();
+      draggingLine = false;
+      handle.classList.remove('is-dragging');
+    };
+    const onHandleTouchStart = (e) => {
+      if (!drafting || !e.touches?.length) return;
+      e.preventDefault();
+      e.stopPropagation();
+      draggingLine = true;
+      handle.classList.add('is-dragging');
+    };
+    const onHandleTouchMove = (e) => {
+      if (!draggingLine || !drafting || !e.touches?.length) return;
+      e.preventDefault();
+      e.stopPropagation();
+      draftPrice = clientYToPrice(e.touches[0].clientY);
+      syncDraftUI();
+    };
+    const onHandleTouchEnd = () => {
+      if (!draggingLine) return;
+      draggingLine = false;
+      handle.classList.remove('is-dragging');
+    };
+
+    const onPriceClick = (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (!drafting) return;
+      editingInput = true;
+      priceBtn.hidden = true;
+      priceInput.hidden = false;
+      const mult = getUnitMult();
+      const rawVal = draftPrice * mult;
+      const cleanStr = rawVal >= 1000 ? String(Math.round(rawVal)) : String(+rawVal.toPrecision(6));
+      priceInput.value = groupedValue(cleanStr);
+      priceInput.focus();
+      try { priceInput.select(); } catch {}
+    };
+    const onInputInput = () => {
+      const old = priceInput.value, start = priceInput.selectionStart;
+      const next = groupedValue(old);
+      if (next !== old) {
+        const delta = next.length - old.length;
+        priceInput.value = next;
+        try { priceInput.setSelectionRange(Math.max(0, (start || 0) + delta), Math.max(0, (start || 0) + delta)); } catch {}
+      }
+      const parsed = parseValue(priceInput.value);
+      if (parsed > 0) {
+        draftPrice = parsed / getUnitMult();
+        lineEl.style.top = priceToTopPct(draftPrice).toFixed(2) + '%';
+      }
+    };
+    const onInputKey = (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        stopInputEdit(true);
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        stopInputEdit(false);
+      }
+    };
+    const onInputBlur = () => { stopInputEdit(true); };
+
+    const onConfirmPointerDown = (e) => {
+      if (editingInput) e.preventDefault();
+    };
+    const onConfirmClick = (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      saveDraftAlert();
+    };
+    const onOutsideClick = (e) => {
+      if (!drafting) return;
+      if (e.target.closest('#detailAlertDraftLine, #detailAlert')) return;
+      closeDraft();
+    };
+    const onEscDraft = (e) => {
+      if (!drafting || e.key !== 'Escape') return;
+      e.preventDefault();
+      e.stopPropagation();
+      closeDraft();
+    };
+
+    alertBtn.onclick = (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (drafting) closeDraft();
+      else openDraft();
+    };
+    handle.addEventListener('pointerdown', onHandleDown);
+    handle.addEventListener('pointermove', onHandleMove);
+    handle.addEventListener('pointerup', onHandleUp);
+    handle.addEventListener('pointercancel', onHandleUp);
+    handle.addEventListener('touchstart', onHandleTouchStart, { passive: false });
+    handle.addEventListener('touchmove', onHandleTouchMove, { passive: false });
+    handle.addEventListener('touchend', onHandleTouchEnd);
+    handle.addEventListener('touchcancel', onHandleTouchEnd);
+    priceBtn.addEventListener('click', onPriceClick);
+    priceInput.addEventListener('input', onInputInput);
+    priceInput.addEventListener('keydown', onInputKey);
+    priceInput.addEventListener('blur', onInputBlur);
+    confirmBtn.addEventListener('pointerdown', onConfirmPointerDown);
+    confirmBtn.addEventListener('click', onConfirmClick);
+    modal.addEventListener('click', onOutsideClick, true);
+    window.addEventListener('keydown', onEscDraft, true);
+
+    return () => {
+      modal.classList.remove('is-alert-drafting');
+      handle.removeEventListener('pointerdown', onHandleDown);
+      handle.removeEventListener('pointermove', onHandleMove);
+      handle.removeEventListener('pointerup', onHandleUp);
+      handle.removeEventListener('pointercancel', onHandleUp);
+      handle.removeEventListener('touchstart', onHandleTouchStart);
+      handle.removeEventListener('touchmove', onHandleTouchMove);
+      handle.removeEventListener('touchend', onHandleTouchEnd);
+      handle.removeEventListener('touchcancel', onHandleTouchEnd);
+      priceBtn.removeEventListener('click', onPriceClick);
+      priceInput.removeEventListener('input', onInputInput);
+      priceInput.removeEventListener('keydown', onInputKey);
+      priceInput.removeEventListener('blur', onInputBlur);
+      confirmBtn.removeEventListener('pointerdown', onConfirmPointerDown);
+      confirmBtn.removeEventListener('click', onConfirmClick);
+      modal.removeEventListener('click', onOutsideClick, true);
+      window.removeEventListener('keydown', onEscDraft, true);
+    };
+  })();
+
+  const candleBtn = $('#detailCandleToggle');
+  if (candleBtn) {
+    candleBtn.onclick = (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      toast('نمای کندل‌استیک به‌زودی فعال می‌شود');
+    };
+  }
+
+  const bubbleToggleBtn = $('#detailBubbleOverlayToggle');
+  if (bubbleToggleBtn) {
+    bubbleToggleBtn.onclick = () => {
+      detailBubbleOverlayOn = !detailBubbleOverlayOn;
+      detailBubbleOverlayAssetId = detailBubbleOverlayOn ? id : null;
+      activeDetailBubbleOverlay = null;
+      bubbleToggleBtn.classList.toggle('active', detailBubbleOverlayOn);
+      bubbleToggleBtn.setAttribute('aria-pressed', String(detailBubbleOverlayOn));
+      if (typeof refreshDetailBubbleOverlay === 'function') {
+        refreshDetailBubbleOverlay(a);
+      }
+      if (detailBubbleOverlayOn) {
+        const sb = document.querySelector('#modalBackdrop .detail-scroll-body');
+        if (sb && sb.scrollTop > 40) {
+          try { sb.scrollTo({ top: 0, behavior: 'smooth' }); } catch { sb.scrollTop = 0; }
+        }
+        toast('نمودار نقطه‌چین قیمت جهانی روی نمودار فعال شد');
+      }
+    };
+  }
 
   $('#detailBuy').onclick = () => buyForm(null, id);
   if ($('#detailShare')) $('#detailShare').onclick = () => {
@@ -1365,7 +2133,6 @@ function detail(id) {
       }
     }, 90);
   };
-  $('#detailAlert').onclick = () => alertForm(id);
   $('#detailWatch').onclick = (e) => {
     if (e) { e.preventDefault(); e.stopPropagation(); }
     toggleWatch(id);
@@ -1374,6 +2141,7 @@ function detail(id) {
     const b = e.target.closest('[data-detail-range]');
     if (!b) return;
     $$('#detailRanges button').forEach(x => x.classList.toggle('active', x === b));
+    if (typeof activeDetailBubbleOverlay !== 'undefined') activeDetailBubbleOverlay = null;
     loadChart(a, b.dataset.detailRange, false);
   });
   loadChart(a, defaultRange, true);

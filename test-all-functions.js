@@ -4718,6 +4718,7 @@ function createClientHarness({ workerEnv, storage = new Map(), network = { offli
   };
 
   // Extract actual production logic from src/index.html
+  const partClientConsts = sliceBetween('const CLIENT_ASSET_ID_RE=', 'let assets=');
   const partState = sliceBetween('const PORTFOLIO_UNIT_IDS=', 'function toast(t){');
   const partSnaps = sliceBetween('function loadSnapshotsFor(email){', 'function snapshot(){');
   const partPickerAndSync = sliceBetween('const PICKER_BATCH_SIZE=60;', 'const faDigits=v=>');
@@ -4728,6 +4729,7 @@ function createClientHarness({ workerEnv, storage = new Map(), network = { offli
 
   // Replace internal toast definition omitted by slice and expose let bindings on ctx for assertions
   const fullCode = [
+    partClientConsts,
     partState,
     partSnaps,
     partPickerAndSync,

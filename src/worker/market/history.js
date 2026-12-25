@@ -24,6 +24,7 @@ import {
   hasSufficientRangeCoverage,
   resampleHistoryPointsForRange,
   expandDailyArchiveToSubdailySlots,
+  buildLeftBoundaryBridge,
   appendCompatibleUsdtLiveTail,
   resolveArchiveHistory,
   resolveExchangeCryptoHistory,
@@ -536,7 +537,12 @@ function buildMultiTierD1ResultFromArrays({
       const expandedEarlier = filteredDaily.length
         ? expandDailyArchiveToSubdailySlots(filteredDaily, subdailyPts[0][0], '1M', { minTs, nowSec, coveredDays })
         : [];
-      const merged = [...expandedEarlier, ...subdailyPts].sort((a, b) => Number(a[0]) - Number(b[0]));
+      const bridgeSlots = (filteredDaily.length && !expandedEarlier.length)
+        ? buildLeftBoundaryBridge(filteredDaily, subdailyPts[0][0], '1M', { minTs })
+        : (filteredDaily.length && subdailyPts[0][0] - expandedEarlier[expandedEarlier.length - 1][0] > 28800
+          ? buildLeftBoundaryBridge(filteredDaily, subdailyPts[0][0], '1M', { minTs })
+          : []);
+      const merged = [...expandedEarlier, ...bridgeSlots, ...subdailyPts].sort((a, b) => Number(a[0]) - Number(b[0]));
       return { points: merged, source: 'd1_hourly' };
     }
     if (filteredDaily.length >= 2) {
@@ -556,7 +562,7 @@ function buildMultiTierD1ResultFromArrays({
   if (range === '1W') {
     const min4h = Math.floor(minTs / 14400) * 14400;
     const minH = Math.floor(minTs / 3600) * 3600;
-    const minD = Math.floor(minTs / 86400) * 86400;
+    const minD = Math.floor(minTs / 86400) * 86400 - 86400;
     const filtered4h = b4h.filter((p) => p[0] >= min4h && p[0] <= nowSec + 3600);
     const filteredHourly = hourly.filter((p) => p[0] >= minH && p[0] <= nowSec + 3600);
     const filteredDaily = daily.filter((p) => p[0] >= minD && p[0] <= nowSec + 3600);
@@ -580,8 +586,11 @@ function buildMultiTierD1ResultFromArrays({
       const expandedEarlier = filteredDaily.length
         ? expandDailyArchiveToSubdailySlots(filteredDaily, subdailyPts[0][0], '1W', { minTs, nowSec, coveredDays })
         : [];
+      const bridgeSlots = filteredDaily.length
+        ? buildLeftBoundaryBridge(filteredDaily, subdailyPts[0][0], '1W', { minTs })
+        : [];
       const src = filtered4h.length >= 2 || filteredHourly.length >= 2 ? 'd1_hourly' : 'd1_intraday';
-      const merged = [...expandedEarlier, ...subdailyPts].sort((a, b) => Number(a[0]) - Number(b[0]));
+      const merged = [...expandedEarlier, ...bridgeSlots, ...subdailyPts].sort((a, b) => Number(a[0]) - Number(b[0]));
       return { points: merged, source: src };
     }
     if (filteredDaily.length >= 2) {
@@ -600,7 +609,7 @@ function buildMultiTierD1ResultFromArrays({
 
   // 3D: ۱ ساعته
   const minH = Math.floor(minTs / 3600) * 3600;
-  const minD = Math.floor(minTs / 86400) * 86400;
+  const minD = Math.floor(minTs / 86400) * 86400 - 86400;
   const filteredHourly = hourly.filter((p) => p[0] >= minH && p[0] <= nowSec + 3600);
   const filteredDaily = daily.filter((p) => p[0] >= minD && p[0] <= nowSec + 3600);
   const filteredRaw = raw.filter((p) => p[0] >= minTs && p[0] <= nowSec + 60);
@@ -610,8 +619,19 @@ function buildMultiTierD1ResultFromArrays({
     const expandedEarlier = filteredDaily.length
       ? expandDailyArchiveToSubdailySlots(filteredDaily, subdailyPts[0][0], '3D', { minTs, nowSec, coveredDays })
       : [];
-    const merged = [...expandedEarlier, ...subdailyPts].sort((a, b) => Number(a[0]) - Number(b[0]));
+    const bridgeSlots = filteredDaily.length
+      ? buildLeftBoundaryBridge(filteredDaily, subdailyPts[0][0], '3D', { minTs })
+      : [];
+    const merged = [...expandedEarlier, ...bridgeSlots, ...subdailyPts].sort((a, b) => Number(a[0]) - Number(b[0]));
     return { points: merged, source: 'd1_hourly' };
+  }
+  if (filteredDaily.length >= 2) {
+    const expandedDaily = expandDailyArchiveToSubdailySlots(filteredDaily, 0, '3D', { minTs, nowSec });
+    const lastDailyEnd = filteredDaily[filteredDaily.length - 1][0] + 86400;
+    const rawTail = lastDailyEnd <= nowSec + 60
+      ? filteredRaw.filter((p) => p[0] >= Math.max(minTs, lastDailyEnd))
+      : [];
+    return { points: [...expandedDaily, ...rawTail], source: 'd1_daily' };
   }
   return { points: filteredRaw.length >= 2 ? filteredRaw : [...filteredHourly, ...filteredRaw], source: 'd1_intraday' };
 }
@@ -668,7 +688,7 @@ async function resolveMultiTierD1Fallback(env, assetId, minTs, nowSec, range) {
     const [b8h, hourly, daily, raw] = await Promise.all([
       queryD1_8hHistoryRaw(env, assetId, Math.floor(minTs / 28800) * 28800, 300),
       queryD1HourlyHistoryRaw(env, assetId, Math.floor(minTs / 3600) * 3600, 1500),
-      queryD1DailyHistoryRaw(env, assetId, Math.floor(minTs / 86400) * 86400, 120),
+      queryD1DailyHistoryRaw(env, assetId, Math.floor(minTs / 86400) * 86400 - 86400, 120),
       queryD1DomesticHistoryRaw(env, assetId, Math.max(minTs, nowSec - RANGES['1W']), 2500)
     ]);
     return buildMultiTierD1ResultFromArrays({ b8h, daily, hourly, raw, minTs, nowSec, range });
@@ -678,7 +698,7 @@ async function resolveMultiTierD1Fallback(env, assetId, minTs, nowSec, range) {
     const [b4h, hourly, daily, raw] = await Promise.all([
       queryD1_4hHistoryRaw(env, assetId, Math.floor(minTs / 14400) * 14400, 180),
       queryD1HourlyHistoryRaw(env, assetId, Math.floor(minTs / 3600) * 3600, 500),
-      queryD1DailyHistoryRaw(env, assetId, Math.floor(minTs / 86400) * 86400, 30),
+      queryD1DailyHistoryRaw(env, assetId, Math.floor(minTs / 86400) * 86400 - 86400, 30),
       queryD1DomesticHistoryRaw(env, assetId, minTs, 2500)
     ]);
     return buildMultiTierD1ResultFromArrays({ b4h, daily, hourly, raw, minTs, nowSec, range });
@@ -687,7 +707,7 @@ async function resolveMultiTierD1Fallback(env, assetId, minTs, nowSec, range) {
   // 3D: ۱ ساعته
   const [hourly, daily, raw] = await Promise.all([
     queryD1HourlyHistoryRaw(env, assetId, Math.floor(minTs / 3600) * 3600, 500),
-    queryD1DailyHistoryRaw(env, assetId, Math.floor(minTs / 86400) * 86400, 20),
+    queryD1DailyHistoryRaw(env, assetId, Math.floor(minTs / 86400) * 86400 - 86400, 20),
     queryD1DomesticHistoryRaw(env, assetId, minTs, 2500)
   ]);
   return buildMultiTierD1ResultFromArrays({ daily, hourly, raw, minTs, nowSec, range });

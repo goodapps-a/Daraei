@@ -317,23 +317,25 @@ body:has(.modal-backdrop.open) .bottom-nav {
   height: 24px !important;
 }
 
-/* Transparent Icons Constitutions - Uniform identical size across all currencies & assets */
+/* Transparent Icons Constitutions - Single fixed --logo-size frame across ALL asset logos */
 .asset-icon {
-  width: 30px !important;
-  height: 30px !important;
-  min-width: 30px !important;
-  max-width: 30px !important;
-  min-height: 30px !important;
-  max-height: 30px !important;
+  --logo-size: 30px;
+  width: var(--logo-size) !important;
+  height: var(--logo-size) !important;
+  min-width: var(--logo-size) !important;
+  max-width: var(--logo-size) !important;
+  min-height: var(--logo-size) !important;
+  max-height: var(--logo-size) !important;
   border-radius: 50% !important;
   display: grid !important;
   place-items: center !important;
-  font-size: 15px !important;
+  font-size: calc(var(--logo-size) * 0.36) !important;
   font-weight: 900 !important;
   flex: none !important;
   box-shadow: none !important;
   padding: 0 !important;
   overflow: hidden !important;
+  box-sizing: border-box !important;
 }
 .asset-icon:not(.asset-icon-badge) {
   background: transparent !important;
@@ -356,45 +358,54 @@ body:has(.modal-backdrop.open) .bottom-nav {
   border: none !important;
   box-shadow: none !important;
   padding: 0 !important;
-  overflow: visible !important;
+  overflow: hidden !important;
 }
 .crypto-logo-img,
-.country-flag-img {
-  width: 30px !important;
-  height: 30px !important;
-  max-width: 30px !important;
-  max-height: 30px !important;
-  min-width: 30px !important;
-  min-height: 30px !important;
+.country-flag-img,
+.asset-icon-crypto > img,
+.asset-icon-crypto > svg,
+.asset-icon-flag > img,
+.asset-icon-flag > svg {
+  width: 100% !important;
+  height: 100% !important;
+  max-width: 100% !important;
+  max-height: 100% !important;
+  min-width: 0 !important;
+  min-height: 0 !important;
   border-radius: 50% !important;
   display: block !important;
   pointer-events: none !important;
   object-fit: cover !important;
+  object-position: center !important;
   box-shadow: 0 1px 4px rgba(0, 0, 0, 0.12) !important;
 }
 .asset-metal-wrap {
-  width: 34px !important;
-  height: 34px !important;
-  max-width: 34px !important;
-  max-height: 34px !important;
+  width: 100% !important;
+  height: 100% !important;
+  max-width: 100% !important;
+  max-height: 100% !important;
+  min-width: 0 !important;
+  min-height: 0 !important;
   display: grid !important;
   place-items: center !important;
-  filter: drop-shadow(0 2px 4px rgba(0, 0, 0, 0.12));
+  filter: drop-shadow(0 1px 3px rgba(0, 0, 0, 0.12));
 }
 .asset-metal-wrap svg {
-  width: 34px !important;
-  height: 34px !important;
-  max-width: 34px !important;
-  max-height: 34px !important;
+  width: 100% !important;
+  height: 100% !important;
+  max-width: 100% !important;
+  max-height: 100% !important;
+  min-width: 0 !important;
+  min-height: 0 !important;
   display: block !important;
 }
 .asset-icon-badge {
-  width: 30px !important;
-  height: 30px !important;
-  min-width: 30px !important;
-  max-width: 30px !important;
-  min-height: 30px !important;
-  max-height: 30px !important;
+  width: var(--logo-size) !important;
+  height: var(--logo-size) !important;
+  min-width: var(--logo-size) !important;
+  max-width: var(--logo-size) !important;
+  min-height: var(--logo-size) !important;
+  max-height: var(--logo-size) !important;
   border-radius: 50% !important;
   display: grid !important;
   place-items: center !important;
@@ -599,36 +610,18 @@ body:has(.modal-backdrop.open) .bottom-nav {
   padding: 0 !important;
 }
 .conv-btn-icon .asset-icon {
-  width: 36px !important;
-  height: 36px !important;
-  min-width: 36px !important;
-  max-width: 36px !important;
-  min-height: 36px !important;
-  max-height: 36px !important;
+  --logo-size: 36px;
   margin: 0 !important;
   padding: 0 !important;
-  font-size: 14px !important;
   line-height: 1 !important;
-  border-radius: 50% !important;
-  display: grid !important;
-  place-items: center !important;
-  overflow: hidden !important;
 }
 .conv-btn-icon .crypto-logo-img,
 .conv-btn-icon .country-flag-img,
 .conv-btn-icon .asset-metal-wrap,
 .conv-btn-icon img,
 .conv-btn-icon svg {
-  width: 36px !important;
-  height: 36px !important;
-  min-width: 36px !important;
-  max-width: 36px !important;
-  min-height: 36px !important;
-  max-height: 36px !important;
-  object-fit: cover !important;
   filter: none !important;
   box-shadow: none !important;
-  display: block !important;
 }
 .conv-chevron {
   display: block !important;

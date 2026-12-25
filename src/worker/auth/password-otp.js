@@ -19,6 +19,7 @@ import { ensureAdminRolesTable, ensureLegacyOtpSchema } from '../db/migrations.j
 import { rateLimit, authRateLimits } from '../db/rate-limit.js';
 import { mailCode, mailFailed } from '../services/mail.js';
 import { getAdminSettingsObj, invalidateAdminStatsCache } from '../services/settings.js';
+import { enforceRegistrationGuard, getRegistrationPolicy, resolveRegistrationSession } from './registration-policy.js';
 import {
   getAuthSecret,
   hmacSign,
@@ -120,9 +121,10 @@ export async function checkEmail(req, env) {
   });
 }
 
-export async function registerStart(req, env) {
+export async function registerStart(req, env, url) {
   getAuthSecret(env);
   if (!env.DB) throw new HttpError(503, 'دیتابیس در دسترس نیست.');
+  const reqUrl = url || new URL(req.url);
   const b = await readJson(req);
   const email = cleanEmail(b.email);
   const name = String(b.name || '').trim();
@@ -135,10 +137,31 @@ export async function registerStart(req, env) {
   if (st && st.allowNewRegistrations === false && !secAdmins.byEmail.has(email)) {
     throw new HttpError(403, 'ثبت‌نام کاربران جدید موقتاً توسط مدیر غیرفعال شده است.');
   }
-  await authRateLimits(req, env, email, 'reg', 3);
-  await rateLimit(env, `otp_hour:${email}`, 5, 3600, true);
-  const hourKey = new Date().toISOString().slice(0, 13);
-  await rateLimit(env, `otp_reg_global_hour:${hourKey}`, 20, 3600, true);
+  const policy = getRegistrationPolicy(env);
+  const regSession = await resolveRegistrationSession(req, env, reqUrl, policy);
+  const attachSessionCookie = (res) => {
+    if (regSession.setCookieHeader) {
+      res.headers.append('set-cookie', regSession.setCookieHeader);
+    }
+    return res;
+  };
+  try {
+    await enforceRegistrationGuard({
+      req,
+      env,
+      url: reqUrl,
+      email,
+      turnstileToken: b.turnstileToken,
+      session: regSession
+    });
+  } catch (e) {
+    if (e instanceof HttpError) {
+      return attachSessionCookie(
+        json({ error: e.message, ...(e.extra && typeof e.extra === 'object' ? e.extra : {}) }, e.status)
+      );
+    }
+    throw e;
+  }
   const ex = await env.DB.prepare('SELECT id, password_hash, google_sub FROM users WHERE email=?').bind(email).first();
   if (!ex || (!ex.password_hash && !ex.google_sub)) {
     try {
@@ -151,10 +174,13 @@ export async function registerStart(req, env) {
         'register'
       );
     } catch (e) {
-      throw mailFailed(e);
+      const me = mailFailed(e);
+      return attachSessionCookie(
+        json({ error: me.message, ...(me.extra && typeof me.extra === 'object' ? me.extra : {}) }, me.status)
+      );
     }
   }
-  return json({ ok: true });
+  return attachSessionCookie(json({ ok: true }));
 }
 
 export async function registerVerify(req, env, url) {
@@ -366,8 +392,8 @@ export async function resetStart(req, env) {
   if (!env.DB) throw new HttpError(503, 'دیتابیس در دسترس نیست.');
   const email = cleanEmail((await readJson(req)).email);
   if (!isEmail(email)) throw new HttpError(400, 'ایمیل معتبر نیست.');
-  await authRateLimits(req, env, email, 'rst', 3);
-  await rateLimit(env, `otp_hour:${email}`, 5, 3600, true);
+  await authRateLimits(req, env, email, 'rst', 3, { strict: true });
+  await rateLimit(env, `otp_reset_hour:${email}`, 5, 3600, true, { strict: true });
   const u = await env.DB.prepare('SELECT id FROM users WHERE email=?').bind(email).first();
   if (!u || (await isUserSuspended(env, u.id, email, true))) {
     return json({ ok: true });

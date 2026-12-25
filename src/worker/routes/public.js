@@ -57,11 +57,15 @@ export async function handlePublicRoute(req, env, url, ctx, { corsOrig, corsHead
 
   if (p === '/api/auth/config' && m === 'GET') {
     const primaryAdm = await getResolvedPrimaryAdminEmail(env);
+    const turnstileSiteKey = typeof env.TURNSTILE_SITE_KEY === 'string' && env.TURNSTILE_SITE_KEY.trim()
+      ? env.TURNSTILE_SITE_KEY.trim()
+      : null;
     return json(
       {
         ok: true,
         google: !!(env.GOOGLE_CLIENT_ID && env.GOOGLE_CLIENT_SECRET),
-        canClaimPrimaryAdmin: Boolean(!primaryAdm && getAdminSecret(env))
+        canClaimPrimaryAdmin: Boolean(!primaryAdm && getAdminSecret(env)),
+        turnstileSiteKey
       },
       200,
       corsHeaders

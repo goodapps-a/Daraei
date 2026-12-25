@@ -13,7 +13,7 @@ function hasClientRangeCoverage(pts, range, skipCoverage = false) {
   return span >= minSpan;
 }
 function validateDomesticArchivePoints(deduped, range, now, span, refPrice, extraSkewSec = 0) {
-  const domesticBucketLead = range === '3D' ? 3600 : (range === '1W' ? 14400 : (range === '1M' ? 28800 : 0));
+  const domesticBucketLead = (range === '3D' || range === '1W' || range === '1M') ? 86400 : 0;
   const cacheSkewGrace = (range === '1H' || range === '1D') ? (120 + (Number(extraSkewSec) > 0 ? Number(extraSkewSec) : 0)) : domesticBucketLead;
   const minTs = now - span - cacheSkewGrace;
   const maxTs = now + (range === '1H' || range === '1D' ? 60 : 3600);
@@ -259,6 +259,100 @@ function formatPlainPrice(a, val) {
   const dec = v >= 1000 ? 0 : (v >= 1 ? 2 : 4);
   return typeof formatEnPrice === 'function' ? formatEnPrice(v, dec) : v.toLocaleString('en-US', { maximumFractionDigits: dec });
 }
+let detailBubbleOverlayOn = false;
+let detailBubbleOverlayAssetId = null;
+let detailBubbleOverlayReq = 0;
+let activeDetailBubbleOverlay = null;
+let activeDetailBubbleIntrinsic = 0;
+
+function resetDetailBubbleOverlay() {
+  detailBubbleOverlayOn = false;
+  detailBubbleOverlayAssetId = null;
+  detailBubbleOverlayReq++;
+  activeDetailBubbleOverlay = null;
+  activeDetailBubbleIntrinsic = 0;
+}
+
+function sampleSeriesAtTs(series, ts) {
+  if (!Array.isArray(series) || series.length < 2) return null;
+  if (ts < series[0][0] || ts > series[series.length - 1][0]) return null;
+  let lo = 0, hi = series.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const t = series[mid][0];
+    if (t === ts) return series[mid][1];
+    if (t < ts) lo = mid + 1;
+    else hi = mid - 1;
+  }
+  const left = series[hi];
+  const right = series[lo];
+  if (!left || !right) return null;
+  const dt = right[0] - left[0];
+  if (!(dt > 0)) return left[1];
+  const ratio = (ts - left[0]) / dt;
+  return left[1] + (right[1] - left[1]) * ratio;
+}
+
+async function resolveBubbleOverlaySeries(a, mainPts, range) {
+  const reqId = ++detailBubbleOverlayReq;
+  const fallbackRef = activeDetailBubbleIntrinsic > 0
+    ? { mode: 'reference', value: activeDetailBubbleIntrinsic, color: '#F59E0B', label: 'ارزش ذاتی فعلی' }
+    : null;
+  if (!detailBubbleOverlayOn || !a || !Array.isArray(mainPts) || mainPts.length < 2) return null;
+  const formula = (typeof getAssetBubbleFormula === 'function') ? getAssetBubbleFormula(a) : null;
+  if (!formula) return fallbackRef;
+
+  const usdIds = ['usd', 'usdt'].filter(id => {
+    const it = typeof asset === 'function' ? asset(id) : null;
+    return it && Number(it.price) > 0;
+  });
+  const metalIds = (formula.metal === 'silver'
+    ? ['silver', 'tb_silver', 'tb_xag_usd']
+    : ['xau', 'tb_xau_usd']
+  ).filter(id => {
+    const it = typeof asset === 'function' ? asset(id) : null;
+    return it && Number(it.price) > 0;
+  });
+
+  if (!usdIds.length || !metalIds.length) return fallbackRef;
+
+  try {
+    const [usdHist, metalHist] = await Promise.all([
+      getHistory(usdIds[0], range),
+      getHistory(metalIds[0], range)
+    ]);
+    if (reqId !== detailBubbleOverlayReq || !detailBubbleOverlayOn || !detailState || detailState.id !== a.id || detailState.range !== range) {
+      return undefined;
+    }
+    if (!Array.isArray(usdHist) || usdHist.length < 2 || !Array.isArray(metalHist) || metalHist.length < 2) {
+      return fallbackRef;
+    }
+    const TROY_OZ_G = 31.1034768;
+    const ovPts = [];
+    for (const [ts] of mainPts) {
+      const u = sampleSeriesAtTs(usdHist, ts);
+      const m = sampleSeriesAtTs(metalHist, ts);
+      if (u > 0 && m > 0) {
+        const intrinsic = ((m * u) / TROY_OZ_G) * formula.factor;
+        if (Number.isFinite(intrinsic) && intrinsic > 0) {
+          ovPts.push([ts, intrinsic]);
+        }
+      }
+    }
+    if (ovPts.length >= 2) {
+      return {
+        mode: 'series',
+        points: ovPts,
+        color: '#F59E0B',
+        label: 'قیمت جهانی'
+      };
+    }
+    return fallbackRef;
+  } catch {
+    return fallbackRef;
+  }
+}
+
 function updateDetailLoHiAndOhlc(a, pts, range) {
   const vals = Array.isArray(pts) ? pts.map(p => Number(p[1])).filter(v => Number.isFinite(v) && v > 0) : [];
   const hasRealDayLoHi = Number(a?.dayLow) > 0 && Number(a?.dayHigh) > 0 && Number(a.dayHigh) >= Number(a.dayLow);
@@ -266,15 +360,17 @@ function updateDetailLoHiAndOhlc(a, pts, range) {
   const lo = useDay ? Number(a.dayLow) : (vals.length ? Math.min(...vals) : 0);
   const hi = useDay ? Number(a.dayHigh) : (vals.length ? Math.max(...vals) : 0);
   const cur = Number(a?.price) > 0 ? Number(a.price) : (vals.length ? vals[vals.length - 1] : 0);
+  const label = useDay ? 'بازه امروز' : (RANGE_LABEL[range] || 'بازه نمودار');
+  const pct = (hi > lo && cur > 0) ? Math.max(0, Math.min(100, ((cur - lo) / (hi - lo)) * 100)) : 50;
   const loEl = $('#detailLowPrice');
   const hiEl = $('#detailHighPrice');
   const dotEl = $('#detailLoHiDot');
   const lblEl = $('#detailLoHiLabel');
   if (loEl) loEl.textContent = lo > 0 ? formatPlainPrice(a, lo) : '—';
   if (hiEl) hiEl.textContent = hi > 0 ? formatPlainPrice(a, hi) : '—';
-  if (lblEl) lblEl.textContent = useDay ? 'بازه امروز' : (RANGE_LABEL[range] || 'بازه نمودار');
+  if (lblEl) lblEl.textContent = label;
   if (dotEl) {
-    const pct = (hi > lo && cur > 0) ? Math.max(0, Math.min(100, ((cur - lo) / (hi - lo)) * 100)) : 50;
+    dotEl.classList.remove('is-scrubbing');
     dotEl.style.left = pct.toFixed(1) + '%';
   }
   const openEl = $('#detailOpenPrice');
@@ -301,16 +397,92 @@ function updateDetailLoHiAndOhlc(a, pts, range) {
     closeEl.innerHTML = closeVal > 0 ? quote(a, closeVal) : '—';
     if (closeLbl) closeLbl.textContent = 'قیمت پایان / فعلی';
   }
+  // Populate TradingView-style Key Data Points overview rows using real data only
+  const prevCloseEl = $('#detailPrevClose');
+  if (prevCloseEl) {
+    const pcVal = Number(a?.prevClose) > 0 ? Number(a.prevClose) : (pts && pts.length >= 2 ? pts[0][1] : 0);
+    prevCloseEl.innerHTML = pcVal > 0 ? quote(a, pcVal) : '—';
+  }
+  const dayRangeEl = $('#detailDayRangeText');
+  if (dayRangeEl) {
+    dayRangeEl.textContent = hasRealDayLoHi
+      ? `${formatPlainPrice(a, a.dayLow)} — ${formatPlainPrice(a, a.dayHigh)}`
+      : (lo > 0 && hi > 0 ? `${formatPlainPrice(a, lo)} — ${formatPlainPrice(a, hi)}` : '—');
+  }
+  const rangeSpanEl = $('#detailSelRangeText');
+  if (rangeSpanEl) {
+    if (vals.length >= 2) {
+      const rLo = Math.min(...vals), rHi = Math.max(...vals);
+      rangeSpanEl.textContent = `${formatPlainPrice(a, rLo)} — ${formatPlainPrice(a, rHi)}`;
+    } else {
+      rangeSpanEl.textContent = '—';
+    }
+  }
+  const avgEl = $('#detailAvgPrice');
+  if (avgEl) {
+    if (vals.length >= 2) {
+      const avg = vals.reduce((s, v) => s + v, 0) / vals.length;
+      avgEl.innerHTML = quote(a, avg);
+    } else {
+      avgEl.textContent = '—';
+    }
+  }
+  const volPctEl = $('#detailRangeVolPct');
+  if (volPctEl) {
+    if (vals.length >= 2) {
+      const rLo = Math.min(...vals), rHi = Math.max(...vals);
+      volPctEl.textContent = rLo > 0 ? `${(((rHi - rLo) / rLo) * 100).toFixed(2)}%` : '—';
+    } else {
+      volPctEl.textContent = '—';
+    }
+  }
+  const selChgEl = $('#detailOverviewChg');
+  if (selChgEl) {
+    if (vals.length >= 2 && vals[0] > 0) {
+      const chgPct = ((vals[vals.length - 1] - vals[0]) / vals[0]) * 100;
+      selChgEl.className = 'tv-ov-val ' + (chgPct >= 0 ? 'up' : 'down');
+      selChgEl.textContent = fmtPctSignText(chgPct);
+    } else if (Number.isFinite(a?.change)) {
+      selChgEl.className = 'tv-ov-val ' + (a.change >= 0 ? 'up' : 'down');
+      selChgEl.textContent = fmtPctSignText(a.change);
+    } else {
+      selChgEl.className = 'tv-ov-val';
+      selChgEl.textContent = '—';
+    }
+  }
+  const ptsCountEl = $('#detailPointsCount');
+  if (ptsCountEl) {
+    ptsCountEl.textContent = vals.length >= 2 ? `${vals.length.toLocaleString('fa-IR')} نقطه` : '—';
+  }
+  const rangeLabelOv = $('#detailOvRangeLbl');
+  if (rangeLabelOv) rangeLabelOv.textContent = `بازه ${RANGE_LABEL[range] || range}`;
+  const chgLabelOv = $('#detailOvChgLbl');
+  if (chgLabelOv) chgLabelOv.textContent = `تغییر ${RANGE_LABEL[range] || range}`;
+  return { lo, hi, cur, pct, label };
+}
+let activeDetailChartScale = null;
+function getActiveDetailAlertLines(a) {
+  if (!a || !a.id || typeof state === 'undefined' || !Array.isArray(state.alerts)) return [];
+  return state.alerts
+    .filter((al) => al && al.assetId === a.id && !al.triggeredAt && Number(al.price) > 0)
+    .map((al) => ({
+      id: al.id,
+      value: Number(al.price),
+      direction: al.direction === 'below' ? 'below' : 'above'
+    }));
 }
 function drawDetail(){
   if(!detailState||!$('#detailChart'))return;
   const a=asset(detailState.id),range=detailState.range,isDomestic=isDomesticMarketAsset(a,detailState.meta||null);
   const pts=withCurrent(detailState.points,a,range,detailState.meta||null);
   const box=$('#detailChart');
+  const todayEl=$('#detailTodayChange');
   const stackedEl=$('#detailStackedChange');
   const amtEl=$('#detailChgAmount');
   const pctEl=$('#detailChgPct');
+  const periodEl=$('#detailChgPeriod');
   if(pts.length<2){
+    activeDetailChartScale=null;
     box.innerHTML='<span class="muted">اطلاعات تاریخی کافی برای این بازه موجود نیست</span>';
     if($('#detailNote'))$('#detailNote').textContent=(isDomestic&&(range==='1D'||range==='1H'))?'تاریخچه کوتاه‌مدت در حال تکمیل است؛ بازه ۳ روزه یا هفتگی را مشاهده کنید.':('برای این ارز هنوز دادهٔ کافی در بازهٔ '+(RANGE_LABEL[range]||range)+' ثبت نشده است.');
     if($('#detailRangeStart'))$('#detailRangeStart').textContent='—';
@@ -319,9 +491,10 @@ function drawDetail(){
     updateDetailLoHiAndOhlc(a,pts,range);
     renderDetailSourceMeta(a,range,pts,detailState.meta||null);
     const isUpFallback=(a.change||0)>=0;
-    if(stackedEl)stackedEl.className='detail-stacked-change '+(isUpFallback?'up':'down');
+    if(stackedEl){stackedEl.className='detail-change-line '+(isUpFallback?'up':'down');stackedEl.hidden=true;}
+    if(todayEl){todayEl.className='detail-change-line '+(isUpFallback?'up':'down');}
     if(amtEl)amtEl.textContent='—';
-    if(pctEl)pctEl.textContent=Number.isFinite(a.change)?`${isUpFallback?'▲':'▼'} ${fmtPctSignText(a.change)}`:'—';
+    if(pctEl)pctEl.textContent=Number.isFinite(a.change)?`${fmtPctSignText(a.change)}`:'—';
     return;
   }
   const firstPrice=pts[0][1],lastPrice=pts.at(-1)[1];
@@ -338,17 +511,82 @@ function drawDetail(){
   const missingInfo = range === 'ALL'
     ? { hasMissingLeft: false, rangeStartTs: pts[0][0], rangeEndTs: anchorEndTs }
     : getMissingLeftHistoryInfo(pts, { range, isDomestic, rangeStartTs, rangeEndTs: anchorEndTs });
-  paintChart(box,pts,chartColor,(n,dec)=>quote(a,n,dec),{isDaily:isDailyTooltip,range,isDomestic,rangeStartTs,rangeEndTs:anchorEndTs,tickFormatter:(n)=>formatPlainPrice(a,n)});
-  if(stackedEl)stackedEl.className='detail-stacked-change '+(isUp?'up':'down');
+  const lohiInfo = updateDetailLoHiAndOhlc(a,pts,range);
+  const overlayForPaint = (detailBubbleOverlayOn && detailBubbleOverlayAssetId === a.id) ? activeDetailBubbleOverlay : null;
+  const valsOnly = pts.map(pt => pt[1]);
+  const scaleMin = Math.min(...valsOnly);
+  const scaleMax = Math.max(...valsOnly);
+  const scaleSpan = scaleMax - scaleMin || (scaleMin * 0.01 || 1);
+  activeDetailChartScale = {
+    assetId: a.id,
+    currency: a.currency || 'IRT',
+    range,
+    min: scaleMin,
+    max: scaleMax,
+    span: scaleSpan,
+    currentPrice: Number(a.price) > 0 ? Number(a.price) : lastPrice
+  };
+  const refLineVal = (range === '1D' && Number(a.prevClose) > 0) ? Number(a.prevClose) : firstPrice;
+  const alertLines = getActiveDetailAlertLines(a);
+  paintChart(box,pts,chartColor,(n,dec)=>quote(a,n,dec),{
+    isDaily:isDailyTooltip,
+    range,
+    isDomestic,
+    rangeStartTs,
+    rangeEndTs:anchorEndTs,
+    referenceLine:refLineVal,
+    alertLines,
+    tickFormatter:(n)=>formatPlainPrice(a,n),
+    overlay:overlayForPaint,
+    onScrub:(info)=>{
+      const dotEl=$('#detailLoHiDot');
+      const lblEl=$('#detailLoHiLabel');
+      if(!dotEl)return;
+      if(!info){
+        dotEl.classList.remove('is-scrubbing');
+        dotEl.style.left=lohiInfo.pct.toFixed(1)+'%';
+        if(lblEl)lblEl.textContent=lohiInfo.label;
+        return;
+      }
+      const pVal=Number(info.value);
+      const pct=(lohiInfo.hi>lohiInfo.lo&&pVal>0)
+        ? Math.max(0,Math.min(100,((pVal-lohiInfo.lo)/(lohiInfo.hi-lohiInfo.lo))*100))
+        : 50;
+      dotEl.classList.add('is-scrubbing');
+      dotEl.style.left=pct.toFixed(1)+'%';
+      if(lblEl){
+        const dt=formatChartTooltipDateTime(info.time,info.isDailyPoint);
+        lblEl.textContent=info.isDailyPoint?dt.date:`${dt.date} · ${dt.time}`;
+      }
+    }
+  });
+  const dayOpenRef = Number(a.dayOpen) > 0 ? Number(a.dayOpen) : (Number(a.prevClose) > 0 ? Number(a.prevClose) : (range === '1D' ? firstPrice : 0));
+  const todayUp = Number.isFinite(a.change) ? a.change >= 0 : isUp;
+  if (todayEl) {
+    const todayDiff = (dayOpenRef > 0 && a.price > 0) ? (a.price - dayOpenRef) : NaN;
+    const todayAmtStr = Number.isFinite(todayDiff) ? (todayDiff >= 0 ? '+' : '-') + formatPlainPrice(a, Math.abs(todayDiff)) : '';
+    const todayPctStr = Number.isFinite(a.change) ? fmtPctSignText(a.change) : (range === '1D' ? fmtPctSignText(rangePct) : '');
+    todayEl.className = 'detail-change-line ' + (todayUp ? 'up' : 'down');
+    const tAmt = $('#detailTodayAmt'), tPct = $('#detailTodayPct');
+    if (tAmt) tAmt.textContent = todayAmtStr || '—';
+    if (tPct) tPct.textContent = todayPctStr || '—';
+  }
+  if (stackedEl) {
+    const showRangeRow = range !== '1D';
+    stackedEl.hidden = !showRangeRow;
+    stackedEl.className = 'detail-change-line is-range ' + (isUp ? 'up' : 'down');
+  }
   if(amtEl){
     const signedAbs=(absDelta>=0?'+':'-')+formatPlainPrice(a,Math.abs(absDelta));
     amtEl.textContent=signedAbs;
   }
   if(pctEl){
-    pctEl.textContent=`${isUp?'▲':'▼'} ${fmtPctSignText(rangePct)}`;
+    pctEl.textContent=fmtPctSignText(rangePct);
   }
-  updateDetailLoHiAndOhlc(a,pts,range);
-  $('#detailNote').textContent='تاریخچهٔ واقعی و تاییدشده قیمت ('+(RANGE_LABEL[range]||range)+')';
+  if(periodEl){
+    periodEl.textContent=RANGE_LABEL[range]||range;
+  }
+  if($('#detailNote'))$('#detailNote').textContent='تاریخچهٔ واقعی و تاییدشده قیمت ('+(RANGE_LABEL[range]||range)+')';
   const axisStart = missingInfo.hasMissingLeft ? missingInfo.rangeStartTs : pts[0][0];
   const axisEnd = pts.at(-1)[0];
   const axisSpan = Math.max(0, axisEnd - axisStart);
@@ -356,7 +594,7 @@ function drawDetail(){
   const axisMid2 = axisSpan > 0 ? Math.round(axisStart + (axisSpan * 2) / 3) : axisEnd;
   const cap=$('.detail-chart-caption');
   if(cap){
-    cap.setAttribute('dir','ltr');
+    if(typeof cap.setAttribute==='function')cap.setAttribute('dir','ltr');
     cap.style.direction='ltr';
     cap.innerHTML =
       `<span id="detailRangeStart">${escapeHtml(formatAxisTime(axisStart,range,isDomestic))}</span>` +
@@ -365,6 +603,27 @@ function drawDetail(){
       `<span>${escapeHtml(formatAxisTime(axisEnd,range,isDomestic))}</span>`;
   }
   renderDetailSourceMeta(a,range,pts,detailState.meta||null);
+  if(detailBubbleOverlayOn && detailBubbleOverlayAssetId === a.id && !activeDetailBubbleOverlay){
+    resolveBubbleOverlaySeries(a, pts, range).then(ov => {
+      if (ov === undefined || !detailBubbleOverlayOn || !detailState || detailState.id !== a.id || detailState.range !== range) return;
+      if (ov) {
+        activeDetailBubbleOverlay = ov;
+        drawDetail();
+      }
+    });
+  }
+}
+async function refreshDetailBubbleOverlay(a) {
+  if (!detailBubbleOverlayOn || !a || !detailState || detailState.id !== a.id) {
+    activeDetailBubbleOverlay = null;
+    drawDetail();
+    return;
+  }
+  const pts = withCurrent(detailState.points, a, detailState.range, detailState.meta || null);
+  const ov = await resolveBubbleOverlaySeries(a, pts, detailState.range);
+  if (ov === undefined) return;
+  activeDetailBubbleOverlay = ov || null;
+  drawDetail();
 }
 const histories=new Map(),historyBusy=new Map();
 async function getHistory(id,range='1D'){

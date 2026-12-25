@@ -115,19 +115,14 @@
   overflow: hidden !important;
 }
 .market-card .asset-icon {
-  width: 40px !important;
-  height: 40px !important;
-  min-width: 40px !important;
-  max-width: 40px !important;
-  min-height: 40px !important;
-  max-height: 40px !important;
+  --logo-size: 40px;
 }
 .market-card .asset-icon-badge {
   font-size: 13px !important;
 }
 .market-card .asset-icon-badge svg {
-  width: 21px !important;
-  height: 21px !important;
+  width: 56% !important;
+  height: 56% !important;
 }
 .market-card .asset-name,
 #featuredGrid .market-card .asset-name {
@@ -189,8 +184,7 @@
     min-height: 205px !important;
   }
   .market-card .asset-icon {
-    width: 42px !important;
-    height: 42px !important;
+    --logo-size: 42px;
   }
   .market-card .spark {
     width: 104px !important;
@@ -223,16 +217,17 @@
 }
 #homeTopbar .brand-title {
   display: inline-flex;
-  flex-direction: column;
-  align-items: flex-start;
+  flex-direction: row;
+  align-items: center;
   justify-content: center;
-  gap: 1px;
+  gap: 6px;
+  height: 100%;
   line-height: 1;
-  padding-top: 0;
+  padding: 0;
   white-space: nowrap;
   overflow: hidden;
   flex: 0 0 auto;
-  max-width: 112px;
+  max-width: 156px;
   margin-inline-end: 6px;
   opacity: 1;
   transform: translateX(0) scale(1);
@@ -244,23 +239,35 @@
     transform .44s cubic-bezier(.22, 1, .36, 1);
   will-change: max-width, opacity, transform;
 }
+#homeTopbar .brand-title-fa {
+  font-size: 16px;
+  font-weight: 800;
+  line-height: 1;
+  color: var(--text);
+  display: inline-flex;
+  align-items: center;
+  width: auto;
+}
+#homeTopbar .brand-title-sep {
+  font-size: 14px;
+  font-weight: 400;
+  line-height: 1;
+  color: var(--muted);
+  opacity: 0.65;
+  display: inline-flex;
+  align-items: center;
+  transform: translateY(-0.5px);
+}
 #homeTopbar .brand-title-en {
-  font-size: 16.5px;
+  font-size: 16px;
   font-weight: 900;
   letter-spacing: 0.01em;
   line-height: 1;
   color: var(--text);
   font-family: 'Inter', 'Vazirmatn', system-ui, sans-serif;
-  text-align: right;
-  width: 100%;
-}
-#homeTopbar .brand-title-fa {
-  font-size: 11px;
-  font-weight: 600;
-  line-height: 1.05;
-  color: var(--muted);
-  text-align: right;
-  width: 100%;
+  display: inline-flex;
+  align-items: center;
+  width: auto;
 }
 #homeTopbar.is-status-expanded .brand-title {
   max-width: 0;
@@ -359,8 +366,8 @@
   font-weight: 700;
 }
 #homeTopbar.is-status-expanded .brand-status-pill {
-  max-width: var(--pill-max-w, 162px);
-  padding: 0 8px 0 9px;
+  max-width: var(--pill-max-w, 188px);
+  padding: 0 9px 0 10px;
   gap: 6px;
   background: var(--paper);
   border-color: var(--line);
@@ -384,9 +391,10 @@
   color: var(--green);
 }
 #homeTopbar.is-status-expanded .brand-status-detail {
-  max-width: var(--pill-detail-max-w, 136px);
+  max-width: var(--pill-detail-max-w, 162px);
   opacity: 1;
   transform: translateX(0);
+  white-space: nowrap;
   transition:
     max-width .5s cubic-bezier(.22, 1, .36, 1),
     opacity .34s ease .08s,

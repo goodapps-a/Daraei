@@ -24,7 +24,7 @@ export async function handleAuthRoute(req, env, url) {
   if (p === '/api/auth/check-email' && m === 'POST') return checkEmail(req, env);
   if (p === '/api/auth/register/start' && m === 'POST') {
     await ensureNotMaintenance(env);
-    return registerStart(req, env);
+    return registerStart(req, env, url);
   }
   if (p === '/api/auth/register/verify' && m === 'POST') {
     await ensureNotMaintenance(env);

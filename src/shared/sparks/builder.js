@@ -255,7 +255,7 @@ export async function buildSparksSnapshot({
               usdtPts = mergedWallex;
               usdtSrc = 'wallex';
               usdtUpSrc = 'wallex';
-              usdtFilled = true;
+              usdtFilled = mergedWallex.length >= 6 && !hasSparkSeriesGap(mergedWallex, nowSec, { maxHeadGapSec: 7200 });
             }
           }
         }
@@ -335,7 +335,7 @@ export async function buildSparksSnapshot({
                 : downsampleSparkPoints(validated, SPARK_MAX_POINTS);
               if (merged.length >= 2) {
                 nextSparks[id] = { r: '1D', p: merged, s: res.srcName, u: res.srcName };
-                filled = true;
+                filled = merged.length >= 6 && !hasSparkSeriesGap(merged, nowSec);
               }
             }
           }

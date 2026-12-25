@@ -83,10 +83,10 @@ export function getCookie(req, name) {
   }
 }
 
-export const clientIp = (req) =>
-  req.headers.get('cf-connecting-ip') ||
-  (req.headers.get('x-forwarded-for') || '').split(',')[0].trim() ||
-  'local';
+export const clientIp = (req) => {
+  const cf = String(req?.headers?.get('cf-connecting-ip') || '').trim();
+  return cf || 'unknown';
+};
 
 export function getAllowedOrigin(req, env, url) {
   const reqOrigin = req.headers.get('origin');

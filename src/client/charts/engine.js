@@ -145,7 +145,11 @@ function getMissingLeftHistoryInfo(points, opts = {}) {
 function chartGeometry(points, bounds = null) {
   const pts = normalizeChartPoints(points);
   if (!pts.length) return [];
-  const vals = pts.map(p => p[1]), min = Math.min(...vals), max = Math.max(...vals), span = max - min || (min * 0.01 || 1);
+  const vals = pts.map(p => p[1]);
+  const rawMin = Math.min(...vals), rawMax = Math.max(...vals);
+  const min = (bounds && Number.isFinite(bounds.minOverride)) ? Math.min(rawMin, bounds.minOverride) : rawMin;
+  const max = (bounds && Number.isFinite(bounds.maxOverride)) ? Math.max(rawMax, bounds.maxOverride) : rawMax;
+  const span = max - min || (min * 0.01 || 1);
   const rawT0 = pts[0][0], rawT1 = pts.at(-1)[0];
   const t0 = (bounds && Number.isFinite(bounds.t0Override) && bounds.t0Override > 1500000000 && bounds.t0Override < rawT0) ? bounds.t0Override : rawT0;
   const t1 = (bounds && Number.isFinite(bounds.t1Override) && bounds.t1Override > rawT1) ? bounds.t1Override : rawT1;
@@ -230,7 +234,104 @@ function smoothPath(p){
   }
   return d;
 }
-function chartSVG(points,color,fill=true,sparkMode=false,range='1D',isDomestic=false,splitTs=null,bounds=null){
+function resolveOverlayLayout(points, overlay) {
+  if (!overlay || typeof overlay !== 'object' || !points.length) return null;
+  const vals = points.map(p => p[1]);
+  const rawMin = Math.min(...vals), rawMax = Math.max(...vals);
+  const rawSpan = Math.max(rawMax - rawMin, rawMin * 0.004 || 1);
+  if (overlay.mode === 'reference') {
+    const refVal = Number(overlay.value);
+    if (!Number.isFinite(refVal) || !(refVal > 0)) return null;
+    const combMin = Math.min(rawMin, refVal);
+    const combMax = Math.max(rawMax, refVal);
+    const combSpan = combMax - combMin;
+    if (combSpan <= rawSpan * 2.8) {
+      return { mode: 'reference', scaleMode: 'shared', refVal, minOverride: combMin, maxOverride: combMax };
+    }
+    return { mode: 'reference', scaleMode: 'clamped', refVal, clampedY: refVal > rawMax ? 14 : 166 };
+  }
+  const ovPts = normalizeChartPoints(overlay.points);
+  if (ovPts.length < 2) return null;
+  const refVals = ovPts.map(p => p[1]);
+  const refMin = Math.min(...refVals), refMax = Math.max(...refVals);
+  const refSpan = Math.max(refMax - refMin, refMin * 0.004 || 1);
+  const combMin = Math.min(rawMin, refMin);
+  const combMax = Math.max(rawMax, refMax);
+  const combSpan = combMax - combMin;
+  // Auto-switch to normalized relative scale whenever gap would flatten the main chart
+  if (combSpan <= rawSpan * 2.8) {
+    return {
+      mode: 'series',
+      scaleMode: 'shared',
+      ovPts,
+      ovMin: refMin,
+      ovMax: refMax,
+      ovSpan: refSpan,
+      minOverride: combMin,
+      maxOverride: combMax
+    };
+  }
+  return {
+    mode: 'series',
+    scaleMode: 'normalized',
+    ovPts,
+    ovMin: refMin,
+    ovMax: refMax,
+    ovSpan: refSpan
+  };
+}
+function computeOverlayY(val, layout, mainScaleMin, mainScaleSpan) {
+  if (!layout || !(val > 0)) return 90;
+  if (layout.mode === 'reference') {
+    if (layout.scaleMode === 'clamped') return layout.clampedY;
+    return Math.max(10, Math.min(174, 168 - ((val - mainScaleMin) / mainScaleSpan) * 140));
+  }
+  if (layout.scaleMode === 'normalized') {
+    return 154 - ((val - layout.ovMin) / layout.ovSpan) * 124;
+  }
+  return 168 - ((val - mainScaleMin) / mainScaleSpan) * 140;
+}
+function buildOverlaySvgMarkup(points, geomBounds, overlay, layout, range, isDomestic) {
+  if (!overlay || !layout || !points.length) return '';
+  const ovColor = overlay.color || '#F59E0B';
+  const vals = points.map(p => p[1]);
+  const rawMin = Math.min(...vals), rawMax = Math.max(...vals);
+  const min = (geomBounds && Number.isFinite(geomBounds.minOverride)) ? Math.min(rawMin, geomBounds.minOverride) : rawMin;
+  const max = (geomBounds && Number.isFinite(geomBounds.maxOverride)) ? Math.max(rawMax, geomBounds.maxOverride) : rawMax;
+  const span = max - min || (min * 0.01 || 1);
+  const rawT0 = points[0][0], rawT1 = points.at(-1)[0];
+  const t0 = (geomBounds && Number.isFinite(geomBounds.t0Override) && geomBounds.t0Override > 1500000000 && geomBounds.t0Override < rawT0) ? geomBounds.t0Override : rawT0;
+  const t1 = (geomBounds && Number.isFinite(geomBounds.t1Override) && geomBounds.t1Override > rawT1) ? geomBounds.t1Override : rawT1;
+  if (layout.mode === 'reference') {
+    const y = computeOverlayY(layout.refVal, layout, min, span);
+    return `<line class="chart-overlay-line is-reference" x1="8" y1="${y.toFixed(2)}" x2="632" y2="${y.toFixed(2)}" stroke="${ovColor}" stroke-width="1.9" stroke-dasharray="6 5" stroke-linecap="round" opacity="0.9" vector-effect="non-scaling-stroke"/>`;
+  }
+  const ovPts = layout.ovPts;
+  const ovCoords = ovPts.map(pt => [8 + ((pt[0] - t0) / (t1 - t0 || 1)) * 624, computeOverlayY(pt[1], layout, min, span)]);
+  const ovSegs = splitClientChartGapSegments(ovPts, range, isDomestic).map(seg => seg.map(([, idx]) => ovCoords[idx]));
+  const ovD = ovSegs.filter(seg => seg.length >= 2).map(smoothPath).join(' ');
+  if (!ovD) return '';
+  return `<path class="chart-overlay-line" d="${ovD}" fill="none" stroke="${ovColor}" stroke-width="1.9" stroke-dasharray="5 4" stroke-linecap="round" stroke-linejoin="round" opacity="0.92" vector-effect="non-scaling-stroke"/>`;
+}
+function buildReferenceLineMarkup(refVal, min, span) {
+  const v = Number(refVal);
+  if (!Number.isFinite(v) || !(v > 0) || !(span > 0)) return '';
+  const y = 168 - ((v - min) / span) * 140;
+  if (y < 6 || y > 174) return '';
+  return `<line class="chart-ref-line" x1="0" y1="${y.toFixed(2)}" x2="640" y2="${y.toFixed(2)}" stroke="currentColor" stroke-width="1" stroke-dasharray="4 6" opacity="0.28" vector-effect="non-scaling-stroke"/>`;
+}
+function buildAlertLinesSvgMarkup(alertLines, min, span) {
+  if (!Array.isArray(alertLines) || !alertLines.length || !(span > 0)) return '';
+  return alertLines.map((al) => {
+    const v = Number(al?.value);
+    if (!Number.isFinite(v) || !(v > 0)) return '';
+    const rawY = 168 - ((v - min) / span) * 140;
+    const y = Math.max(10, Math.min(170, rawY));
+    const col = al.direction === 'below' ? '#F6465D' : '#0ECB81';
+    return `<line class="chart-alert-saved-line" x1="0" y1="${y.toFixed(2)}" x2="640" y2="${y.toFixed(2)}" stroke="${col}" stroke-width="1.2" stroke-dasharray="5 5" opacity="0.52" vector-effect="non-scaling-stroke"/>`;
+  }).join('');
+}
+function chartSVG(points,color,fill=true,sparkMode=false,range='1D',isDomestic=false,splitTs=null,bounds=null,overlay=null,referenceVal=null,alertLines=null){
   points=normalizeChartPoints(points);
   if(points.length<2)return '';
   const rawSegs=splitClientChartGapSegments(points,range,isDomestic);
@@ -246,16 +347,25 @@ function chartSVG(points,color,fill=true,sparkMode=false,range='1D',isDomestic=f
     return `<svg style="direction:ltr;overflow:visible" viewBox="0 0 128 48" preserveAspectRatio="xMidYMid meet" role="img" aria-label="نمودار روند قیمت"><defs><linearGradient id="${gid}" x1="0" x2="0" y1="0" y2="1"><stop stop-color="${color}" stop-opacity=".34"/><stop offset="1" stop-color="${color}" stop-opacity="0"/></linearGradient></defs>${areaPaths}${strokeD?`<path d="${strokeD}" fill="none" stroke="${color}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>`:''}${singleDots}<circle class="spark-dot-halo" cx="${last[0]}" cy="${last[1]}" r="6.5" fill="${color}"/><circle class="spark-dot-core" cx="${last[0]}" cy="${last[1]}" r="3.2" fill="${color}" stroke="var(--paper, #ffffff)" stroke-width="1"/></svg>`;
   }
   const missingInfo=bounds?getMissingLeftHistoryInfo(points,{range,isDomestic,rangeStartTs:bounds.rangeStartTs,rangeEndTs:bounds.rangeEndTs}):{hasMissingLeft:false,rangeStartTs:0,rangeEndTs:0};
-  const geomBounds=missingInfo.hasMissingLeft?{t0Override:missingInfo.rangeStartTs,t1Override:missingInfo.rangeEndTs}:null;
+  const ovLayout=overlay?resolveOverlayLayout(points,overlay):null;
+  const yBounds=(ovLayout&&ovLayout.scaleMode==='shared')?{minOverride:ovLayout.minOverride,maxOverride:ovLayout.maxOverride}:null;
+  const geomBounds=(missingInfo.hasMissingLeft||yBounds)?{...(missingInfo.hasMissingLeft?{t0Override:missingInfo.rangeStartTs,t1Override:missingInfo.rangeEndTs}:{}),...(yBounds||{})}:null;
+  const valsAll=points.map(pt=>pt[1]);
+  const scaleMin=yBounds?Math.min(Math.min(...valsAll),yBounds.minOverride):Math.min(...valsAll);
+  const scaleMax=yBounds?Math.max(Math.max(...valsAll),yBounds.maxOverride):Math.max(...valsAll);
+  const scaleSpan=scaleMax-scaleMin||(scaleMin*0.01||1);
   const p=chartGeometry(points,geomBounds),gid='chart-'+uid();
+  const refMarkup=referenceVal!=null?buildReferenceLineMarkup(referenceVal,scaleMin,scaleSpan):'';
+  const alertMarkup=Array.isArray(alertLines)&&alertLines.length?buildAlertLinesSvgMarkup(alertLines,scaleMin,scaleSpan):'';
   const missingMarkup=(missingInfo.hasMissingLeft&&p.length&&p[0][0]>12)?`<line class="chart-missing-history-line" x1="8" y1="${p[0][1]}" x2="${p[0][0]}" y2="${p[0][1]}" stroke="var(--muted, #94a3b8)" stroke-width="1.8" stroke-dasharray="5 5" stroke-linecap="round" opacity="0.85" vector-effect="non-scaling-stroke"/><circle class="chart-missing-history-dot" cx="${p[0][0]}" cy="${p[0][1]}" r="2.8" fill="var(--muted, #94a3b8)" stroke="var(--paper, #ffffff)" stroke-width="1" vector-effect="non-scaling-stroke"/>`:'';
+  const overlayMarkup=ovLayout?buildOverlaySvgMarkup(points,geomBounds,overlay,ovLayout,range,isDomestic):'';
   const hasPreSplit=Number.isFinite(splitTs)&&splitTs>points[0][0]&&splitTs<points[points.length-1][0];
   if(!hasPreSplit){
     const geomSegs=rawSegs.map(seg=>seg.map(([,idx])=>p[idx]));
     const areaPaths=fill?geomSegs.filter(seg=>seg.length>=2).map(seg=>{const d=smoothPath(seg);return `<path d="${d} L${seg[seg.length-1][0]},180 L${seg[0][0]},180 Z" fill="url(#${gid})"/>`;}).join(''):'';
     const strokeD=geomSegs.filter(seg=>seg.length>=2).map(smoothPath).join(' ');
     const singleDots=geomSegs.filter(seg=>seg.length===1).map(seg=>`<circle cx="${seg[0][0]}" cy="${seg[0][1]}" r="3" fill="${color}" stroke="var(--paper, #ffffff)" stroke-width="1.2"/>`).join('');
-    return `<svg style="direction:ltr" viewBox="0 0 640 180" preserveAspectRatio="none" role="img" aria-label="تاریخچه واقعی قیمت؛ زمان از چپ به راست"><defs><linearGradient id="${gid}" x1="0" x2="0" y1="0" y2="1"><stop stop-color="${color}" stop-opacity=".28"/><stop offset="1" stop-color="${color}" stop-opacity="0"/></linearGradient></defs>${missingMarkup}${areaPaths}${strokeD?`<path d="${strokeD}" fill="none" stroke="${color}" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" vector-effect="non-scaling-stroke"/>`:''}${singleDots}<g class="crosshair" visibility="hidden"><line y1="0" y2="180" stroke="${color}" stroke-dasharray="3 4" vector-effect="non-scaling-stroke"/></g></svg>`;
+    return `<svg style="direction:ltr" viewBox="0 0 640 180" preserveAspectRatio="none" role="img" aria-label="تاریخچه واقعی قیمت؛ زمان از چپ به راست"><defs><linearGradient id="${gid}" x1="0" x2="0" y1="0" y2="1"><stop stop-color="${color}" stop-opacity=".26"/><stop offset="1" stop-color="${color}" stop-opacity="0"/></linearGradient></defs>${refMarkup}${alertMarkup}${missingMarkup}${areaPaths}${overlayMarkup}${strokeD?`<path d="${strokeD}" fill="none" stroke="${color}" stroke-width="2.15" stroke-linecap="round" stroke-linejoin="round" vector-effect="non-scaling-stroke"/>`:''}${singleDots}<g class="crosshair" visibility="hidden"><line y1="0" y2="180" stroke="${color}" stroke-dasharray="3 4" vector-effect="non-scaling-stroke"/></g></svg>`;
   }
   const preColor='#94a3b8';
   const preSegs=[],postSegs=[];
@@ -314,9 +424,19 @@ function paintChart(box, points, color, formatter, opts = {}) {
   if (prevMissingLabel) prevMissingLabel.remove();
   const prevTicks = box.querySelector(':scope > .chart-price-ticks');
   if (prevTicks) prevTicks.remove();
+  const prevOvDot = box.querySelector(':scope > .chart-overlay-dot');
+  if (prevOvDot) prevOvDot.remove();
+  if (typeof box.querySelectorAll === 'function') {
+    box.querySelectorAll(':scope > .chart-alert-saved-tag').forEach(el => el.remove());
+  }
   const existingSvg = box.querySelector(':scope > svg');
   const splitTs = Number.isFinite(opts.splitTs) && opts.splitTs > 0 ? opts.splitTs : null;
   const rangeStr = opts.range || '1D';
+  const overlay = (opts.overlay && typeof opts.overlay === 'object') ? opts.overlay : null;
+  const referenceVal = Number.isFinite(Number(opts.referenceLine)) && Number(opts.referenceLine) > 0 ? Number(opts.referenceLine) : null;
+  const alertLines = Array.isArray(opts.alertLines) ? opts.alertLines : null;
+  const ovLayout = overlay ? resolveOverlayLayout(points, overlay) : null;
+  const yBounds = (ovLayout && ovLayout.scaleMode === 'shared') ? { minOverride: ovLayout.minOverride, maxOverride: ovLayout.maxOverride } : null;
   const missingInfo = getMissingLeftHistoryInfo(points, {
     range: rangeStr,
     isDomestic: !!opts.isDomestic,
@@ -326,10 +446,13 @@ function paintChart(box, points, color, formatter, opts = {}) {
   const svgBounds = missingInfo.hasMissingLeft
     ? { rangeStartTs: missingInfo.rangeStartTs, rangeEndTs: missingInfo.rangeEndTs }
     : null;
-  const geomBounds = missingInfo.hasMissingLeft
-    ? { t0Override: missingInfo.rangeStartTs, t1Override: missingInfo.rangeEndTs }
+  const geomBounds = (missingInfo.hasMissingLeft || yBounds)
+    ? {
+        ...(missingInfo.hasMissingLeft ? { t0Override: missingInfo.rangeStartTs, t1Override: missingInfo.rangeEndTs } : {}),
+        ...(yBounds || {})
+      }
     : null;
-  const svgMarkup = chartSVG(points, color, true, false, rangeStr, !!opts.isDomestic, splitTs, svgBounds);
+  const svgMarkup = chartSVG(points, color, true, false, rangeStr, !!opts.isDomestic, splitTs, svgBounds, overlay, referenceVal, alertLines);
 
   if (existingSvg && tip && glowDot) {
     const tmp = document.createElement('div');
@@ -348,14 +471,28 @@ function paintChart(box, points, color, formatter, opts = {}) {
     box.appendChild(glowDot);
   }
 
+  let ovDot = null;
+  const ovPtsMap = new Map();
+  if (ovLayout && ovLayout.mode === 'series' && Array.isArray(ovLayout.ovPts)) {
+    for (const op of ovLayout.ovPts) {
+      ovPtsMap.set(Number(op[0]), Number(op[1]));
+    }
+    if (ovPtsMap.size) {
+      ovDot = document.createElement('span');
+      ovDot.className = 'chart-overlay-dot';
+      ovDot.hidden = true;
+      box.appendChild(ovDot);
+    }
+  }
+
   glowDot.style.setProperty('--dot-color', color);
   glowDot.style.setProperty('--dot-halo', color === '#d84b55' || color === '#fb7185' || color === '#f43f5e' || color === '#F6465D' ? 'rgba(246,70,93,0.24)' : 'rgba(14,203,129,0.24)');
 
   if (box.id === 'detailChart') {
     const vals = points.map(p => p[1]);
-    const minV = Math.min(...vals);
-    const maxV = Math.max(...vals);
-    const midV = (minV + maxV) / 2;
+    const minV = yBounds ? Math.min(Math.min(...vals), yBounds.minOverride) : Math.min(...vals);
+    const maxV = yBounds ? Math.max(Math.max(...vals), yBounds.maxOverride) : Math.max(...vals);
+    const spanV = maxV - minV || (minV * 0.01 || 1);
     const fmtTick = typeof opts.tickFormatter === 'function'
       ? opts.tickFormatter
       : (v) => (v >= 1000 ? Math.round(v).toLocaleString('en-US') : Number(v.toPrecision(4)).toString());
@@ -364,12 +501,36 @@ function paintChart(box, points, color, formatter, opts = {}) {
     ticksEl.setAttribute('aria-hidden', 'true');
     ticksEl.innerHTML =
       `<span>${escapeHtml(fmtTick(maxV))}</span>` +
-      `<span>${escapeHtml(fmtTick(midV))}</span>` +
       `<span>${escapeHtml(fmtTick(minV))}</span>`;
     box.appendChild(ticksEl);
+
+    if (alertLines && alertLines.length) {
+      for (const al of alertLines) {
+        const av = Number(al?.value);
+        if (!Number.isFinite(av) || !(av > 0)) continue;
+        const rawY = 168 - ((av - minV) / spanV) * 140;
+        const clampedY = Math.max(10, Math.min(170, rawY));
+        const arrow = rawY < 10 ? ' ↑' : (rawY > 170 ? ' ↓' : '');
+        const tag = document.createElement('div');
+        tag.className = 'chart-alert-saved-tag ' + (al.direction === 'below' ? 'is-below' : 'is-above');
+        tag.style.top = ((clampedY / 180) * 100).toFixed(2) + '%';
+        tag.innerHTML = `<svg width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg><span dir="ltr">${escapeHtml(fmtTick(av) + arrow)}</span>`;
+        box.appendChild(tag);
+      }
+    }
   }
 
   const geom = chartGeometry(points, geomBounds), svg = box.querySelector('svg'), cross = box.querySelector('.crosshair');
+  const yScaleMin = (() => {
+    const vals = points.map(p => p[1]);
+    return yBounds ? Math.min(Math.min(...vals), yBounds.minOverride) : Math.min(...vals);
+  })();
+  const yScaleMax = (() => {
+    const vals = points.map(p => p[1]);
+    return yBounds ? Math.max(Math.max(...vals), yBounds.maxOverride) : Math.max(...vals);
+  })();
+  const yScaleSpan = yScaleMax - yScaleMin || (yScaleMin * 0.01 || 1);
+  const onScrub = typeof opts.onScrub === 'function' ? opts.onScrub : null;
   if (missingInfo.hasMissingLeft && geom.length && geom[0][0] > 12) {
     const xFirst = geom[0][0];
     const yFirst = geom[0][1];
@@ -405,10 +566,12 @@ function paintChart(box, points, color, formatter, opts = {}) {
     if (missingInfo.hasMissingLeft && rawX < minX - 4) {
       tip.hidden = true;
       cross.setAttribute('visibility', 'hidden');
+      if (ovDot) ovDot.hidden = true;
       const last = geom[geom.length - 1];
       positionDot(last[0], last[1], false);
       for (const m of modalLives) m.el.innerHTML = m.orig;
       if (portLiveEl && origPortText) portLiveEl.innerHTML = origPortText;
+      if (onScrub) onScrub(null);
       return;
     }
     const clampedX = Math.max(minX, Math.min(maxX, rawX));
@@ -434,6 +597,21 @@ function paintChart(box, points, color, formatter, opts = {}) {
     positionDot(curX, curY, interactive);
     if (!interactive) return;
 
+    const ovVal = (overlay && overlay.mode === 'series')
+      ? (ovPtsMap.get(curTime) || null)
+      : (overlay && overlay.mode === 'reference' && Number(overlay.value) > 0 ? Number(overlay.value) : null);
+
+    if (ovDot) {
+      if (ovVal && ovVal > 0 && ovLayout) {
+        const ovY = computeOverlayY(ovVal, ovLayout, yScaleMin, yScaleSpan);
+        ovDot.style.left = ((curX / 640) * 100) + '%';
+        ovDot.style.top = ((Math.max(4, Math.min(176, ovY)) / 180) * 100) + '%';
+        ovDot.hidden = false;
+      } else {
+        ovDot.hidden = true;
+      }
+    }
+
     const isDailyPoint = !!opts.isDaily && bestIdx < points.length - 1;
     const { time, date } = formatChartTooltipDateTime(curTime, isDailyPoint);
     const isPrePurchase = Boolean(splitTs && curTime < splitTs);
@@ -452,7 +630,10 @@ function paintChart(box, points, color, formatter, opts = {}) {
     const valFormatted = Math.round(curVal * factor) / factor;
     const priceStr = formatter(valFormatted, allowedDecimals);
 
-    tip.innerHTML = '<span class="tip-time">' + escapeHtml(time) + '</span><span class="tip-date">' + escapeHtml(date + (isPrePurchase ? ' · پیش از خرید' : '')) + '</span>';
+    const overlayTipHtml = (ovVal && ovVal > 0 && typeof opts.tickFormatter === 'function')
+      ? `<span class="tip-overlay">ذاتی: <bdi dir="ltr">${escapeHtml(opts.tickFormatter(ovVal))}</bdi></span>`
+      : '';
+    tip.innerHTML = '<span class="tip-time">' + escapeHtml(time) + '</span><span class="tip-date">' + escapeHtml(date + (isPrePurchase ? ' · پیش از خرید' : '')) + '</span>' + overlayTipHtml;
     tip.hidden = false;
 
     const rect = svg.getBoundingClientRect();
@@ -460,7 +641,7 @@ function paintChart(box, points, color, formatter, opts = {}) {
     const h = rect.height || box.clientHeight || 120;
     const pxX = (curX / 640) * w;
     const dotPxY = (curY / 180) * h;
-    const halfTip = 39;
+    const halfTip = ovVal ? 54 : 39;
     const tipH = tip.offsetHeight || 40;
     tip.style.left = Math.max(halfTip, Math.min(w - halfTip, pxX)) + 'px';
     tip.style.top = (dotPxY - tipH - 16) + 'px';
@@ -474,9 +655,21 @@ function paintChart(box, points, color, formatter, opts = {}) {
 
     for (const m of modalLives) m.el.innerHTML = priceStr;
     if (portLiveEl) portLiveEl.innerHTML = priceStr;
+    if (onScrub) onScrub({ value: curVal, time: curTime, index: bestIdx, point: pt, overlayVal: ovVal, isDailyPoint });
   };
 
   let scrubbing = false;
+  let gestureMode = 'none'; // 'none' | 'pending' | 'scrub' | 'sheet'
+  let gestureStartX = 0;
+  let gestureStartY = 0;
+  const isDetailSheetChart = () => Boolean(
+    isModalChart && box.closest('#modalBackdrop .modal')
+  );
+  const setGestureMode = (mode) => {
+    gestureMode = mode;
+    if (mode === 'none') delete box.dataset.gestureMode;
+    else box.dataset.gestureMode = mode;
+  };
   const moveClientX = (clientX) => {
     box.dataset.activeUntil = String(Date.now() + 4000);
     const rect = svg.getBoundingClientRect();
@@ -486,22 +679,62 @@ function paintChart(box, points, color, formatter, opts = {}) {
 
   const endScrub = () => {
     scrubbing = false;
+    setGestureMode('none');
     box.dataset.activeUntil = '0';
     tip.hidden = true;
     cross.setAttribute('visibility', 'hidden');
+    if (ovDot) ovDot.hidden = true;
     const last = geom[geom.length - 1];
     positionDot(last[0], last[1], false);
     for (const m of modalLives) m.el.innerHTML = m.orig;
     if (portLiveEl && origPortText) portLiveEl.innerHTML = origPortText;
+    if (onScrub) onScrub(null);
+  };
+
+  const resolveGestureIntent = (x, y) => {
+    const dx = x - gestureStartX;
+    const dy = y - gestureStartY;
+    if (Math.max(Math.abs(dx), Math.abs(dy)) < 7) return 'pending';
+    if (Math.abs(dy) > Math.abs(dx) * 1.1) return 'sheet';
+    return 'scrub';
   };
 
   box.onpointerdown = e => {
+    if (e.pointerType === 'touch' && isDetailSheetChart()) {
+      gestureStartX = e.clientX;
+      gestureStartY = e.clientY;
+      setGestureMode('pending');
+      return;
+    }
+    if (e.pointerType === 'touch') {
+      setGestureMode('scrub');
+      scrubbing = true;
+      moveClientX(e.clientX);
+      return;
+    }
+    setGestureMode('scrub');
     scrubbing = true;
     moveClientX(e.clientX);
     try { box.setPointerCapture(e.pointerId); } catch {}
   };
   box.onpointermove = e => {
-    if (!scrubbing && e.pointerType === 'touch') return;
+    if (e.pointerType === 'touch') {
+      if (gestureMode === 'sheet') return;
+      if (gestureMode === 'pending') {
+        const intent = resolveGestureIntent(e.clientX, e.clientY);
+        if (intent === 'pending') return;
+        if (intent === 'sheet') {
+          endScrub();
+          setGestureMode('sheet');
+          return;
+        }
+        setGestureMode('scrub');
+        scrubbing = true;
+      }
+      if (!scrubbing) return;
+      moveClientX(e.clientX);
+      return;
+    }
     moveClientX(e.clientX);
   };
   box.onpointerup = endScrub;
@@ -511,14 +744,36 @@ function paintChart(box, points, color, formatter, opts = {}) {
   };
   box.ontouchstart = e => {
     if (!e.touches?.length) return;
+    const t = e.touches[0];
+    gestureStartX = t.clientX;
+    gestureStartY = t.clientY;
+    if (isDetailSheetChart()) {
+      scrubbing = false;
+      setGestureMode('pending');
+      return;
+    }
+    setGestureMode('scrub');
     scrubbing = true;
-    moveClientX(e.touches[0].clientX);
+    moveClientX(t.clientX);
   };
   box.ontouchmove = e => {
     if (!e.touches?.length) return;
+    const t = e.touches[0];
+    if (gestureMode === 'sheet') return;
+    if (gestureMode === 'pending') {
+      const intent = resolveGestureIntent(t.clientX, t.clientY);
+      if (intent === 'pending') return;
+      if (intent === 'sheet') {
+        endScrub();
+        setGestureMode('sheet');
+        return;
+      }
+      setGestureMode('scrub');
+      scrubbing = true;
+    }
     if (e.cancelable) e.preventDefault();
     scrubbing = true;
-    moveClientX(e.touches[0].clientX);
+    moveClientX(t.clientX);
   };
   box.ontouchend = endScrub;
   box.ontouchcancel = endScrub;
