@@ -14,7 +14,7 @@ import {
   resetVerify,
   resetFinish
 } from '../auth/password-otp.js';
-import { googleStart, googleCallback, appAuthExchange } from '../auth/oauth.js';
+import { googleStart, googleCallback, appAuthExchange, webAuthExchange } from '../auth/oauth.js';
 import { loadData, saveData, deleteAccount, evictUserDataCache } from '../services/user-data.js';
 
 export async function handleAuthRoute(req, env, url) {
@@ -47,6 +47,7 @@ export async function handleAuthRoute(req, env, url) {
   if (p === '/api/auth/google/start' && m === 'GET') return googleStart(env, url, req);
   if (p === '/api/auth/google/callback' && m === 'GET') return googleCallback(env, url, req);
   if (p === '/api/auth/app/exchange' && m === 'POST') return appAuthExchange(req, env);
+  if (p === '/api/auth/web/exchange' && m === 'POST') return webAuthExchange(req, env, url);
   if (p === '/api/auth/logout' && m === 'POST') {
     const authHeader = req.headers.get('authorization') || '';
     const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : null;

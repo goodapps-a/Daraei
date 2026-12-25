@@ -137,6 +137,8 @@ export async function registerStart(req, env) {
   }
   await authRateLimits(req, env, email, 'reg', 3);
   await rateLimit(env, `otp_hour:${email}`, 5, 3600, true);
+  const hourKey = new Date().toISOString().slice(0, 13);
+  await rateLimit(env, `otp_reg_global_hour:${hourKey}`, 20, 3600, true);
   const ex = await env.DB.prepare('SELECT id, password_hash, google_sub FROM users WHERE email=?').bind(email).first();
   if (!ex || (!ex.password_hash && !ex.google_sub)) {
     try {
@@ -145,7 +147,8 @@ export async function registerStart(req, env) {
         email,
         'کد تأیید ثبت‌نام',
         'برای تکمیل ثبت‌نام در مالت این کد را وارد کن.',
-        await issueCode(env, email, 'register', { name, hash: await hashPassword(b.password, env) })
+        await issueCode(env, email, 'register', { name, hash: await hashPassword(b.password, env) }),
+        'register'
       );
     } catch (e) {
       throw mailFailed(e);
@@ -375,7 +378,8 @@ export async function resetStart(req, env) {
       email,
       'کد بازیابی رمز عبور',
       'برای تعیین رمز عبور جدید این کد را وارد کن.',
-      await issueCode(env, email, 'reset', null)
+      await issueCode(env, email, 'reset', null),
+      'reset'
     );
   } catch (e) {
     throw mailFailed(e);

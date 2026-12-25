@@ -84,7 +84,7 @@ export async function createPreviewContext(opts: CreatePreviewContextOptions): P
     {
       id: 'u_2',
       name: 'امیرحسین رضایی',
-      email: 'amir.financial@yahoo.com',
+      email: 'demo-user-1@example.test',
       role: 'user',
       status: 'active',
       registeredAt: '1403/06/10',
@@ -96,7 +96,7 @@ export async function createPreviewContext(opts: CreatePreviewContextOptions): P
     {
       id: 'u_3',
       name: 'سارا تهرانی',
-      email: 'sara.trader@gmail.com',
+      email: 'demo-user-2@example.test',
       role: 'user',
       status: 'active',
       registeredAt: '1403/08/22',
@@ -108,7 +108,7 @@ export async function createPreviewContext(opts: CreatePreviewContextOptions): P
     {
       id: 'u_4',
       name: 'رضا کریمی',
-      email: 'reza.crypto@outlook.com',
+      email: 'demo-user-3@example.test',
       role: 'user',
       status: 'active',
       registeredAt: '1403/09/04',
@@ -120,7 +120,7 @@ export async function createPreviewContext(opts: CreatePreviewContextOptions): P
     {
       id: 'u_5',
       name: 'مهدی زرگر',
-      email: 'mehdi.gold@gmail.com',
+      email: 'demo-user-4@example.test',
       role: 'user',
       status: 'active',
       registeredAt: '1403/10/12',

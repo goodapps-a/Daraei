@@ -33,10 +33,12 @@ import {
 } from './session.js';
 
 export const APP_AUTH_CODE_TTL_S = 60;
+const OAUTH_WEB_BIND_COOKIE = 'oauth_web_bind';
+const OAUTH_WEB_BIND_RE = /^[A-Za-z0-9_-]{32,128}$/;
 const OAUTH_CALLBACK_INFLIGHT_STALE_MS = 15000;
 const OAUTH_CALLBACK_LEASE_S = 15;
 const OAUTH_ANDROID_DUPLICATE_WINDOW_S = 15;
-const OAUTH_WEB_DUPLICATE_WINDOW_S = 10;
+const OAUTH_WEB_DUPLICATE_WINDOW_S = 15;
 const OAUTH_CALLBACK_FOLLOWER_MAX_WAIT_MS = 8500;
 const OAUTH_CALLBACK_CACHE_MAX = 200;
 
@@ -115,9 +117,9 @@ function parseSharedOAuthCallbackState(raw) {
     if (!parts[2] || !parts[3] || !parts[4]) return null;
     return { kind: 'android', codeHash: parts[2], appCodeHash: parts[3], encPayload: parts[4] };
   }
-  if (kind === 'web' && parts.length === 5) {
-    if (!parts[2] || !parts[3] || !parts[4]) return null;
-    return { kind: 'web', codeHash: parts[2], sidHash: parts[3], encPayload: parts[4] };
+  if (kind === 'web' && parts.length === 6) {
+    if (!parts[2] || !parts[3] || !parts[4] || !parts[5]) return null;
+    return { kind: 'web', codeHash: parts[2], webCodeHash: parts[3], bindHash: parts[4], encPayload: parts[5] };
   }
   if (kind === 'err' && parts.length === 4) {
     if (!parts[2] || !parts[3]) return null;
@@ -218,14 +220,19 @@ export async function googleStart(env, url, req) {
     code_challenge_method: 'S256',
     prompt: 'select_account'
   });
+  const startHeaders = new Headers({
+    location: 'https://accounts.google.com/o/oauth2/v2/auth?' + q,
+    'cache-control': 'no-store, no-cache, private, must-revalidate',
+    'referrer-policy': 'no-referrer'
+  });
+  startHeaders.append('set-cookie', `oauth_state=${state}; ${cookieOpts(url, 600)}`);
+  if (flow === 'web') {
+    const webBind = rand(32);
+    startHeaders.append('set-cookie', `${OAUTH_WEB_BIND_COOKIE}=${webBind}; ${cookieOpts(url, 600)}`);
+  }
   return new Response(null, {
     status: 302,
-    headers: {
-      location: 'https://accounts.google.com/o/oauth2/v2/auth?' + q,
-      'cache-control': 'no-store, no-cache, private, must-revalidate',
-      'referrer-policy': 'no-referrer',
-      'set-cookie': `oauth_state=${state}; ${cookieOpts(url, 600)}`
-    }
+    headers: startHeaders
   });
 }
 
@@ -250,7 +257,7 @@ export async function googleCallback(env, url, req) {
   const parsedState = state ? await verifySignedOAuthState(secret, state, now, { allowExpired: true }) : null;
   const isAndroid = parsedState?.flow === 'android';
 
-  const buildRedirectResponse = ({ location, sidCookie = null, clearStateCookie = true }) => {
+  const buildRedirectResponse = ({ location, sidCookie = null, clearStateCookie = true, clearWebBindCookie = false }) => {
     const headers = {
       location,
       'cache-control': 'no-store, no-cache, private, must-revalidate',
@@ -261,6 +268,9 @@ export async function googleCallback(env, url, req) {
     if (clearStateCookie) {
       res.headers.append('set-cookie', `oauth_state=; ${cookieOpts(url, 0)}`);
     }
+    if (clearWebBindCookie) {
+      res.headers.append('set-cookie', `${OAUTH_WEB_BIND_COOKIE}=; ${cookieOpts(url, 0)}`);
+    }
     return res;
   };
 
@@ -269,13 +279,15 @@ export async function googleCallback(env, url, req) {
     const location = isAndroid
       ? `${getAppCallbackBaseUrl(env, url)}?error=${encodeURIComponent(safeCode)}`
       : buildWebRedirectUrl(env, url, `/?auth_error=${encodeURIComponent(safeCode)}`);
-    return { ok: false, location };
+    return { ok: false, location, clearWebBindCookie: !isAndroid };
   };
 
   const fail = (errCode) => buildRedirectResponse(buildErrorOutcome(errCode));
 
   const cookieState = getCookie(req, 'oauth_state');
   const cookieMatchesState = Boolean(state && parsedState && teq(cookieState, state));
+  const webBind = !isAndroid ? String(getCookie(req, OAUTH_WEB_BIND_COOKIE) || '').trim() : '';
+  const hasValidWebBind = isAndroid || OAUTH_WEB_BIND_RE.test(webBind);
 
   if (url.searchParams.get('error')) {
     if (env.DB && cookieMatchesState) {
@@ -294,7 +306,8 @@ export async function googleCallback(env, url, req) {
     }
     return fail('state');
   }
-  if (!code || !state || !parsedState || parsedState.expired || !cookieMatchesState) return fail('invalid');
+  if (!code || !state || !parsedState || parsedState.expired || !cookieMatchesState || !hasValidWebBind) return fail('invalid');
+  const webBindHash = isAndroid ? '' : await sha256Hex(webBind);
 
   const stateHash = await sha256(state);
   const codeHashForDedup = await sha256(code);
@@ -356,33 +369,31 @@ export async function googleCallback(env, url, req) {
     }
 
     if (parsed.kind === 'web') {
-      if (isAndroid) return buildErrorOutcome('invalid');
-      if (isSessionRevoked(parsed.sidHash)) {
-        try {
-          await env.DB.prepare('DELETE FROM oauth_states WHERE state_hash=?').bind(stateHash).run();
-        } catch {}
-        return buildErrorOutcome('state');
-      }
-      let sRow = null;
+      if (isAndroid || !webBindHash || !teq(parsed.bindHash, webBindHash)) return buildErrorOutcome('invalid');
+      let webRow = null;
       try {
-        sRow = await env.DB
-          .prepare('SELECT expires_at FROM sessions WHERE id_hash=? AND expires_at>? LIMIT 1')
-          .bind(parsed.sidHash, curNow)
+        webRow = await env.DB
+          .prepare('SELECT session_id_hash FROM app_auth_codes WHERE code_hash=? AND consumed_at IS NULL AND expires_at>? LIMIT 1')
+          .bind(parsed.webCodeHash, curNow)
           .first();
       } catch {}
-      if (!sRow) {
+      if (!webRow || !webRow.session_id_hash || isSessionRevoked(webRow.session_id_hash)) {
         try {
           await env.DB.prepare('DELETE FROM oauth_states WHERE state_hash=?').bind(stateHash).run();
         } catch {}
         return buildErrorOutcome('state');
       }
-      const webToken = await decryptOAuthCallbackPayload(secret, state, code, stateHash, parsed.encPayload);
-      if (!webToken) return buildErrorOutcome('state');
-      const remainingTtl = Math.max(60, Number(sRow.expires_at) - curNow);
+      const rawExchangeCode = await decryptOAuthCallbackPayload(secret, state, code, stateHash, parsed.encPayload);
+      if (!rawExchangeCode || !isValidAppExchangeCode(rawExchangeCode)) {
+        return buildErrorOutcome('state');
+      }
+      if (!teq(await sha256Hex(rawExchangeCode), parsed.webCodeHash)) {
+        return buildErrorOutcome('state');
+      }
       return {
         ok: true,
-        location: buildWebRedirectUrl(env, url, `/#login_token=${encodeURIComponent(webToken)}`),
-        sidCookie: `sid=${webToken}; ${cookieOpts(url, remainingTtl)}`
+        location: buildWebRedirectUrl(env, url, `/#login_code=${encodeURIComponent(rawExchangeCode)}`),
+        clearWebBindCookie: false
       };
     }
 
@@ -562,11 +573,38 @@ export async function googleCallback(env, url, req) {
         return { ok: true, location };
       }
 
+      const rawWebCode = rand(32); // 256-bit browser-bound single-use code (never puts bearer token in URL)
+      const webCodeHash = await sha256Hex(rawWebCode);
+      const webTokenEnc = await encryptAppExchangeToken(secret, rawWebCode, `${webCodeHash}:web:${webBindHash}`, sess.token);
+      const webCreatedAt = nowS();
+      const webExpiresAt = webCreatedAt + APP_AUTH_CODE_TTL_S;
+      const insertWebCode = () =>
+        env.DB
+          .prepare(
+            'INSERT INTO app_auth_codes(code_hash,user_id,session_id_hash,token_enc,expires_at,created_at,consumed_at) VALUES(?,?,?,?,?,?,NULL)'
+          )
+          .bind(webCodeHash, uid, sess.sidHash, `web:${webBindHash}:${webTokenEnc}`, webExpiresAt, webCreatedAt)
+          .run();
       try {
-        const encWebToken = await encryptOAuthCallbackPayload(secret, state, code, stateHash, sess.token);
+        await insertWebCode();
+      } catch (err) {
+        if (!/no such table:\s*app_auth_codes/i.test(String(err?.message || ''))) {
+          return persistErrorState('invalid');
+        }
+        try {
+          await ensureAppAuthCodesTable(env);
+          await insertWebCode();
+        } catch {
+          return persistErrorState('invalid');
+        }
+      }
+
+      try {
+        const encWebCode = await encryptOAuthCallbackPayload(secret, state, code, stateHash, rawWebCode);
+        const dupExpiresAt = Math.min(webCreatedAt + OAUTH_WEB_DUPLICATE_WINDOW_S, webExpiresAt);
         await env.DB
           .prepare('UPDATE oauth_states SET verifier=?, expires_at=? WHERE state_hash=?')
-          .bind(`cb:web:${codeHashForDedup}:${sess.sidHash}:${encWebToken}`, nowS() + OAUTH_WEB_DUPLICATE_WINDOW_S, stateHash)
+          .bind(`cb:web:${codeHashForDedup}:${webCodeHash}:${webBindHash}:${encWebCode}`, dupExpiresAt, stateHash)
           .run();
       } catch {
         try {
@@ -576,8 +614,9 @@ export async function googleCallback(env, url, req) {
 
       return {
         ok: true,
-        location: buildWebRedirectUrl(env, url, `/#login_token=${encodeURIComponent(sess.token)}`),
-        sidCookie: sess.cookie
+        location: buildWebRedirectUrl(env, url, `/#login_code=${encodeURIComponent(rawWebCode)}`),
+        sidCookie: sess.cookie,
+        clearWebBindCookie: false
       };
     } catch {
       return persistErrorState('invalid');
@@ -628,7 +667,7 @@ export async function appAuthExchange(req, env) {
   try {
     consumed = await env.DB
       .prepare(
-        'UPDATE app_auth_codes SET consumed_at=? WHERE code_hash=? AND consumed_at IS NULL AND expires_at>? AND created_at<=? AND (expires_at - created_at)<=? RETURNING code_hash, user_id, session_id_hash, token_enc, created_at, expires_at'
+        "UPDATE app_auth_codes SET consumed_at=? WHERE code_hash=? AND consumed_at IS NULL AND expires_at>? AND created_at<=? AND (expires_at - created_at)<=? AND token_enc NOT LIKE 'web:%' RETURNING code_hash, user_id, session_id_hash, token_enc, created_at, expires_at"
       )
       .bind(now, codeHash, now, now + 5, APP_AUTH_CODE_TTL_S)
       .first();
@@ -714,6 +753,147 @@ export async function appAuthExchange(req, env) {
     },
     200
   );
+}
+
+export async function webAuthExchange(req, env, url) {
+  const secret = getAuthSecret(env);
+  if (!env || !env.DB) {
+    throw new HttpError(503, 'دیتابیس در دسترس نیست.');
+  }
+  await rateLimit(env, `ip:web_exchange:${clientIp(req)}`, 15, 300, true, { strict: true });
+
+  const b = await readJson(req);
+  const rawCode = typeof b.code === 'string' ? b.code.trim() : '';
+  const clearBindHeaders = { 'set-cookie': `${OAUTH_WEB_BIND_COOKIE}=; ${cookieOpts(url, 0)}` };
+  const reject = (status, message) => json({ ok: false, error: message }, status, clearBindHeaders);
+
+  if (!isValidAppExchangeCode(rawCode)) {
+    return reject(400, 'کد احراز هویت نامعتبر است.');
+  }
+  const webBind = String(getCookie(req, OAUTH_WEB_BIND_COOKIE) || '').trim();
+  if (!OAUTH_WEB_BIND_RE.test(webBind)) {
+    return reject(401, 'لینک ورود به این مرورگر تعلق ندارد یا منقضی شده است.');
+  }
+
+  const codeHash = await sha256Hex(rawCode);
+  const bindHash = await sha256Hex(webBind);
+  const now = nowS();
+
+  let row = null;
+  try {
+    row = await env.DB
+      .prepare(
+        'SELECT code_hash, user_id, session_id_hash, token_enc, expires_at, created_at, consumed_at FROM app_auth_codes WHERE code_hash=? LIMIT 1'
+      )
+      .bind(codeHash)
+      .first();
+  } catch (err) {
+    if (/no such table:\s*app_auth_codes/i.test(String(err?.message || ''))) {
+      return reject(401, 'کد احراز هویت نامعتبر، منقضی یا قبلاً استفاده شده است.');
+    }
+    throw new HttpError(503, 'خطا در بررسی کد احراز هویت.');
+  }
+
+  if (
+    !row ||
+    row.consumed_at !== null ||
+    Number(row.expires_at) <= now ||
+    Number(row.created_at) > now + 5 ||
+    Number(row.expires_at) - Number(row.created_at) > APP_AUTH_CODE_TTL_S
+  ) {
+    return reject(401, 'کد احراز هویت نامعتبر، منقضی یا قبلاً استفاده شده است.');
+  }
+
+  const storedEnc = String(row.token_enc || '');
+  if (!storedEnc.startsWith('web:')) {
+    return reject(401, 'کد احراز هویت نامعتبر است.');
+  }
+  const parts = storedEnc.split(':');
+  if (parts.length !== 3 || !parts[1] || !parts[2] || !teq(parts[1], bindHash)) {
+    // Reject without consuming another user's code when opened in a different browser
+    return reject(401, 'لینک ورود به این مرورگر تعلق ندارد یا منقضی شده است.');
+  }
+
+  const consumed = await env.DB
+    .prepare(
+      "UPDATE app_auth_codes SET consumed_at=?, token_enc='' WHERE code_hash=? AND consumed_at IS NULL AND expires_at>? AND created_at<=? AND (expires_at - created_at)<=? AND token_enc=? RETURNING code_hash, user_id, session_id_hash"
+    )
+    .bind(now, codeHash, now, now + 5, APP_AUTH_CODE_TTL_S, storedEnc)
+    .first();
+  if (!consumed) {
+    return reject(401, 'کد احراز هویت نامعتبر، منقضی یا قبلاً استفاده شده است.');
+  }
+
+  const sessionIdHash = String(consumed.session_id_hash || '');
+  if (!sessionIdHash || isSessionRevoked(sessionIdHash)) {
+    return reject(401, 'نشست کاربری معتبر نیست یا باطل شده است.');
+  }
+
+  let sRow = null;
+  try {
+    sRow = await env.DB
+      .prepare(
+        'SELECT s.id_hash, s.user_id, s.expires_at, u.id, u.email, u.name FROM sessions s INNER JOIN users u ON u.id = s.user_id WHERE s.id_hash=? AND s.user_id=? AND s.expires_at>? LIMIT 1'
+      )
+      .bind(sessionIdHash, consumed.user_id, now)
+      .first();
+  } catch {
+    throw new HttpError(503, 'خطا در بررسی اعتبار نشست.');
+  }
+
+  if (!sRow || !sRow.id || !sRow.email) {
+    revokeSessionHash(sessionIdHash);
+    return reject(401, 'نشست کاربری معتبر نیست یا باطل شده است.');
+  }
+
+  if (await isUserSuspended(env, sRow.id, sRow.email, true)) {
+    revokeSessionHash(sessionIdHash);
+    try {
+      await env.DB.prepare('DELETE FROM sessions WHERE id_hash=?').bind(sessionIdHash).run();
+    } catch {}
+    return reject(403, 'حساب کاربری شما مسدود شده است.');
+  }
+
+  const token = await decryptAppExchangeToken(secret, rawCode, `${codeHash}:web:${bindHash}`, parts[2]);
+  if (!token) {
+    return reject(401, 'نشست کاربری معتبر نیست یا باطل شده است.');
+  }
+
+  const verified = await verifySignedToken(env, token);
+  if (
+    !verified ||
+    !verified.sid ||
+    !verified.user ||
+    !teq(await sha256(verified.sid), sessionIdHash) ||
+    String(verified.user.id) !== String(sRow.id) ||
+    cleanEmail(verified.user.email) !== cleanEmail(sRow.email)
+  ) {
+    revokeSessionHash(sessionIdHash);
+    return reject(401, 'نشست کاربری معتبر نیست یا باطل شده است.');
+  }
+
+  const admStatus = await resolveAdminStatus(env, sRow.id, sRow.email, true);
+  const remainingTtl = Math.max(60, Number(sRow.expires_at) - now);
+  const res = json(
+    {
+      ok: true,
+      token,
+      expiresAt: Number(sRow.expires_at),
+      user: {
+        id: sRow.id,
+        email: sRow.email,
+        name: sRow.name || sRow.email.split('@')[0],
+        isAdmin: Boolean(admStatus.isAdmin),
+        isPrimaryAdmin: Boolean(admStatus.isPrimaryAdmin),
+        adminTier: admStatus.adminTier || null,
+        role: admStatus.isAdmin ? 'admin' : 'user'
+      }
+    },
+    200
+  );
+  res.headers.append('set-cookie', `sid=${token}; ${cookieOpts(url, remainingTtl)}`);
+  res.headers.append('set-cookie', `${OAUTH_WEB_BIND_COOKIE}=; ${cookieOpts(url, 0)}`);
+  return res;
 }
 
 export async function appAuthCallbackPage(req, env, url) {

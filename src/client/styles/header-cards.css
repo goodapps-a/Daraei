@@ -224,7 +224,7 @@
 #homeTopbar .brand-title {
   display: inline-flex;
   flex-direction: column;
-  align-items: center;
+  align-items: flex-start;
   justify-content: center;
   gap: 1px;
   line-height: 1;
@@ -251,14 +251,16 @@
   line-height: 1;
   color: var(--text);
   font-family: 'Inter', 'Vazirmatn', system-ui, sans-serif;
-  text-align: center;
+  text-align: right;
+  width: 100%;
 }
 #homeTopbar .brand-title-fa {
   font-size: 11px;
   font-weight: 600;
   line-height: 1.05;
   color: var(--muted);
-  text-align: center;
+  text-align: right;
+  width: 100%;
 }
 #homeTopbar.is-status-expanded .brand-title {
   max-width: 0;

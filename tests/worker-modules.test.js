@@ -5726,7 +5726,7 @@ test('worker-modules (Android Google OAuth): success, cancel, callback errors, e
     assert.equal(errIsoA.headers.get('location'), 'https://darayi.example/auth/app-callback?error=token');
     assert.equal(errIsoB.headers.get('location'), 'https://darayi.example/auth/app-callback?error=token');
 
-    // 8. Cross-isolate concurrent Web OAuth callback coalesces cleanly without plaintext token in D1
+    // 8. Cross-isolate concurrent Web OAuth callback coalesces cleanly using browser-bound one-time login_code (never bearer login_token in URL)
     const startWebCross = await worker.fetch(
       new Request('https://darayi.example/api/auth/google/start', {
         method: 'GET',
@@ -5735,13 +5735,15 @@ test('worker-modules (Android Google OAuth): success, cancel, callback errors, e
       env
     );
     const stateWebCross = new URL(startWebCross.headers.get('location')).searchParams.get('state');
+    const webBindCross = readCookieVal(startWebCross, 'oauth_web_bind');
+    assert.ok(webBindCross && webBindCross.length >= 32, 'Web OAuth start must set HttpOnly oauth_web_bind cookie');
     const stateWebCrossHash = await sha256(stateWebCross);
     const tokenCallsBeforeWebCross = tokenCalls;
     tokenDelayMs = 120;
     const webIsoAPromise = worker.fetch(
       new Request(`https://darayi.example/api/auth/google/callback?code=g_web_cross&state=${encodeURIComponent(stateWebCross)}`, {
         method: 'GET',
-        headers: { 'cf-connecting-ip': '198.51.100.8', cookie: `oauth_state=${stateWebCross}` }
+        headers: { 'cf-connecting-ip': '198.51.100.8', cookie: `oauth_state=${stateWebCross}; oauth_web_bind=${webBindCross}` }
       }),
       env
     );
@@ -5750,7 +5752,7 @@ test('worker-modules (Android Google OAuth): success, cancel, callback errors, e
     const webIsoBPromise = worker.fetch(
       new Request(`https://darayi.example/api/auth/google/callback?code=g_web_cross&state=${encodeURIComponent(stateWebCross)}`, {
         method: 'GET',
-        headers: { 'cf-connecting-ip': '198.51.100.8', cookie: `oauth_state=${stateWebCross}` }
+        headers: { 'cf-connecting-ip': '198.51.100.8', cookie: `oauth_state=${stateWebCross}; oauth_web_bind=${webBindCross}` }
       }),
       env
     );
@@ -5760,11 +5762,72 @@ test('worker-modules (Android Google OAuth): success, cancel, callback errors, e
     assert.equal(webIsoA.status, 302);
     assert.equal(webIsoB.status, 302);
     assert.equal(webIsoA.headers.get('location'), webIsoB.headers.get('location'));
-    const webTok = decodeURIComponent((webIsoA.headers.get('location') || '').slice('/#login_token='.length));
-    assert.ok(webTok && webTok.split('.').length === 3);
-    assert.equal(readCookieVal(webIsoB, 'sid'), webTok, 'Follower isolate must set matching sid session cookie');
+    const locA = webIsoA.headers.get('location') || '';
+    assert.ok(locA.startsWith('/#login_code='), 'Web callback must redirect with one-time #login_code=, never bearer #login_token=');
+    const webCode = decodeURIComponent(locA.slice('/#login_code='.length));
+    assert.ok(webCode && webCode.length >= 32);
+
+    // 8b. Cross-browser attack: opening attacker's #login_code= without matching oauth_web_bind cookie MUST fail and MUST NOT consume code
+    const crossBrowserReject = await worker.fetch(
+      new Request('https://darayi.example/api/auth/web/exchange', {
+        method: 'POST',
+        headers: { 'cf-connecting-ip': '198.51.100.9', 'content-type': 'application/json', origin: 'https://darayi.example' },
+        body: JSON.stringify({ code: webCode })
+      }),
+      env
+    );
+    assert.equal(crossBrowserReject.status, 401);
+
+    // 8c. Android /api/auth/app/exchange MUST reject web-scoped codes without consuming them
+    const wrongFlowReject = await worker.fetch(
+      new Request('https://darayi.example/api/auth/app/exchange', {
+        method: 'POST',
+        headers: { 'cf-connecting-ip': '198.51.100.9', 'content-type': 'application/json' },
+        body: JSON.stringify({ code: webCode })
+      }),
+      env
+    );
+    assert.equal(wrongFlowReject.status, 401);
+
+    // 8d. Originating browser with matching oauth_web_bind exchanges code exactly once
+    const webExchangeOk = await worker.fetch(
+      new Request('https://darayi.example/api/auth/web/exchange', {
+        method: 'POST',
+        headers: {
+          'cf-connecting-ip': '198.51.100.8',
+          'content-type': 'application/json',
+          origin: 'https://darayi.example',
+          cookie: `oauth_web_bind=${webBindCross}`
+        },
+        body: JSON.stringify({ code: webCode })
+      }),
+      env
+    );
+    assert.equal(webExchangeOk.status, 200);
+    const webExchangeJson = await webExchangeOk.json();
+    assert.equal(webExchangeJson.ok, true);
+    assert.ok(webExchangeJson.token && webExchangeJson.token.split('.').length === 3);
+    assert.equal(readCookieVal(webExchangeOk, 'sid'), webExchangeJson.token);
+    assert.equal(readCookieVal(webExchangeOk, 'oauth_web_bind'), '');
+
     const webStateRow = db.prepare('SELECT * FROM oauth_states WHERE state_hash=?').get(stateWebCrossHash);
-    assert.equal(JSON.stringify(webStateRow).includes(webTok), false, 'Plaintext web session token must NEVER be stored in oauth_states');
+    assert.equal(JSON.stringify(webStateRow).includes(webExchangeJson.token), false, 'Plaintext web session token must NEVER be stored in oauth_states');
+
+    // 8e. Replaying the consumed login_code MUST fail
+    const webExchangeReplay = await worker.fetch(
+      new Request('https://darayi.example/api/auth/web/exchange', {
+        method: 'POST',
+        headers: {
+          'cf-connecting-ip': '198.51.100.8',
+          'content-type': 'application/json',
+          origin: 'https://darayi.example',
+          cookie: `oauth_web_bind=${webBindCross}`
+        },
+        body: JSON.stringify({ code: webCode })
+      }),
+      env
+    );
+    assert.equal(webExchangeReplay.status, 401);
   } finally {
     globalThis.fetch = origFetch;
   }
@@ -6144,16 +6207,20 @@ test('worker-modules: WEB_APP_URL routes Web OAuth, CORS/CSRF, alerts email, and
     const webGoogleUrl = new URL(webStartRes.headers.get('location'));
     assert.equal(webGoogleUrl.searchParams.get('redirect_uri'), `${WEB_ORIGIN}/api/auth/google/callback`);
     const webState = webGoogleUrl.searchParams.get('state');
+    const webBindCookie = (webStartRes.headers.getSetCookie?.() || [webStartRes.headers.get('set-cookie') || ''])
+      .map((raw) => /(?:^|;\s*)oauth_web_bind=([^;]*)/.exec(raw)?.[1])
+      .find(Boolean);
+    assert.ok(webBindCookie, 'Web OAuth start must set oauth_web_bind cookie');
 
     const webCbRes = await worker.fetch(
       new Request(`${WEB_ORIGIN}/api/auth/google/callback?code=g_web_ok&state=${encodeURIComponent(webState)}`, {
         method: 'GET',
-        headers: { 'cf-connecting-ip': '203.0.113.10', cookie: `oauth_state=${webState}` }
+        headers: { 'cf-connecting-ip': '203.0.113.10', cookie: `oauth_state=${webState}; oauth_web_bind=${webBindCookie}` }
       }),
       env
     );
     assert.equal(webCbRes.status, 302);
-    assert.ok((webCbRes.headers.get('location') || '').startsWith(`${WEB_ORIGIN}/#login_token=`));
+    assert.ok((webCbRes.headers.get('location') || '').startsWith(`${WEB_ORIGIN}/#login_code=`));
     assert.equal(tokenRedirects[0], `${WEB_ORIGIN}/api/auth/google/callback`);
 
     // Web OAuth cancellation redirects to WEB_APP_URL/?auth_error=denied (never APP_URL)
@@ -6399,6 +6466,91 @@ test('worker-modules (showcase): TRY 1M serves from KV bundle with 0 D1 SELECT q
     globalThis.fetch = origFetch;
     Date.now = origDateNow;
   }
+});
+
+test('worker-modules: reserved email quota pools and alerts never silently set triggered_at on delivery failure', async () => {
+  __resetWorkerStateForTests();
+  const mailMod = await import('../src/worker/services/mail.js');
+  const { resolveHistoryAndOpsDbs } = await import('../src/worker/db/market-history-store.js');
+  assert.ok(mailMod.DAILY_REGISTER_EMAIL_CAP < mailMod.DAILY_AUTH_EMAIL_CAP);
+  assert.ok(mailMod.DAILY_AUTH_EMAIL_CAP < mailMod.DAILY_TOTAL_EMAIL_CAP);
+
+  const schemaSql = fs.readFileSync(path.join(rootDir, 'schema.sql'), 'utf8');
+  const DB = createSqliteD1(schemaSql);
+  const db = DB.raw;
+  const nowSec = Math.floor(Date.now() / 1000);
+  const dayKey = new Date().toISOString().slice(0, 10);
+
+  // Exhaust registration daily bucket completely -> reset and alert MUST still be allowed
+  db.prepare('INSERT INTO rate_limits (k, count, reset_at) VALUES (?, ?, ?)').run(
+    `email_register_daily:${dayKey}`,
+    mailMod.DAILY_REGISTER_EMAIL_CAP,
+    nowSec + 86400
+  );
+  const env = {
+    DB,
+    MAIL_WEBHOOK_URL: 'https://mail.example.com/hook',
+    MAIL_WEBHOOK_SECRET: 'hook-secret-test',
+    WEB_APP_URL: 'https://malet.ir'
+  };
+  await assert.rejects(
+    () => mailMod.consumeDailyEmailQuota(env, false, 'register'),
+    (err) => err && err.code === 'MAIL_QUOTA_EXCEEDED' && err.status === 429
+  );
+  // Password reset & alert categories still pass
+  await mailMod.consumeDailyEmailQuota(env, false, 'reset');
+  await mailMod.consumeDailyEmailQuota(env, true, 'alert');
+
+  // Exhaust total daily email quota so alert hits quota failure -> must NOT set triggered_at and must NOT increment attempts
+  db.prepare('INSERT OR REPLACE INTO rate_limits (k, count, reset_at) VALUES (?, ?, ?)').run(
+    `email_total_daily:${dayKey}`,
+    mailMod.DAILY_TOTAL_EMAIL_CAP,
+    nowSec + 86400
+  );
+  db.prepare('INSERT INTO users(id, email, name, created_at) VALUES (?, ?, ?, ?)').run('u_q_1', 'demo-alert@example.test', 'Alert User', nowSec);
+  db.prepare('INSERT INTO alerts(id, user_id, asset_id, direction, price, attempts, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)').run(
+    'al_q_1',
+    'u_q_1',
+    'usd',
+    'above',
+    90000,
+    4,
+    nowSec - 60
+  );
+  await checkAlerts(env, {
+    usd: { price: 92000, unit: 'IRT', kind: 'domestic', src: 'bonbast', t: nowSec, sourceTimestamp: nowSec, receivedAt: nowSec }
+  });
+  const afterQuota = db.prepare('SELECT triggered_at, attempts FROM alerts WHERE id=?').get('al_q_1');
+  assert.equal(afterQuota.triggered_at, null, 'Quota failure must NEVER mark alert triggered_at');
+  assert.equal(afterQuota.attempts, 4, 'Quota failure must NOT burn alert retry attempts');
+
+  // Transient webhook 500 failure on 5th attempt -> still MUST NOT set triggered_at!
+  db.prepare('DELETE FROM rate_limits WHERE k=?').run(`email_total_daily:${dayKey}`);
+  db.prepare('UPDATE alert_delivery SET retry_at=0, lease_until=0 WHERE alert_id=?').run('al_q_1');
+  __resetWorkerStateForTests();
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async () => new Response(JSON.stringify({ ok: false, error: 'temp' }), { status: 500 });
+  try {
+    await checkAlerts(env, {
+      usd: { price: 92000, unit: 'IRT', kind: 'domestic', src: 'bonbast', t: nowSec, sourceTimestamp: nowSec, receivedAt: nowSec }
+    });
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+  const afterFail5 = db.prepare('SELECT triggered_at, attempts FROM alerts WHERE id=?').get('al_q_1');
+  assert.equal(afterFail5.triggered_at, null, 'Transient failure on attempt 5 must NEVER silently mark alert as triggered');
+  assert.equal(afterFail5.attempts, 5);
+
+  // resolveHistoryAndOpsDbs enables durable mirror failure ledger by default in dual mode
+  const dualResolved = resolveHistoryAndOpsDbs({
+    DB,
+    MARKET_HISTORY_DB_MODE: 'dual',
+    TURSO_MARKET_DB_URL: 'libsql://example-market.turso.io',
+    TURSO_MARKET_AUTH_TOKEN: 'dummy-token-for-unit-test'
+  });
+  assert.equal(dualResolved.mode, 'dual');
+  assert.equal(dualResolved.usesTurso, true);
+  assert.equal(dualResolved.ledgerActive, true);
 });
 
 

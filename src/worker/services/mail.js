@@ -3,19 +3,48 @@ import { isSafePublicUrl } from '../../shared/security/index.js';
 import { esc, HttpError } from '../http.js';
 import { rateLimit } from '../db/rate-limit.js';
 
-export const DAILY_AUTH_EMAIL_CAP = 80; // سقف روزانه ایمیل‌های احراز هویت برای حفظ حداقل ۲۰ سهمیه از ۱۰۰ ایمیل روزانه Apps Script جهت هشدار قیمت‌ها
+export const DAILY_REGISTER_EMAIL_CAP = 50; // سقف روزانه ایمیل‌های ثبت‌نام تا ثبت‌نام جعلی نتواند سهمیه بازیابی رمز یا هشدار قیمت‌ها را مصرف کند
+export const DAILY_AUTH_EMAIL_CAP = 75; // سقف روزانه کل ایمیل‌های احراز هویت (ثبت‌نام + بازیابی رمز) برای حفظ حداقل ۲۳ سهمیه جهت هشدار قیمت‌ها
 export const DAILY_TOTAL_EMAIL_CAP = 98;
 
-export async function consumeDailyEmailQuota(env, isAlert = false) {
-  const dayKey = new Date().toISOString().slice(0, 10);
-  if (!isAlert) {
-    await rateLimit(env, `email_auth_daily:${dayKey}`, DAILY_AUTH_EMAIL_CAP, 86400, true);
-  }
-  await rateLimit(env, `email_total_daily:${dayKey}`, DAILY_TOTAL_EMAIL_CAP, 86400, true);
+function makeMailQuotaError(bucket, retryAfterSec = 3600) {
+  const err = new HttpError(429, 'سهمیه روزانه ارسال ایمیل موقتاً تکمیل شده است؛ لطفاً کمی بعد دوباره تلاش کنید.');
+  err.code = 'MAIL_QUOTA_EXCEEDED';
+  err.bucket = bucket;
+  err.retryAfterSec = retryAfterSec;
+  return err;
 }
 
-export async function sendMail(env, { to, subject, html, text, deliveryId, isAlert = false }) {
-  await consumeDailyEmailQuota(env, isAlert);
+export async function consumeDailyEmailQuota(env, isAlert = false, category = '') {
+  const dayKey = new Date().toISOString().slice(0, 10);
+  const resolvedCategory = category || (isAlert ? 'alert' : 'auth');
+  const nextUtcMidnightSec = Math.max(60, Math.ceil((Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth(), new Date().getUTCDate() + 1) - Date.now()) / 1000));
+  if (resolvedCategory === 'register') {
+    try {
+      await rateLimit(env, `email_register_daily:${dayKey}`, DAILY_REGISTER_EMAIL_CAP, 86400, true);
+    } catch (e) {
+      if (e instanceof HttpError && e.status === 429) throw makeMailQuotaError('register_daily', nextUtcMidnightSec);
+      throw e;
+    }
+  }
+  if (resolvedCategory !== 'alert') {
+    try {
+      await rateLimit(env, `email_auth_daily:${dayKey}`, DAILY_AUTH_EMAIL_CAP, 86400, true);
+    } catch (e) {
+      if (e instanceof HttpError && e.status === 429) throw makeMailQuotaError('auth_daily', nextUtcMidnightSec);
+      throw e;
+    }
+  }
+  try {
+    await rateLimit(env, `email_total_daily:${dayKey}`, DAILY_TOTAL_EMAIL_CAP, 86400, true);
+  } catch (e) {
+    if (e instanceof HttpError && e.status === 429) throw makeMailQuotaError('total_daily', nextUtcMidnightSec);
+    throw e;
+  }
+}
+
+export async function sendMail(env, { to, subject, html, text, deliveryId, isAlert = false, category = '' }) {
+  await consumeDailyEmailQuota(env, isAlert, category);
   const fromAddress = env.MAIL_FROM || 'مالت <onboarding@resend.dev>';
   if (env.MAIL_WEBHOOK_URL && env.MAIL_WEBHOOK_SECRET) {
     if (!isSafePublicUrl(env.MAIL_WEBHOOK_URL)) throw new Error('unsafe_webhook_url');
@@ -67,13 +96,14 @@ export const codeMail = (title, intro, code) =>
     `<p style="color:#444;line-height:1.9">${esc(intro)}</p><p style="font-size:30px;letter-spacing:8px;font-weight:800;direction:ltr;text-align:center;background:#f5f5f0;border-radius:12px;padding:14px;margin:16px 0">${esc(code)}</p><p style="font-size:12px;color:#8a8f88">این کد ۱۰ دقیقه معتبر است. آن را با کسی به اشتراک نگذار.</p>`
   );
 
-export const mailCode = (env, to, subject, intro, code) =>
+export const mailCode = (env, to, subject, intro, code, category = 'auth') =>
   sendMail(env, {
     to,
     subject,
     text: `${intro}\n\n${code}\n\n(۱۰ دقیقه معتبر است)`,
     html: codeMail(subject, intro, code),
-    isAlert: false
+    isAlert: false,
+    category
   });
 
 export const mailFailed = (e) => {

@@ -696,13 +696,18 @@ export function createMarketHistoryStore(env, opts = {}) {
  * and historyDb (source_history_daily, price_history_daily) in src/shared/catalog/importer.js.
  */
 export function resolveHistoryAndOpsDbs(env, opts = {}) {
-  const store = createMarketHistoryStore(env, opts);
+  const store = createMarketHistoryStore(env, {
+    ...opts,
+    persistMirrorFailures: opts.persistMirrorFailures ?? true
+  });
   return {
     mode: store.mode,
     opsDb: store.opsDb,
     historyDb: store.historyDb,
     tursoConfigured: store.tursoConfigured,
     usesTurso: store.usesTurso,
+    ledgerActive: store.ledgerActive,
+    ledgerStatus: store.ledgerStatus,
     boundary: IMPORTER_DB_BOUNDARY
   };
 }

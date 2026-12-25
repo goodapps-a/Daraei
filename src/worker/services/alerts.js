@@ -38,7 +38,7 @@ export async function checkAlerts(env, items) {
   const canSendMail = Boolean((env.MAIL_WEBHOOK_URL && env.MAIL_WEBHOOK_SECRET) || env.RESEND_API_KEY || env.EMAIL);
   let sent = 0;
   const alertQuery =
-    "SELECT a.id,a.user_id,a.asset_id,a.direction,a.price,a.attempts,COALESCE(c.currency,'IRT') AS currency,COALESCE(g.version,'legacy') AS version,u.email,u.name FROM alerts a LEFT JOIN alert_units c ON c.alert_id=a.id LEFT JOIN alert_state g ON g.alert_id=a.id JOIN users u ON u.id=a.user_id LEFT JOIN alert_delivery d ON d.alert_id=a.id WHERE a.triggered_at IS NULL AND a.attempts<5 AND COALESCE(d.retry_at,0)<=? AND COALESCE(d.lease_until,0)<=?";
+    "SELECT a.id,a.user_id,a.asset_id,a.direction,a.price,a.attempts,COALESCE(c.currency,'IRT') AS currency,COALESCE(g.version,'legacy') AS version,u.email,u.name FROM alerts a LEFT JOIN alert_units c ON c.alert_id=a.id LEFT JOIN alert_state g ON g.alert_id=a.id JOIN users u ON u.id=a.user_id LEFT JOIN alert_delivery d ON d.alert_id=a.id WHERE a.triggered_at IS NULL AND a.attempts<12 AND COALESCE(d.retry_at,0)<=? AND COALESCE(d.lease_until,0)<=?";
   let rows;
   try {
     rows = (await env.DB.prepare(alertQuery).bind(t, t).all()).results;
@@ -115,15 +115,25 @@ export async function checkAlerts(env, items) {
       await bumpAlertRev(a.user_id);
       sent++;
     } catch (e) {
-      console.error('alert mail failed', e.message);
-      await env.DB.batch([
-        env.DB
-          .prepare('UPDATE alerts SET attempts=attempts+1,triggered_at=CASE WHEN attempts+1>=5 THEN ? ELSE triggered_at END WHERE id=?')
-          .bind(t, a.id),
+      console.error('alert mail failed', e?.message);
+      const isQuotaErr = Boolean(e && (e.code === 'MAIL_QUOTA_EXCEEDED' || e.status === 429));
+      const retryDelaySec = isQuotaErr
+        ? Math.min(21600, Math.max(900, Number(e.retryAfterSec) || 3600))
+        : Math.min(21600, 60 * 2 ** Math.min(Number(a.attempts) || 0, 8));
+      // Never mark triggered_at on a delivery failure so undelivered alerts are not silently dropped
+      const ops = [
         env.DB
           .prepare('UPDATE alert_delivery SET lease_until=0,retry_at=? WHERE alert_id=?')
-          .bind(t + Math.min(3600, 60 * 2 ** a.attempts), a.id)
-      ]);
+          .bind(t + retryDelaySec, a.id)
+      ];
+      if (!isQuotaErr) {
+        ops.unshift(
+          env.DB
+            .prepare('UPDATE alerts SET attempts=attempts+1 WHERE id=? AND triggered_at IS NULL')
+            .bind(a.id)
+        );
+      }
+      await env.DB.batch(ops);
       await bumpAlertRev(a.user_id);
     }
   }
