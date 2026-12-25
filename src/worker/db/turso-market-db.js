@@ -216,7 +216,20 @@ export function encodeHranaValue(value) {
         executionState: 'not_executed'
       });
     }
-    if (Number.isInteger(value) && Number.isSafeInteger(value) && !Object.is(value, -0)) {
+    if (Object.is(value, -0)) {
+      return { type: 'float', value: -0 };
+    }
+    if (Number.isInteger(value)) {
+      if (!Number.isSafeInteger(value)) {
+        throw new TursoDatabaseError(
+          'مقدار عدد صحیح خارج از محدوده امن JavaScript است و برای جلوگیری از افت دقت نباید به float تبدیل شود؛ از BigInt استفاده کنید.',
+          {
+            code: 'TURSO_BIND_ERROR',
+            stage: 'bind',
+            executionState: 'not_executed'
+          }
+        );
+      }
       return { type: 'integer', value: String(value) };
     }
     return { type: 'float', value };
@@ -507,7 +520,7 @@ const WRITE_DML_KEYWORDS = new Set(['INSERT', 'UPDATE', 'DELETE', 'REPLACE']);
  * - multi-line block comments (/* ... *\/)
  * - unquoted SQL keyword words and key punctuation
  */
-export function tokenizeSql(sql) {
+export function tokenizeSql(sql, { includeRaw = false } = {}) {
   const input = String(sql ?? '');
   const len = input.length;
   const tokens = [];
@@ -554,10 +567,12 @@ export function tokenizeSql(sql) {
     // Single-quoted string literal (real SQLite semantics: '' doubled quotes only; backslash is literal)
     if (ch === "'") {
       i += 1;
+      let rawVal = includeRaw ? '' : null;
       let closed = false;
       while (i < len) {
         if (input[i] === "'") {
           if (input[i + 1] === "'") {
+            if (includeRaw) rawVal += "'";
             i += 2;
             continue;
           }
@@ -565,13 +580,14 @@ export function tokenizeSql(sql) {
           closed = true;
           break;
         }
+        if (includeRaw) rawVal += input[i];
         i += 1;
       }
       if (!closed) {
         unterminated = true;
         break;
       }
-      tokens.push({ type: 'string' });
+      tokens.push(includeRaw ? { type: 'string', value: rawVal } : { type: 'string' });
       continue;
     }
 
@@ -1050,17 +1066,32 @@ export function sqlExpectsRows(sql) {
   return analyzeSqlStatement(sql).expectsRows;
 }
 
-function extractRemoteError(errObj, fallbackMsg) {
-  const msg =
+export function sanitizeSensitiveText(raw, secretToken = '', maxLen = 240) {
+  let text = String(raw ?? '');
+  if (secretToken && secretToken.length >= 4 && text.includes(secretToken)) {
+    text = text.split(secretToken).join('[REDACTED]');
+  }
+  return text
+    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]')
+    .replace(/(authorization\s*[:=]\s*)[^\s,;]+/gi, '$1[REDACTED]')
+    .replace(/([?&](?:auth_?token|token|api_?key|key|secret)=)[^&\s]+/gi, '$1[REDACTED]')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, maxLen);
+}
+
+function extractRemoteError(errObj, fallbackMsg, secretToken = '') {
+  const rawMsg =
     errObj && typeof errObj === 'object' && typeof errObj.message === 'string' && errObj.message.trim()
       ? errObj.message.trim()
       : fallbackMsg;
+  const msg = sanitizeSensitiveText(rawMsg, secretToken, 240);
   const remoteCode =
     errObj && typeof errObj === 'object' && typeof errObj.code === 'string' ? errObj.code : null;
   return { msg, remoteCode };
 }
 
-function validatePipelineResponseEnvelope(data, expectedLength) {
+function validatePipelineResponseEnvelope(data, expectedLength, secretToken = '') {
   if (!data || typeof data !== 'object' || !Array.isArray(data.results)) {
     throw new TursoDatabaseError('ساختار اصلی پاسخ Hrana v2 نامعتبر است (فیلد results موجود نیست).', {
       code: 'TURSO_INVALID_RESPONSE',
@@ -1086,7 +1117,7 @@ function validatePipelineResponseEnvelope(data, expectedLength) {
       });
     }
     if (entry.type === 'error') {
-      const { msg, remoteCode } = extractRemoteError(entry.error, `خطای اجرای مرحله ${i} در Pipeline.`);
+      const { msg, remoteCode } = extractRemoteError(entry.error, `خطای اجرای مرحله ${i} در Pipeline.`, secretToken);
       throw new TursoDatabaseError(msg, {
         code: 'TURSO_PIPELINE_ERROR',
         stage: 'pipeline',
@@ -1202,17 +1233,7 @@ export function createTursoMarketDb({
   }
 
   function sanitizeSensitiveErrorText(raw, maxLen = 240) {
-    let text = String(raw ?? '');
-    if (token && token.length >= 4 && text.includes(token)) {
-      text = text.split(token).join('[REDACTED]');
-    }
-    return text
-      .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]')
-      .replace(/(authorization\s*[:=]\s*)[^\s,;]+/gi, '$1[REDACTED]')
-      .replace(/([?&](?:auth_?token|token|api_?key|key|secret)=)[^&\s]+/gi, '$1[REDACTED]')
-      .replace(/\s+/g, ' ')
-      .trim()
-      .slice(0, maxLen);
+    return sanitizeSensitiveText(raw, token, maxLen);
   }
 
   async function sendPipeline(requests) {
@@ -1406,7 +1427,7 @@ export function createTursoMarketDb({
         });
       }
 
-      validatePipelineResponseEnvelope(data, requests.length);
+      validatePipelineResponseEnvelope(data, requests.length, token);
       if (timedOut || controller?.signal?.aborted) {
         throw new TursoDatabaseError(`زمان انتظار اعتبارسنجی پاسخ Turso تمام شد (${effectiveTimeoutMs}ms).`, {
           code: 'TURSO_TIMEOUT',
@@ -1564,7 +1585,8 @@ export function createTursoMarketDb({
               : null;
           const { msg, remoteCode } = extractRemoteError(
             stepErrors[i],
-            `اجرای batch در مرحله ${i} شکست خورد.`
+            `اجرای batch در مرحله ${i} شکست خورد.`,
+            token
           );
           throw new TursoDatabaseError(msg, {
             code: 'TURSO_BATCH_STEP_ERROR',

@@ -22,7 +22,8 @@ import {
   extractSqlTableNames,
   analyzeSqlStatement,
   isWriteSql,
-  sqlExpectsRows
+  sqlExpectsRows,
+  sanitizeSensitiveText
 } from '../src/worker/db/turso-market-db.js';
 
 import {
@@ -42,9 +43,16 @@ import {
 
 import {
   MIRROR_FAILURE_KEY_PREFIX,
+  RECONCILIATION_SCHEMA_VERSION,
+  HARD_MAX_RECONCILE_ROWS,
+  HARD_MAX_PAGE_SIZE,
   MARKET_HISTORY_TABLE_SPECS,
   canonicalSerializeValue,
+  compareSqlScalar,
   valuesEqual,
+  sanitizeScalarKey,
+  sanitizeLogicalKeys,
+  analyzeLogicalWrite,
   extractLogicalKeysFromSql,
   createMirrorFailureLedger,
   summarizeTableForReconciliation,
@@ -2208,19 +2216,20 @@ test('stage 2 mirror ledger: deduplicates failures in real kv table, redacts sec
   ]);
 
   // Verify ledger entries in real kv table:
-  // - run/all/first have exact extracted logical keys -> status 'pending', replayable: true
-  // - batch/exec cannot map to a single logical key -> status 'unknown_key', replayable: false
+  // - run/all/first have exact extracted logical keys -> status 'pending', keyExact: true, replayEligible: true, replayable: false (no auto-replay executor in Phase 1)
+  // - batch/exec cannot map to a single logical key -> status 'unknown_key', keyExact: false, replayEligible: false, replayable: false
   const allEntries = await ledger.listFailures();
   assert.equal(allEntries.length, 5);
   const pending = allEntries.filter((i) => i.status === 'pending');
   const unknownKey = allEntries.filter((i) => i.status === 'unknown_key');
   assert.equal(pending.length, 3);
   assert.equal(unknownKey.length, 2);
-  assert.ok(unknownKey.every((u) => u.replayable === false && u.replayMode === 'manual_reconcile_only'));
+  assert.ok(unknownKey.every((u) => u.keyExact === false && u.replayEligible === false && u.replayable === false && u.replayMode === 'manual_reconcile_only'));
   for (const item of allEntries) {
     assert.ok(item.id.startsWith(MIRROR_FAILURE_KEY_PREFIX));
     assert.ok(item.sqlHash && item.sqlHash.length >= 16);
     assert.ok(item.tables.includes('price_history_v2'));
+    assert.equal(item.replayable, false, 'Phase 1 has no auto-replay executor so replayable must honestly be false');
     assert.equal(JSON.stringify(item).includes('super-secret-jwt-token'), false);
     assert.equal(JSON.stringify(item).includes('batch-secret'), false);
     assert.equal(JSON.stringify(item).includes('exec-secret'), false);
@@ -2229,13 +2238,18 @@ test('stage 2 mirror ledger: deduplicates failures in real kv table, redacts sec
 
   const runItem = pending.find((i) => i.op === 'run');
   assert.equal(runItem.attempts, 2);
-  assert.equal(runItem.replayable, true);
-  assert.deepEqual(runItem.keys, { table: 'price_history_v2', asset_id: 'btc', t: 1000, src: 'live' });
+  assert.equal(runItem.keyExact, true);
+  assert.equal(runItem.replayEligible, true);
+  assert.equal(runItem.replayable, false);
+  assert.equal(runItem.replayMode, 'manual_reconcile_key_range');
+  assert.deepEqual(runItem.keys, { table: 'price_history_v2', asset_id: 'btc', t: 1000 });
   assert.equal(runItem.lastFailedAt - runItem.firstFailedAt, 5000);
 
   // Mark one resolved, advance time, and prune -> only resolved item removed; pending & unknown_key preserved
   const resolved = await ledger.markResolved(runItem.id, { status: 'resolved', note: 'reconciled' });
   assert.equal(resolved.status, 'resolved');
+  assert.equal(resolved.updated, true);
+  assert.equal(resolved.conflict, false);
 
   fakeNow += 10 * 24 * 60 * 60 * 1000;
   const pruneRes = await ledger.pruneResolved({ olderThanMs: 7 * 24 * 60 * 60 * 1000 });
@@ -2431,9 +2445,14 @@ test('stage 1 ledger & security audit: distinct records never merge, missing sec
   const ethEntry = entries.find((e) => e.keys?.asset_id === 'eth');
   const execEntry = entries.find((e) => e.op === 'exec');
   assert.equal(btcEntry.attempts, 2);
+  assert.equal(btcEntry.keyExact, true);
+  assert.equal(btcEntry.replayEligible, true);
+  assert.equal(btcEntry.replayable, false);
   assert.equal(ethEntry.attempts, 1);
   assert.equal(execEntry.errorCode, 'TURSO_UNSUPPORTED_OPERATION');
   assert.equal(execEntry.status, 'unknown_key');
+  assert.equal(execEntry.keyExact, false);
+  assert.equal(execEntry.replayEligible, false);
   assert.equal(execEntry.replayable, false);
 
   // Verify extractLogicalKeysFromSql returns null for unparseable/bulk SQL
@@ -2594,4 +2613,504 @@ test('stage 1 reconciliation audit: uses keyset PK pagination (no OFFSET), hashe
   tursoRaw.close();
 });
 
+// 34. Final audit: strict tokenizer-based logical key extraction across all 7 tables
+test('final audit sql logical keys: validates full composite PK across all 7 tables and fails closed on every ambiguous/invalid form', () => {
+  // All 7 real tables: valid full composite PK extraction (including quoted idents, literals, comments, ? inside string, ON CONFLICT)
+  assert.deepEqual(
+    extractLogicalKeysFromSql('INSERT INTO price_history_v2 (asset_id, t, price, src) VALUES (?, ?, ?, ?)', ['btc', 100, 50, 'live']),
+    { table: 'price_history_v2', asset_id: 'btc', t: 100 }
+  );
+  assert.deepEqual(
+    extractLogicalKeysFromSql(
+      'INSERT OR REPLACE INTO "price_history_hourly" (`asset_id`, [bucket_ts], src, price) VALUES (?, ?, ?, ?) ON CONFLICT(asset_id, bucket_ts, src) DO UPDATE SET price = excluded.price',
+      ['btc', 3600, 'tgju', 120]
+    ),
+    { table: 'price_history_hourly', asset_id: 'btc', bucket_ts: 3600, src: 'tgju' }
+  );
+  assert.deepEqual(
+    extractLogicalKeysFromSql('INSERT OR IGNORE INTO price_history_4h (asset_id, bucket_ts, price, src) VALUES (?, ?, ?, ?)', ['eth', 14400, 3000, 'live']),
+    { table: 'price_history_4h', asset_id: 'eth', bucket_ts: 14400 }
+  );
+  assert.deepEqual(
+    extractLogicalKeysFromSql('INSERT INTO price_history_8h (asset_id, bucket_ts, price, src) VALUES (?, ?, ?, ?)', ['sol', 28800, 150, 'live']),
+    { table: 'price_history_8h', asset_id: 'sol', bucket_ts: 28800 }
+  );
+  assert.deepEqual(
+    extractLogicalKeysFromSql("INSERT INTO price_history_daily (asset_id, day_ts, src, price) VALUES ('gold_18', 1700000000, 'tgju', 3000)", []),
+    { table: 'price_history_daily', asset_id: 'gold_18', day_ts: 1700000000, src: 'tgju' }
+  );
+  assert.deepEqual(
+    extractLogicalKeysFromSql('INSERT INTO price_history_3d (asset_id, bucket_ts, price, src) VALUES (?, ?, ?, ?)', ['btc', 259200, 50000, 'live']),
+    { table: 'price_history_3d', asset_id: 'btc', bucket_ts: 259200 }
+  );
+  assert.deepEqual(
+    extractLogicalKeysFromSql(
+      "INSERT INTO source_history_daily (asset_id, day_ts, source, quality) VALUES (?, ?, ?, 'ok?still?text') /* ? comment */",
+      ['usd', 1700000000, 'tabloo']
+    ),
+    { table: 'source_history_daily', asset_id: 'usd', day_ts: 1700000000, source: 'tabloo' }
+  );
+
+  // Placeholders in SET before WHERE + '?' inside string literal in SET/WHERE must NOT shift param index
+  assert.deepEqual(
+    extractLogicalKeysFromSql(
+      "UPDATE price_history_hourly SET price = ?, updated_at = ? /* ? */ WHERE asset_id = 'a?b' AND bucket_ts = ? AND src = ?",
+      [111, 222, 3600, 'live']
+    ),
+    { table: 'price_history_hourly', asset_id: 'a?b', bucket_ts: 3600, src: 'live' }
+  );
+
+  // Exact DELETE analyzes as opKind='delete' with exact key
+  const delAnalysis = analyzeLogicalWrite(
+    'DELETE FROM source_history_daily WHERE asset_id = ? AND day_ts = ? AND source = ?',
+    ['gold_18', 1700000000, 'tabloo']
+  );
+  assert.equal(delAnalysis.opKind, 'delete');
+  assert.deepEqual(delAnalysis.exactKey, { table: 'source_history_daily', asset_id: 'gold_18', day_ts: 1700000000, source: 'tabloo' });
+
+  // Incomplete composite PKs MUST return null
+  assert.equal(extractLogicalKeysFromSql('DELETE FROM price_history_hourly WHERE asset_id = ? AND bucket_ts = ?', ['btc', 3600]), null);
+  assert.equal(extractLogicalKeysFromSql('DELETE FROM price_history_daily WHERE asset_id = ? AND day_ts = ?', ['btc', 86400]), null);
+  assert.equal(extractLogicalKeysFromSql('DELETE FROM source_history_daily WHERE asset_id = ? AND day_ts = ?', ['usd', 86400]), null);
+  assert.equal(extractLogicalKeysFromSql('INSERT INTO price_history_hourly (asset_id, bucket_ts, price) VALUES (?, ?, ?)', ['btc', 3600, 10]), null);
+
+  // Ambiguous SQL forms MUST fail closed
+  assert.equal(extractLogicalKeysFromSql('INSERT INTO price_history_v2 (asset_id, t, price, src) VALUES (?, ?, ?, ?), (?, ?, ?, ?)', ['btc', 1, 10, 's', 'eth', 2, 20, 's']), null);
+  assert.equal(extractLogicalKeysFromSql('INSERT INTO price_history_v2 (asset_id, t, price, src) SELECT asset_id, t, price, src FROM price_history_v2 WHERE asset_id = ?', ['btc']), null);
+  assert.equal(extractLogicalKeysFromSql('UPDATE price_history_v2 SET price = ? WHERE asset_id = ? AND t = ? OR asset_id = ?', [10, 'btc', 1, 'eth']), null);
+  assert.equal(extractLogicalKeysFromSql('UPDATE price_history_v2 SET price = ? WHERE asset_id IN (?, ?) AND t = ?', [10, 'btc', 'eth', 1]), null);
+  assert.equal(extractLogicalKeysFromSql('UPDATE price_history_v2 SET price = ? WHERE asset_id = ? AND t = (SELECT MAX(t) FROM price_history_v2)', [10, 'btc']), null);
+  assert.equal(extractLogicalKeysFromSql('UPDATE price_history_v2 SET t = ? WHERE asset_id = ? AND t = ?', [200, 'btc', 100]), null);
+  assert.equal(extractLogicalKeysFromSql('UPDATE price_history_v2 SET price = ? WHERE asset_id = ? AND t >= ?', [10, 'btc', 100]), null);
+  assert.equal(extractLogicalKeysFromSql('UPDATE price_history_v2 SET price = ? WHERE asset_id = ? AND t != ?', [10, 'btc', 100]), null);
+  assert.equal(extractLogicalKeysFromSql('DELETE FROM price_history_v2 WHERE asset_id = ? AND t = ?; DELETE FROM price_history_v2', ['btc', 100]), null);
+  assert.equal(extractLogicalKeysFromSql('DELETE FROM price_history_v2 WHERE asset_id = ?1 AND t = ?2', ['btc', 100]), null);
+  assert.equal(extractLogicalKeysFromSql('DELETE FROM price_history_v2 WHERE asset_id = :a AND t = :t', ['btc', 100]), null);
+  assert.equal(extractLogicalKeysFromSql('DELETE FROM price_history_v2 WHERE asset_id = ? AND t = ?', ['btc']), null);
+  assert.equal(extractLogicalKeysFromSql('INSERT INTO price_history_v2 (asset_id, t, price, src) VALUES (?, COALESCE(?, 1), ?, ?)', ['btc', 100, 10, 's']), null);
+  assert.equal(extractLogicalKeysFromSql('INSERT INTO price_history_v2 (asset_id, t, price, src) VALUES (?, ?, ?, ?)', [null, 100, 10, 's']), null);
+
+  // Strict scalar/key validation: NO silent truncation, NO floats/-0/unsafe ints, NO extra keys
+  const longAsset = 'a'.repeat(129);
+  assert.equal(sanitizeScalarKey(longAsset, 'text'), undefined);
+  assert.equal(extractLogicalKeysFromSql('INSERT INTO price_history_v2 (asset_id, t, price, src) VALUES (?, ?, ?, ?)', [longAsset, 100, 10, 's']), null);
+  assert.equal(sanitizeScalarKey('   ', 'text', { allowEmptyString: false }), undefined);
+  assert.equal(sanitizeScalarKey(100.5, 'int'), undefined);
+  assert.equal(sanitizeScalarKey(-0, 'int'), undefined);
+  assert.equal(sanitizeScalarKey(9007199254740992, 'int'), undefined);
+  assert.equal(sanitizeLogicalKeys({ table: 'price_history_v2', asset_id: 'btc', t: 100, src: 'extra' }), null);
+  assert.equal(sanitizeLogicalKeys({ table: 'price_history_v2', asset_id: 'btc' }), null);
+  assert.deepEqual(sanitizeLogicalKeys({ table: 'price_history_v2', asset_id: 'btc', t: 9007199254740993n }), {
+    table: 'price_history_v2',
+    asset_id: 'btc',
+    t: '9007199254740993'
+  });
+});
+
+// 35. Final audit: Mirror Failure Ledger CAS concurrency, LIKE escaping, corrupt record filtering, delete policy, and degraded health
+test('final audit mirror ledger: atomic CAS prevents lost updates/prune races, escapes LIKE wildcards, filters corrupt rows, and tracks degraded health', async () => {
+  const db = new DatabaseSync(':memory:');
+  db.exec(fs.readFileSync(D1_SCHEMA_PATH, 'utf8'));
+  const d1 = createRealSqliteD1Adapter(db);
+
+  // Inject an async yield into prepare/run to force real interleaving across concurrent calls
+  function createYieldingD1(inner) {
+    return {
+      prepare(sql) {
+        const stmt = inner.prepare(sql);
+        const wrap = (s) => ({
+          bind(...args) { return wrap(s.bind(...args)); },
+          async first(col) {
+            await Promise.resolve();
+            return s.first(col);
+          },
+          async all() {
+            await Promise.resolve();
+            return s.all();
+          },
+          async run() {
+            await Promise.resolve();
+            return s.run();
+          }
+        });
+        return wrap(stmt);
+      },
+      batch: inner.batch.bind(inner),
+      exec: inner.exec.bind(inner)
+    };
+  }
+
+  let now = 1_700_000_000_000;
+  const ledger = createMirrorFailureLedger(createYieldingD1(d1), { nowFn: () => now });
+  const sql = 'INSERT INTO price_history_v2 (asset_id, t, price, src) VALUES (?, ?, ?, ?)';
+
+  // 1) Concurrent recordFailure CAS -> ZERO lost attempts
+  const results = await Promise.all(
+    Array.from({ length: 5 }, (_, i) =>
+      ledger.recordFailure({ op: 'run', sql, params: ['btc', 100, 10 + i, 'live'], error: new Error(`fail-${i}`) })
+    )
+  );
+  assert.ok(results.every((r) => r.recorded === true));
+  const listedAfter = await ledger.listFailures();
+  assert.equal(listedAfter.length, 1);
+  assert.equal(listedAfter[0].attempts, 5, 'CAS retry loop must not lose concurrent increments');
+  assert.equal(listedAfter[0].version, 5);
+
+  // 2) Exact DELETE is marked pending/keyExact=true, replayEligible=false, replayMode='manual_delete_review'
+  const delRec = await ledger.recordFailure({
+    op: 'run',
+    sql: 'DELETE FROM price_history_v2 WHERE asset_id = ? AND t = ?',
+    params: ['eth', 200],
+    error: new Error('del fail')
+  });
+  assert.equal(delRec.record.status, 'pending');
+  assert.equal(delRec.record.keyExact, true);
+  assert.equal(delRec.record.replayEligible, false);
+  assert.equal(delRec.record.replayable, false);
+  assert.equal(delRec.record.replayMode, 'manual_delete_review');
+
+  // 3) LIKE wildcard '_' safety & corrupt JSON / mismatched id filtering
+  db.prepare('INSERT INTO kv (k, v, updated_at) VALUES (?, ?, ?)').run('tursoXmirrorYfail:fake', JSON.stringify({ id: 'tursoXmirrorYfail:fake', status: 'pending' }), now);
+  db.prepare('INSERT INTO kv (k, v, updated_at) VALUES (?, ?, ?)').run(`${MIRROR_FAILURE_KEY_PREFIX}corrupt`, '{not-json', now);
+  db.prepare('INSERT INTO kv (k, v, updated_at) VALUES (?, ?, ?)').run(`${MIRROR_FAILURE_KEY_PREFIX}mismatch`, JSON.stringify({ id: `${MIRROR_FAILURE_KEY_PREFIX}other`, status: 'pending' }), now);
+  const cleanList = await ledger.listFailures();
+  assert.equal(cleanList.length, 2, 'LIKE wildcard fake key, corrupt JSON, and id-mismatched rows must be ignored');
+
+  // 4) markResolved conflict protection with expectedVersion
+  const staleRes = await ledger.markResolved(listedAfter[0].id, { status: 'resolved', expectedVersion: 1 });
+  assert.equal(staleRes.updated, false);
+  assert.equal(staleRes.conflict, true);
+  assert.equal(staleRes.reason, 'version_mismatch');
+
+  const okRes = await ledger.markResolved(listedAfter[0].id, { status: 'resolved', expectedVersion: 5 });
+  assert.equal(okRes.updated, true);
+  assert.equal(okRes.conflict, false);
+  assert.equal(okRes.status, 'resolved');
+
+  // 5) pruneResolved snapshot DELETE protects a row concurrently reverted to pending
+  now += 10 * 24 * 60 * 60 * 1000;
+  let intercepted = false;
+  const racePruneDb = {
+    prepare(q) {
+      const s = d1.prepare(q);
+      const wrap = (stmt) => ({
+        bind(...args) { return wrap(stmt.bind(...args)); },
+        async all() {
+          const r = await stmt.all();
+          if (!intercepted && q.includes('SELECT k, v FROM kv')) {
+            intercepted = true;
+            // Concurrent new failure reverts the resolved record back to pending right before DELETE!
+            await ledger.recordFailure({ op: 'run', sql, params: ['btc', 100, 99, 'live'], error: new Error('new fail') });
+          }
+          return r;
+        },
+        async run() { return stmt.run(); },
+        async first(col) { return stmt.first(col); }
+      });
+      return wrap(s);
+    }
+  };
+  const raceLedger = createMirrorFailureLedger(racePruneDb, { nowFn: () => now });
+  const racePruneRes = await raceLedger.pruneResolved({ olderThanMs: 7 * 24 * 60 * 60 * 1000 });
+  assert.equal(racePruneRes.pruned, 0, 'Snapshot DELETE WHERE k=? AND v=? must NOT prune row reverted to pending');
+  assert.equal(racePruneRes.skippedConflict, 1);
+  const afterRace = await ledger.listFailures();
+  const btcStillThere = afterRace.find((x) => x.keys?.asset_id === 'btc');
+  assert.ok(btcStillThere && btcStillThere.status === 'pending' && btcStillThere.attempts === 6);
+
+  // 6) Concurrent double prune counts total pruned accurately (never double-counts)
+  await ledger.markResolved(btcStillThere.id, { status: 'resolved', expectedVersion: btcStillThere.version });
+  now += 10 * 24 * 60 * 60 * 1000;
+  const [p1, p2] = await Promise.all([
+    ledger.pruneResolved({ olderThanMs: 7 * 24 * 60 * 60 * 1000 }),
+    ledger.pruneResolved({ olderThanMs: 7 * 24 * 60 * 60 * 1000 })
+  ]);
+  assert.equal(p1.pruned + p2.pruned, 1, 'Double concurrent prune must remove the record once total');
+
+  // 7) Degraded ledger health + missing secondaryDb.batch() logging WITHOUT failing primary D1 writes
+  const failingOpsDb = {
+    prepare(q) {
+      if (q.includes('INTO kv') || q.includes('FROM kv') || q.includes('UPDATE kv')) {
+        return {
+          bind() { return this; },
+          async first() { throw new Error('d1 kv down'); },
+          async all() { throw new Error('d1 kv down'); },
+          async run() { throw new Error('d1 kv down'); }
+        };
+      }
+      return d1.prepare(q);
+    },
+    batch: d1.batch.bind(d1),
+    exec: d1.exec.bind(d1)
+  };
+  const noBatchTurso = {
+    prepare() {
+      return {
+        bind() { return this; },
+        async run() { throw new Error('turso down'); }
+      };
+    }
+  };
+  const degradedStore = createMarketHistoryStore(
+    { DB: failingOpsDb, MARKET_HISTORY_DB_MODE: 'dual' },
+    { tursoDb: noBatchTurso, persistMirrorFailures: true }
+  );
+  // Primary D1 write succeeds even when both Turso and ledger fail
+  const insOk = await degradedStore.historyDb.prepare(sql).bind('sol', 300, 150, 'live').run();
+  assert.equal(insOk.success, true);
+  assert.equal(degradedStore.ledgerStatus, 'degraded');
+  assert.equal(degradedStore.getLedgerHealth().usable, false);
+  assert.ok(degradedStore.getLedgerHealth().failedCount >= 1);
+
+  // Missing secondaryDb.batch() is logged as TURSO_UNSUPPORTED_OPERATION on healthy ledger
+  const healthyLedgerStore = createMarketHistoryStore(
+    { DB: d1, MARKET_HISTORY_DB_MODE: 'dual' },
+    { tursoDb: noBatchTurso, persistMirrorFailures: true }
+  );
+  await healthyLedgerStore.historyDb.batch([
+    healthyLedgerStore.historyDb.prepare(sql).bind('xrp', 400, 2, 'live')
+  ]);
+  const batchEntries = await healthyLedgerStore.mirrorLedger.listFailures();
+  const unsupportedBatch = batchEntries.find((e) => e.op === 'batch');
+  assert.ok(unsupportedBatch);
+  assert.equal(unsupportedBatch.errorCode, 'TURSO_UNSUPPORTED_OPERATION');
+  assert.equal(unsupportedBatch.status, 'unknown_key');
+  assert.equal(unsupportedBatch.replayEligible, false);
+  assert.equal(unsupportedBatch.replayable, false);
+
+  db.close();
+});
+
+// 36. Final audit: reconciliation bounds, UTF-8 BINARY collation, config-sensitive diffHash, scan drift & Phase-2 repair abort, multi-table hash guard
+test('final audit reconciliation: enforces hard bounds, matches SQLite UTF-8 order, binds diffHash to config, aborts on drift, and rejects bare multi-table hash', async () => {
+  // compareSqlScalar UTF-8 byte order vs REAL SQLite BINARY collation (non-BMP U+1F600 > U+F900 in UTF-8, opposite in UTF-16!)
+  const sortDb = new DatabaseSync(':memory:');
+  sortDb.exec('CREATE TABLE s (k TEXT PRIMARY KEY)');
+  sortDb.prepare('INSERT INTO s (k) VALUES (?)').run('\u{1F600}');
+  sortDb.prepare('INSERT INTO s (k) VALUES (?)').run('\uF900');
+  const sqliteOrder = sortDb.prepare('SELECT k FROM s ORDER BY k ASC').all().map((r) => r.k);
+  const jsOrder = ['\u{1F600}', '\uF900'].sort((a, b) => compareSqlScalar(a, b));
+  assert.deepEqual(jsOrder, sqliteOrder, 'compareSqlScalar must match SQLite UTF-8 BINARY collation for non-BMP Unicode');
+  sortDb.close();
+
+  // Exact bigint vs fractional number comparison
+  assert.equal(compareSqlScalar(1n, 1.5), -1);
+  assert.equal(compareSqlScalar(2n, 1.5), 1);
+  assert.equal(compareSqlScalar(1n, 1), 0);
+  assert.equal(compareSqlScalar(9007199254740993n, 9007199254740992), 1);
+
+  const d1Raw = new DatabaseSync(':memory:');
+  const tursoRaw = new DatabaseSync(':memory:');
+  d1Raw.exec(fs.readFileSync(D1_SCHEMA_PATH, 'utf8'));
+  tursoRaw.exec(fs.readFileSync(TURSO_MIGRATION_PATH, 'utf8'));
+  const d1 = createRealSqliteD1Adapter(d1Raw);
+  const turso = createRealSqliteD1Adapter(tursoRaw);
+
+  // Hard bounds validation
+  for (const badMax of [Infinity, -1, 1.5, 0, HARD_MAX_RECONCILE_ROWS + 1]) {
+    await assert.rejects(
+      () => reconcileTableData({ sourceDb: d1, targetDb: turso, tableName: 'price_history_v2', maxRows: badMax }),
+      /maxRows/
+    );
+  }
+  for (const badPage of [0, -5, 2.2, HARD_MAX_PAGE_SIZE + 1]) {
+    await assert.rejects(
+      () => reconcileTableData({ sourceDb: d1, targetDb: turso, tableName: 'price_history_v2', pageSize: badPage }),
+      /pageSize/
+    );
+  }
+  for (const badTol of [-1, NaN, Infinity]) {
+    await assert.rejects(
+      () => reconcileTableData({ sourceDb: d1, targetDb: turso, tableName: 'price_history_v2', floatTolerance: badTol }),
+      /floatTolerance/
+    );
+  }
+
+  // Seed data & verify config-sensitive diffHash
+  d1Raw.prepare('INSERT INTO price_history_v2 (asset_id, t, price, src) VALUES (?, ?, ?, ?)').run('btc', 100, 10, 'live');
+  d1Raw.prepare('INSERT INTO price_history_v2 (asset_id, t, price, src) VALUES (?, ?, ?, ?)').run('eth', 100, 20, 'live');
+  tursoRaw.prepare('INSERT INTO price_history_v2 (asset_id, t, price, src) VALUES (?, ?, ?, ?)').run('btc', 100, 10, 'live');
+  tursoRaw.prepare('INSERT INTO price_history_v2 (asset_id, t, price, src) VALUES (?, ?, ?, ?)').run('eth', 100, 20, 'live');
+
+  const hBtc = await reconcileTableData({ sourceDb: d1, targetDb: turso, tableName: 'price_history_v2', assetId: 'btc' });
+  const hEth = await reconcileTableData({ sourceDb: d1, targetDb: turso, tableName: 'price_history_v2', assetId: 'eth' });
+  const hTol = await reconcileTableData({ sourceDb: d1, targetDb: turso, tableName: 'price_history_v2', assetId: 'btc', floatTolerance: 0.5 });
+  const hRange = await reconcileTableData({ sourceDb: d1, targetDb: turso, tableName: 'price_history_v2', assetId: 'btc', fromTs: 50, toTs: 150 });
+  assert.equal(hBtc.schemaVersion, RECONCILIATION_SCHEMA_VERSION);
+  assert.equal(hBtc.sharedAtomicSnapshot, false);
+  assert.notEqual(hBtc.diffHash, hEth.diffHash, 'diffHash must vary with assetId filter');
+  assert.notEqual(hBtc.diffHash, hTol.diffHash, 'diffHash must vary with floatTolerance');
+  assert.notEqual(hBtc.diffHash, hRange.diffHash, 'diffHash must vary with fromTs/toTs filter');
+
+  // Mid-scan insert/delete -> scanConsistent: false, inSync: false, blocks repair
+  let mutatedMidScan = false;
+  const mutatingSrc = {
+    prepare(sql) {
+      const s = d1.prepare(sql);
+      const wrap = (stmt) => ({
+        bind(...args) { return wrap(stmt.bind(...args)); },
+        async first(col) { return stmt.first(col); },
+        async run() { return stmt.run(); },
+        async all() {
+          const r = await stmt.all();
+          if (!mutatedMidScan && sql.includes('ORDER BY asset_id, t ASC LIMIT ?')) {
+            mutatedMidScan = true;
+            d1Raw.prepare('INSERT INTO price_history_v2 (asset_id, t, price, src) VALUES (?, ?, ?, ?)').run('sol', 200, 99, 'live');
+          }
+          return r;
+        }
+      });
+      return wrap(s);
+    },
+    batch: d1.batch.bind(d1),
+    exec: d1.exec.bind(d1)
+  };
+  const driftReport = await reconcileTableData({ sourceDb: mutatingSrc, targetDb: turso, tableName: 'price_history_v2' });
+  assert.equal(driftReport.scanConsistent, false);
+  assert.equal(driftReport.inSync, false);
+
+  // Create deterministic mismatch so dry-run succeeds cleanly, then inject drift right before Phase-2 per-PK re-read
+  tursoRaw.prepare('UPDATE price_history_v2 SET price = 5 WHERE asset_id = ? AND t = ?').run('btc', 100);
+  const stableDry = await reconcileTableData({ sourceDb: d1, targetDb: turso, tableName: 'price_history_v2' });
+  assert.equal(stableDry.scanConsistent, true);
+  assert.equal(stableDry.counts.mismatchedRows, 1);
+
+  let injectedPhase2Drift = false;
+  const phase2DriftTarget = {
+    prepare(sql) {
+      const s = turso.prepare(sql);
+      const wrap = (stmt) => ({
+        bind(...args) { return wrap(stmt.bind(...args)); },
+        async all() { return stmt.all(); },
+        async run() { return stmt.run(); },
+        async first(col) {
+          if (!injectedPhase2Drift && sql.includes('WHERE asset_id = ? AND t = ? LIMIT 1')) {
+            injectedPhase2Drift = true;
+            // Concurrent writer updates target row to newer value 777 right before repair write
+            tursoRaw.prepare('UPDATE price_history_v2 SET price = 777 WHERE asset_id = ? AND t = ?').run('btc', 100);
+          }
+          return stmt.first(col);
+        }
+      });
+      return wrap(s);
+    },
+    batch: turso.batch.bind(turso),
+    exec: turso.exec.bind(turso)
+  };
+  const aborted = await reconcileTableData({
+    sourceDb: d1,
+    targetDb: phase2DriftTarget,
+    tableName: 'price_history_v2',
+    apply: true,
+    confirmRepair: true,
+    expectedDiffHash: stableDry.diffHash
+  });
+  assert.equal(aborted.repair.attempted, true);
+  assert.equal(aborted.repair.abortedReason, 'concurrent_data_change');
+  assert.equal(aborted.repair.repairedRows, 0);
+  assert.equal(tursoRaw.prepare('SELECT price FROM price_history_v2 WHERE asset_id = ? AND t = ?').get('btc', 100).price, 777, 'Stale scan must NEVER overwrite newer row');
+
+  // reconcileAllMarketHistoryTables rejects bare expectedDiffHash string on apply: true
+  await assert.rejects(
+    () => reconcileAllMarketHistoryTables({
+      sourceDb: d1,
+      targetDb: turso,
+      apply: true,
+      confirmRepair: true,
+      expectedDiffHash: stableDry.diffHash
+    }),
+    /expectedDiffHashes/
+  );
+
+  // Supports per-table expectedDiffHashes map cleanly when all tables are in sync
+  tursoRaw.prepare('UPDATE price_history_v2 SET price = 10 WHERE asset_id = ? AND t = ?').run('btc', 100);
+  tursoRaw.prepare('INSERT INTO price_history_v2 (asset_id, t, price, src) VALUES (?, ?, ?, ?)').run('sol', 200, 99, 'live');
+  const dryAll = await reconcileAllMarketHistoryTables({ sourceDb: d1, targetDb: turso });
+  const hashMap = Object.fromEntries(Object.entries(dryAll.tables).map(([k, v]) => [k, v.diffHash]));
+  const applyAll = await reconcileAllMarketHistoryTables({
+    sourceDb: d1,
+    targetDb: turso,
+    apply: true,
+    confirmRepair: true,
+    expectedDiffHashes: hashMap
+  });
+  assert.equal(applyAll.allInSync, true);
+  assert.equal(applyAll.complete, true);
+  assert.equal(applyAll.scanConsistent, true);
+
+  d1Raw.close();
+  tursoRaw.close();
+});
+
+// 37. Final audit: adapter numeric precision (no unsafe int -> float downgrade) and pipeline/batch secret redaction
+test('final audit adapter: rejects unsafe JS integers without float downgrade, preserves exact binary/int bounds, and redacts pipeline/batch secrets', async () => {
+  // Unsafe JS integers MUST throw TURSO_BIND_ERROR (not_executed) instead of silent float downgrade
+  for (const unsafeNum of [9007199254740992, -9007199254740992, 1e20]) {
+    assert.throws(
+      () => encodeHranaValue(unsafeNum),
+      (err) => err.code === 'TURSO_BIND_ERROR' && err.executionState === 'not_executed'
+    );
+  }
+  // Safe JS integer bounds, BigInt int64 bounds, -0, ArrayBuffer, DataView, non-zero-offset TypedArray
+  assert.deepEqual(encodeHranaValue(Number.MAX_SAFE_INTEGER), { type: 'integer', value: '9007199254740991' });
+  assert.deepEqual(encodeHranaValue(Number.MIN_SAFE_INTEGER), { type: 'integer', value: '-9007199254740991' });
+  assert.deepEqual(encodeHranaValue(9223372036854775807n), { type: 'integer', value: '9223372036854775807' });
+  assert.deepEqual(encodeHranaValue(-9223372036854775808n), { type: 'integer', value: '-9223372036854775808' });
+  assert.throws(
+    () => encodeHranaValue(9223372036854775808n),
+    (err) => err.code === 'TURSO_BIND_ERROR' && err.executionState === 'not_executed'
+  );
+  const negZero = encodeHranaValue(-0);
+  assert.equal(negZero.type, 'float');
+  assert.equal(Object.is(negZero.value, -0), true);
+
+  const ab = new Uint8Array([9, 10, 11, 12]).buffer;
+  assert.deepEqual(encodeHranaValue(ab), { type: 'blob', base64: btoa(String.fromCharCode(9, 10, 11, 12)) });
+  assert.deepEqual(encodeHranaValue(new DataView(ab, 1, 2)), { type: 'blob', base64: btoa(String.fromCharCode(10, 11)) });
+  assert.deepEqual(encodeHranaValue(new Uint8Array(ab, 2, 2)), { type: 'blob', base64: btoa(String.fromCharCode(11, 12)) });
+
+  // Secret redaction on TURSO_PIPELINE_ERROR and TURSO_BATCH_STEP_ERROR
+  const secretToken = 'eyJhbGciOiJIUzI1NiJ9.pipeline_secret.sig';
+  assert.equal(sanitizeSensitiveText(`leak ${secretToken} Bearer abc.def.ghi`, secretToken).includes(secretToken), false);
+  assert.equal(sanitizeSensitiveText(`leak ${secretToken} Bearer abc.def.ghi`, secretToken).includes('abc.def.ghi'), false);
+
+  const pipelineErrClient = createTursoMarketDb({
+    url: 'libsql://test.turso.io',
+    authToken: secretToken,
+    fetchImpl: async () => makeJsonResponse({
+      results: [
+        { type: 'error', error: { message: `bad auth ${secretToken} ?authToken=xyz123`, code: 'AUTH' } },
+        { type: 'ok', response: { type: 'close' } }
+      ]
+    })
+  });
+  await assert.rejects(
+    () => pipelineErrClient.prepare('SELECT 1').all(),
+    (err) => err.code === 'TURSO_PIPELINE_ERROR' && !err.message.includes(secretToken) && !err.message.includes('xyz123')
+  );
+
+  const batchErrClient = createTursoMarketDb({
+    url: 'libsql://test.turso.io',
+    authToken: secretToken,
+    fetchImpl: async () => makeJsonResponse({
+      results: [
+        {
+          type: 'ok',
+          response: {
+            type: 'batch',
+            result: {
+              step_results: [null, null],
+              step_errors: [{ message: `step fail Bearer ${secretToken}`, code: 'ERR' }, null]
+            }
+          }
+        },
+        { type: 'ok', response: { type: 'close' } }
+      ]
+    })
+  });
+  await assert.rejects(
+    () => batchErrClient.batch([batchErrClient.prepare('SELECT 1'), batchErrClient.prepare('SELECT 2')], { transaction: false }),
+    (err) => err.code === 'TURSO_BATCH_STEP_ERROR' && !err.message.includes(secretToken)
+  );
+});
 

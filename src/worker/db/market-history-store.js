@@ -192,12 +192,55 @@ function safeNotify(callback, payload) {
 }
 
 function createDualWriteDb({ primaryDb, secondaryDb, onMirrorError = null, mirrorLedger = null }) {
+  const ledgerState = {
+    configured: Boolean(mirrorLedger && typeof mirrorLedger.recordFailure === 'function'),
+    status: mirrorLedger && typeof mirrorLedger.recordFailure === 'function' ? 'configured' : 'disabled',
+    usable: Boolean(mirrorLedger && typeof mirrorLedger.recordFailure === 'function'),
+    lastRecordOkAt: null,
+    lastRecordFailAt: null,
+    lastRecordError: null,
+    recordedCount: 0,
+    failedCount: 0
+  };
+
+  function getLedgerHealth() {
+    const inner = typeof mirrorLedger?.getHealth === 'function' ? mirrorLedger.getHealth() : null;
+    return {
+      configured: ledgerState.configured,
+      usable: inner ? Boolean(inner.usable) : ledgerState.usable,
+      status: inner?.status || ledgerState.status,
+      recordedCount: inner ? Number(inner.totalRecorded || 0) : ledgerState.recordedCount,
+      failedCount: inner ? Number(inner.totalFailed || 0) : ledgerState.failedCount,
+      lastSuccessAt: inner?.lastSuccessAt ?? ledgerState.lastRecordOkAt,
+      lastFailureAt: inner?.lastFailureAt ?? ledgerState.lastRecordFailAt,
+      lastError: inner?.lastError ?? ledgerState.lastRecordError
+    };
+  }
+
   async function reportMirrorError(payload) {
     safeNotify(onMirrorError, payload);
     if (mirrorLedger && typeof mirrorLedger.recordFailure === 'function') {
       try {
-        await mirrorLedger.recordFailure(payload);
-      } catch {}
+        const res = await mirrorLedger.recordFailure(payload);
+        if (res && res.recorded) {
+          ledgerState.status = 'healthy';
+          ledgerState.usable = true;
+          ledgerState.lastRecordOkAt = Date.now();
+          ledgerState.recordedCount += 1;
+        } else {
+          ledgerState.status = 'degraded';
+          ledgerState.usable = false;
+          ledgerState.lastRecordFailAt = Date.now();
+          ledgerState.failedCount += 1;
+          ledgerState.lastRecordError = String(res?.error || res?.reason || 'ledger_record_rejected').slice(0, 160);
+        }
+      } catch (err) {
+        ledgerState.status = 'degraded';
+        ledgerState.usable = false;
+        ledgerState.lastRecordFailAt = Date.now();
+        ledgerState.failedCount += 1;
+        ledgerState.lastRecordError = String(err?.message || err || 'ledger_exception').slice(0, 160);
+      }
     }
   }
 
@@ -256,19 +299,33 @@ function createDualWriteDb({ primaryDb, secondaryDb, onMirrorError = null, mirro
       const primaryRes = await primaryDb.batch(primaryStmts);
       const hasWrites = statements.some((st) => isWriteSqlStatement(st.sql));
       if (hasWrites && secondaryDb) {
-        // Mirror the entire batch in original order so dependencies and transaction atomicity
-        // between reads/writes inside the batch are preserved faithfully on Turso.
-        try {
-          const secondaryStmts = statements.map((st) => bindRaw(secondaryDb, st.sql, st.params || []));
-          await secondaryDb.batch(secondaryStmts);
-        } catch (error) {
+        if (typeof secondaryDb.batch !== 'function') {
           await reportMirrorError({
             op: 'batch',
             count: statements.length,
             sqls: statements.map((st) => st.sql),
             paramsList: statements.map((st) => (Array.isArray(st.params) ? st.params.slice() : [])),
-            error
+            error: new TursoDatabaseError('متد batch روی دیتابیس مقصد (Turso) در دسترس نیست.', {
+              code: 'TURSO_UNSUPPORTED_OPERATION',
+              stage: 'batch',
+              executionState: 'not_executed'
+            })
           });
+        } else {
+          // Mirror the entire batch in original order so dependencies and transaction atomicity
+          // between reads/writes inside the batch are preserved faithfully on Turso.
+          try {
+            const secondaryStmts = statements.map((st) => bindRaw(secondaryDb, st.sql, st.params || []));
+            await secondaryDb.batch(secondaryStmts);
+          } catch (error) {
+            await reportMirrorError({
+              op: 'batch',
+              count: statements.length,
+              sqls: statements.map((st) => st.sql),
+              paramsList: statements.map((st) => (Array.isArray(st.params) ? st.params.slice() : [])),
+              error
+            });
+          }
         }
       }
       return primaryRes;
@@ -302,7 +359,8 @@ function createDualWriteDb({ primaryDb, secondaryDb, onMirrorError = null, mirro
         }
       }
       return primaryRes;
-    }
+    },
+    __getLedgerHealth: getLedgerHealth
   };
 }
 
@@ -452,6 +510,19 @@ export function createMarketHistoryStore(env, opts = {}) {
       usesTurso: false,
       mirrorLedger: null,
       ledgerActive: false,
+      ledgerStatus: 'disabled',
+      getLedgerHealth() {
+        return {
+          configured: false,
+          usable: false,
+          status: 'disabled',
+          recordedCount: 0,
+          failedCount: 0,
+          lastSuccessAt: null,
+          lastFailureAt: null,
+          lastError: null
+        };
+      },
       resolveDbForTable(tableName) {
         return classifyTableDomain(tableName) === 'history' ? opsDb : opsDb;
       },
@@ -572,6 +643,25 @@ export function createMarketHistoryStore(env, opts = {}) {
     }
   }
 
+  const defaultLedgerHealth = () => ({
+    configured: Boolean(mirrorLedger && typeof mirrorLedger.recordFailure === 'function'),
+    usable: Boolean(mirrorLedger && typeof mirrorLedger.recordFailure === 'function' && opsDb),
+    status:
+      mirrorLedger && typeof mirrorLedger.recordFailure === 'function'
+        ? (opsDb ? 'configured' : 'unavailable')
+        : 'disabled',
+    recordedCount: 0,
+    failedCount: 0,
+    lastSuccessAt: null,
+    lastFailureAt: null,
+    lastError: null
+  });
+  const getLedgerHealthFn =
+    historyDb && typeof historyDb.__getLedgerHealth === 'function'
+      ? historyDb.__getLedgerHealth
+      : (typeof mirrorLedger?.getHealth === 'function' ? mirrorLedger.getHealth : defaultLedgerHealth);
+  const initialLedgerHealth = getLedgerHealthFn();
+
   return {
     mode,
     configuredMode,
@@ -587,7 +677,11 @@ export function createMarketHistoryStore(env, opts = {}) {
     connectionVerified: false,
     usesTurso: Boolean(tursoDb),
     mirrorLedger,
-    ledgerActive: Boolean(mode === 'dual' && tursoDb && opsDb && mirrorLedger && typeof mirrorLedger.recordFailure === 'function'),
+    ledgerActive: Boolean(mode === 'dual' && tursoDb && opsDb && mirrorLedger && typeof mirrorLedger.recordFailure === 'function' && initialLedgerHealth.usable),
+    get ledgerStatus() {
+      return getLedgerHealthFn().status;
+    },
+    getLedgerHealth: getLedgerHealthFn,
     resolveDbForTable(tableName) {
       return classifyTableDomain(tableName) === 'history' ? historyDb : opsDb;
     },
