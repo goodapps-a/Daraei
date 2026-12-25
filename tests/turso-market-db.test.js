@@ -43,6 +43,9 @@ import {
 import {
   MIRROR_FAILURE_KEY_PREFIX,
   MARKET_HISTORY_TABLE_SPECS,
+  canonicalSerializeValue,
+  valuesEqual,
+  extractLogicalKeysFromSql,
   createMirrorFailureLedger,
   summarizeTableForReconciliation,
   reconcileTableData,
@@ -2204,10 +2207,17 @@ test('stage 2 mirror ledger: deduplicates failures in real kv table, redacts sec
     { asset_id: 'sol', price: 150 }
   ]);
 
-  // Verify ledger entries in real kv table
-  const pending = await ledger.listFailures({ status: 'pending' });
-  assert.equal(pending.length, 5); // deduped run + all + first + batch + exec
-  for (const item of pending) {
+  // Verify ledger entries in real kv table:
+  // - run/all/first have exact extracted logical keys -> status 'pending', replayable: true
+  // - batch/exec cannot map to a single logical key -> status 'unknown_key', replayable: false
+  const allEntries = await ledger.listFailures();
+  assert.equal(allEntries.length, 5);
+  const pending = allEntries.filter((i) => i.status === 'pending');
+  const unknownKey = allEntries.filter((i) => i.status === 'unknown_key');
+  assert.equal(pending.length, 3);
+  assert.equal(unknownKey.length, 2);
+  assert.ok(unknownKey.every((u) => u.replayable === false && u.replayMode === 'manual_reconcile_only'));
+  for (const item of allEntries) {
     assert.ok(item.id.startsWith(MIRROR_FAILURE_KEY_PREFIX));
     assert.ok(item.sqlHash && item.sqlHash.length >= 16);
     assert.ok(item.tables.includes('price_history_v2'));
@@ -2219,9 +2229,11 @@ test('stage 2 mirror ledger: deduplicates failures in real kv table, redacts sec
 
   const runItem = pending.find((i) => i.op === 'run');
   assert.equal(runItem.attempts, 2);
+  assert.equal(runItem.replayable, true);
+  assert.deepEqual(runItem.keys, { table: 'price_history_v2', asset_id: 'btc', t: 1000, src: 'live' });
   assert.equal(runItem.lastFailedAt - runItem.firstFailedAt, 5000);
 
-  // Mark one resolved, advance time, and prune -> only resolved item removed; pending preserved
+  // Mark one resolved, advance time, and prune -> only resolved item removed; pending & unknown_key preserved
   const resolved = await ledger.markResolved(runItem.id, { status: 'resolved', note: 'reconciled' });
   assert.equal(resolved.status, 'resolved');
 
@@ -2231,7 +2243,7 @@ test('stage 2 mirror ledger: deduplicates failures in real kv table, redacts sec
 
   const remaining = await ledger.listFailures();
   assert.equal(remaining.length, 4);
-  assert.ok(remaining.every((r) => r.status === 'pending'));
+  assert.ok(remaining.every((r) => r.status === 'pending' || r.status === 'unknown_key'));
 
   db.close();
 });
@@ -2384,4 +2396,202 @@ test('stage 2 store integration: persistMirrorFailures automatically records int
 
   db.close();
 });
+
+// 32. Stage 1 audit fix: distinct records never collide in ledger dedupe, store exposes ledgerActive, and echoed tokens are redacted
+test('stage 1 ledger & security audit: distinct records never merge, missing secondary exec() is logged, and echoed tokens are redacted', async () => {
+  const db = new DatabaseSync(':memory:');
+  db.exec(fs.readFileSync(D1_SCHEMA_PATH, 'utf8'));
+  const d1 = createRealSqliteD1Adapter(db);
+
+  // Turso mock without exec() method to verify dual-write reports missing exec() instead of dropping silently
+  const partialTurso = {
+    prepare() {
+      return {
+        bind() { return this; },
+        async run() { throw new Error('mirror fail'); }
+      };
+    }
+  };
+
+  const store = createMarketHistoryStore(
+    { DB: d1, MARKET_HISTORY_DB_MODE: 'dual' },
+    { tursoDb: partialTurso, persistMirrorFailures: true }
+  );
+  assert.equal(store.ledgerActive, true);
+
+  const sql = 'INSERT INTO price_history_v2 (asset_id, t, price, src) VALUES (?, ?, ?, ?) ON CONFLICT(asset_id, t) DO UPDATE SET price = excluded.price';
+  await store.historyDb.prepare(sql).bind('btc', 1000, 50000, 'live').run();
+  await store.historyDb.prepare(sql).bind('eth', 2000, 3000, 'live').run();
+  await store.historyDb.prepare(sql).bind('btc', 1000, 50500, 'live').run();
+  await store.historyDb.exec("INSERT INTO price_history_v2 (asset_id, t, price, src) VALUES ('sol', 3000, 150, 'live');");
+
+  const entries = await store.mirrorLedger.listFailures();
+  assert.equal(entries.length, 3, 'btc@1000, eth@2000, and missing-exec must be 3 distinct entries');
+  const btcEntry = entries.find((e) => e.keys?.asset_id === 'btc');
+  const ethEntry = entries.find((e) => e.keys?.asset_id === 'eth');
+  const execEntry = entries.find((e) => e.op === 'exec');
+  assert.equal(btcEntry.attempts, 2);
+  assert.equal(ethEntry.attempts, 1);
+  assert.equal(execEntry.errorCode, 'TURSO_UNSUPPORTED_OPERATION');
+  assert.equal(execEntry.status, 'unknown_key');
+  assert.equal(execEntry.replayable, false);
+
+  // Verify extractLogicalKeysFromSql returns null for unparseable/bulk SQL
+  assert.equal(extractLogicalKeysFromSql('DELETE FROM price_history_v2 WHERE t < ?', [999]), null);
+
+  // Verify echoed auth token is redacted in TURSO_HTTP_ERROR and TURSO_NETWORK_ERROR
+  const secretToken = 'eyJhbGciOiJIUzI1NiJ9.supersecret.signature';
+  const httpLeakTurso = createTursoMarketDb({
+    url: 'libsql://test.turso.io',
+    authToken: secretToken,
+    fetchImpl: async () => makeJsonResponse(`rejected token ${secretToken} Bearer abc.def.ghi`, { status: 500, ok: false })
+  });
+  await assert.rejects(
+    () => httpLeakTurso.prepare('SELECT 1').all(),
+    (err) => err.code === 'TURSO_HTTP_ERROR' && !err.message.includes(secretToken) && !err.message.includes('abc.def.ghi')
+  );
+
+  const netLeakTurso = createTursoMarketDb({
+    url: 'libsql://test.turso.io',
+    authToken: secretToken,
+    fetchImpl: async () => { throw new Error(`connect failed ?authToken=${secretToken}`); }
+  });
+  await assert.rejects(
+    () => netLeakTurso.prepare('SELECT 1').all(),
+    (err) => err.code === 'TURSO_NETWORK_ERROR' && !err.message.includes(secretToken)
+  );
+
+  db.close();
+});
+
+// 33. Stage 1 reconciliation audit: keyset pagination (zero OFFSET), value-sensitive diffHash, mandatory expectedDiffHash, truncation/resume, Blob/BigInt equality
+test('stage 1 reconciliation audit: uses keyset PK pagination (no OFFSET), hashes real values, requires expectedDiffHash, handles truncation/resume, and compares Blob/BigInt/NULL safely', async () => {
+  // Canonical type-safe equality & serialization checks
+  assert.equal(valuesEqual(new Uint8Array([1, 2, 3]), new Uint8Array([1, 2, 3])), true);
+  assert.equal(valuesEqual(new Uint8Array([1, 2, 3]), new Uint8Array([1, 2, 4])), false);
+  assert.equal(valuesEqual(9007199254740993n, 9007199254740993n), true);
+  assert.equal(valuesEqual(9007199254740993n, 9007199254740994n), false);
+  assert.equal(valuesEqual(10, '10'), false);
+  assert.equal(valuesEqual(null, 0), false);
+  assert.notEqual(canonicalSerializeValue(new Uint8Array([1])), canonicalSerializeValue({ 0: 1 }));
+  assert.notEqual(canonicalSerializeValue(9007199254740993n), canonicalSerializeValue(9007199254740992));
+
+  const d1Raw = new DatabaseSync(':memory:');
+  const tursoRaw = new DatabaseSync(':memory:');
+  d1Raw.exec(fs.readFileSync(D1_SCHEMA_PATH, 'utf8'));
+  tursoRaw.exec(fs.readFileSync(TURSO_MIGRATION_PATH, 'utf8'));
+
+  const seenSql = [];
+  function wrapTrack(raw) {
+    const adapter = createRealSqliteD1Adapter(raw);
+    return {
+      prepare(sql) {
+        seenSql.push(sql);
+        return adapter.prepare(sql);
+      },
+      batch: adapter.batch.bind(adapter),
+      exec: adapter.exec.bind(adapter)
+    };
+  }
+  const d1 = wrapTrack(d1Raw);
+  const turso = wrapTrack(tursoRaw);
+
+  const ins = d1Raw.prepare('INSERT INTO price_history_v2 (asset_id, t, price, src) VALUES (?, ?, ?, ?)');
+  const insT = tursoRaw.prepare('INSERT INTO price_history_v2 (asset_id, t, price, src) VALUES (?, ?, ?, ?)');
+  for (let i = 1; i <= 5; i++) {
+    ins.run('btc', i * 100, i * 10, 'live');
+    insT.run('btc', i * 100, i === 3 ? 999 : i * 10, 'live');
+  }
+
+  // Full dry run with tiny pageSize=2 exercises multi-page composite-PK keyset pagination
+  const r1 = await reconcileTableData({
+    sourceDb: d1,
+    targetDb: turso,
+    tableName: 'price_history_v2',
+    pageSize: 2
+  });
+  assert.equal(r1.pagination, 'keyset_pk');
+  assert.equal(r1.complete, true);
+  assert.equal(r1.truncated, false);
+  assert.equal(r1.counts.mismatchedRows, 1);
+  assert.equal(seenSql.some((s) => /\bOFFSET\b/i.test(s)), false, 'Reconciliation must NEVER use OFFSET');
+
+  // Changing mismatched VALUE (same column 'price'!) MUST change diffHash
+  tursoRaw.prepare('UPDATE price_history_v2 SET price = 888 WHERE asset_id = ? AND t = ?').run('btc', 300);
+  const r2 = await reconcileTableData({
+    sourceDb: d1,
+    targetDb: turso,
+    tableName: 'price_history_v2',
+    pageSize: 2
+  });
+  assert.notEqual(r1.diffHash, r2.diffHash, 'Value change in same mismatched column must change diffHash');
+
+  // Mandatory expectedDiffHash check on apply: true
+  await assert.rejects(
+    () => reconcileTableData({
+      sourceDb: d1,
+      targetDb: turso,
+      tableName: 'price_history_v2',
+      apply: true,
+      confirmRepair: true
+    }),
+    /expectedDiffHash/
+  );
+
+  // Stale hash from r1 MUST fail against current state r2
+  await assert.rejects(
+    () => reconcileTableData({
+      sourceDb: d1,
+      targetDb: turso,
+      tableName: 'price_history_v2',
+      apply: true,
+      confirmRepair: true,
+      expectedDiffHash: r1.diffHash
+    }),
+    /expectedDiffHash/
+  );
+
+  // Truncation safety: maxRows=2 must report complete=false, truncated=true, inSync=false, valid nextKey, and block repair
+  const trunc = await reconcileTableData({
+    sourceDb: d1,
+    targetDb: turso,
+    tableName: 'price_history_v2',
+    pageSize: 2,
+    maxRows: 2
+  });
+  assert.equal(trunc.complete, false);
+  assert.equal(trunc.truncated, true);
+  assert.equal(trunc.inSync, false);
+  assert.deepEqual(trunc.cursor.nextKey, ['btc', 200]);
+
+  await assert.rejects(
+    () => reconcileTableData({
+      sourceDb: d1,
+      targetDb: turso,
+      tableName: 'price_history_v2',
+      pageSize: 2,
+      maxRows: 2,
+      apply: true,
+      confirmRepair: true,
+      expectedDiffHash: trunc.diffHash
+    }),
+    /truncated/
+  );
+
+  // Resume from cursor.nextKey finds remaining rows including mismatched btc@300
+  const resumed = await reconcileTableData({
+    sourceDb: d1,
+    targetDb: turso,
+    tableName: 'price_history_v2',
+    pageSize: 2,
+    resumeAfterKey: trunc.cursor.nextKey
+  });
+  assert.equal(resumed.complete, true);
+  assert.equal(resumed.cursor.processedRows, 3);
+  assert.equal(resumed.counts.mismatchedRows, 1);
+
+  d1Raw.close();
+  tursoRaw.close();
+});
+
 

@@ -215,7 +215,7 @@ function createDualWriteDb({ primaryDb, secondaryDb, onMirrorError = null, mirro
           try {
             await bindRaw(secondaryDb, sql, params).run();
           } catch (error) {
-            await reportMirrorError({ op: 'all', sql, error });
+            await reportMirrorError({ op: 'all', sql, params: params.slice(), error });
           }
         }
         return primaryRes;
@@ -226,7 +226,7 @@ function createDualWriteDb({ primaryDb, secondaryDb, onMirrorError = null, mirro
           try {
             await bindRaw(secondaryDb, sql, params).run();
           } catch (error) {
-            await reportMirrorError({ op: 'first', sql, error });
+            await reportMirrorError({ op: 'first', sql, params: params.slice(), error });
           }
         }
         return primaryRes;
@@ -237,7 +237,7 @@ function createDualWriteDb({ primaryDb, secondaryDb, onMirrorError = null, mirro
           try {
             await bindRaw(secondaryDb, sql, params).run();
           } catch (error) {
-            await reportMirrorError({ op: 'run', sql, error });
+            await reportMirrorError({ op: 'run', sql, params: params.slice(), error });
           }
         }
         return primaryRes;
@@ -266,6 +266,7 @@ function createDualWriteDb({ primaryDb, secondaryDb, onMirrorError = null, mirro
             op: 'batch',
             count: statements.length,
             sqls: statements.map((st) => st.sql),
+            paramsList: statements.map((st) => (Array.isArray(st.params) ? st.params.slice() : [])),
             error
           });
         }
@@ -281,11 +282,23 @@ function createDualWriteDb({ primaryDb, secondaryDb, onMirrorError = null, mirro
         });
       }
       const primaryRes = await primaryDb.exec(sql);
-      if (isWriteSqlStatement(sql) && secondaryDb && typeof secondaryDb.exec === 'function') {
-        try {
-          await secondaryDb.exec(sql);
-        } catch (error) {
-          await reportMirrorError({ op: 'exec', sql, error });
+      if (isWriteSqlStatement(sql) && secondaryDb) {
+        if (typeof secondaryDb.exec !== 'function') {
+          await reportMirrorError({
+            op: 'exec',
+            sql,
+            error: new TursoDatabaseError('متد exec روی دیتابیس مقصد (Turso) در دسترس نیست.', {
+              code: 'TURSO_UNSUPPORTED_OPERATION',
+              stage: 'exec',
+              executionState: 'not_executed'
+            })
+          });
+        } else {
+          try {
+            await secondaryDb.exec(sql);
+          } catch (error) {
+            await reportMirrorError({ op: 'exec', sql, error });
+          }
         }
       }
       return primaryRes;
@@ -438,6 +451,7 @@ export function createMarketHistoryStore(env, opts = {}) {
       connectionVerified: false,
       usesTurso: false,
       mirrorLedger: null,
+      ledgerActive: false,
       resolveDbForTable(tableName) {
         return classifyTableDomain(tableName) === 'history' ? opsDb : opsDb;
       },
@@ -573,6 +587,7 @@ export function createMarketHistoryStore(env, opts = {}) {
     connectionVerified: false,
     usesTurso: Boolean(tursoDb),
     mirrorLedger,
+    ledgerActive: Boolean(mode === 'dual' && tursoDb && opsDb && mirrorLedger && typeof mirrorLedger.recordFailure === 'function'),
     resolveDbForTable(tableName) {
       return classifyTableDomain(tableName) === 'history' ? historyDb : opsDb;
     },

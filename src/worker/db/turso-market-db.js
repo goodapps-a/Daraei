@@ -499,7 +499,7 @@ const WRITE_DML_KEYWORDS = new Set(['INSERT', 'UPDATE', 'DELETE', 'REPLACE']);
 /**
  * Lightweight SQLite-compatible SQL tokenizer.
  * Properly separates:
- * - single-quoted string literals (supporting both '' doubled quotes and backslash escapes)
+ * - single-quoted string literals (real SQLite semantics: '' doubled quotes only; backslash is literal)
  * - double-quoted identifiers ("...")
  * - backtick identifiers (`...`)
  * - bracket identifiers ([...])
@@ -1201,6 +1201,20 @@ export function createTursoMarketDb({
     });
   }
 
+  function sanitizeSensitiveErrorText(raw, maxLen = 240) {
+    let text = String(raw ?? '');
+    if (token && token.length >= 4 && text.includes(token)) {
+      text = text.split(token).join('[REDACTED]');
+    }
+    return text
+      .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]')
+      .replace(/(authorization\s*[:=]\s*)[^\s,;]+/gi, '$1[REDACTED]')
+      .replace(/([?&](?:auth_?token|token|api_?key|key|secret)=)[^&\s]+/gi, '$1[REDACTED]')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, maxLen);
+  }
+
   async function sendPipeline(requests) {
     const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
     let timedOut = false;
@@ -1287,7 +1301,7 @@ export function createTursoMarketDb({
           });
         }
         const preConnect = isGuaranteedPreConnectError(err);
-        throw new TursoDatabaseError(`خطای شبکه در اتصال به Turso: ${err?.message || 'network_error'}`, {
+        throw new TursoDatabaseError(`خطای شبکه در اتصال به Turso: ${sanitizeSensitiveErrorText(err?.message || 'network_error', 200)}`, {
           code: 'TURSO_NETWORK_ERROR',
           retryable: preConnect,
           stage: 'network',
@@ -1354,7 +1368,7 @@ export function createTursoMarketDb({
       }
 
       if (!response.ok) {
-        const snippet = rawText.replace(/\s+/g, ' ').trim().slice(0, 240);
+        const snippet = sanitizeSensitiveErrorText(rawText, 240);
         const executionState = classifyHttpExecutionState(response.status);
         throw new TursoDatabaseError(
           snippet ? `خطای HTTP ${response.status} از Turso: ${snippet}` : `خطای HTTP ${response.status} از Turso.`,
