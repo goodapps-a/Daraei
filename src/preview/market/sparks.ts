@@ -69,7 +69,7 @@ export async function updateServerSparks(
           const src = ctx.exchangeSources[srcName];
           if (!src || typeof src.klines !== 'function') continue;
           const pair = srcName === item?.src && item?.pair ? item.pair : formatExchangePair(srcName, base, item);
-          const points = await src.klines(pair, '30m', 48);
+          const points = await src.klines(pair, '5m', 288);
           if (Array.isArray(points) && points.length >= 2) {
             return { srcName, points };
           }

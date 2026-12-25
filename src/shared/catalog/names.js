@@ -345,18 +345,7 @@ export function getCanonicalAssetEntry({ id = '', externalSymbol = '', symbol = 
   return null;
 }
 
-/**
- * تشخیص دقیق نمادهای «حباب» سکه (بدون حذف غلط نمادهایی مثل «مثقال / بدون حباب»)
- */
-export function isTablooBubbleSymbol(raw) {
-  const sym = String(raw?.symbol || raw?.id || '').trim().toUpperCase();
-  const nfa = String(raw?.name_fa || raw?.nameFa || '').replace(/[\u200c\s]+/g, ' ').trim();
-  const nen = String(raw?.name_en || raw?.nameEn || '').toLowerCase();
-  if (/(^|_)BUBBLE(_|$)|HOBAB/.test(sym)) return true;
-  if (/بدون\s*حباب|no\s*bubble|ex[- ]?bubble|without\s*bubble/i.test(`${nfa} ${nen}`)) return false;
-  if (nfa.includes('حباب') || /\bbubble\b/.test(nen)) return true;
-  return false;
-}
+export { isTablooBubbleSymbol } from '../market/constants.js';
 
 /**
  * تشخیص نام‌های خام/فنی/نامناسب (مثل BASE_GLOBAL_TIN، COMMODITY_CORN یا تکرار کد ارز در name_en)

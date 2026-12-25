@@ -10,14 +10,14 @@ import {
   preservePricePrecision,
   parseUtcTimestamp,
   domesticTime,
-  resolveDomesticChange
+  resolveDomesticChange,
+  isTablooBubbleSymbol
 } from '../market/index.js';
 import { fetchBonbastData } from './bonbast.js';
 import { createFetchJson } from './http.js';
 import { fetchTablooLatestPrices, makeTablooInternalId } from './tabloo.js';
 import { fetchNobitexWsSnapshot } from './nobitex-ws.js';
 import { selectEffectiveNonCryptoSource, TABLOO_FALLBACK_AFTER_SEC } from '../market/source-policy.js';
-import { isTablooBubbleSymbol } from '../catalog/names.js';
 
 export const TABLOO_BUBBLE_TARGET_MAP = Object.freeze({
   COIN_EMAMI_BUBBLE_IRR: { assetId: 'coin', label: 'حباب سکه امامی' },

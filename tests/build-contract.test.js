@@ -17,17 +17,17 @@ function sha256File(filePath) {
   return crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
 }
 
-test('build-contract: dist/worker.js embeds all 38 fiat SVG flags and serves them with image/svg+xml (preserved Test #61 Part 5)', async () => {
+test('build-contract: dist/worker.js embeds all 39 fiat SVG flags and serves them with image/svg+xml (preserved Test #61 Part 5)', async () => {
   assert.ok(fs.existsSync(distWorkerPath), 'dist/worker.js must exist after build');
   const distWorker = fs.readFileSync(distWorkerPath, 'utf8');
   assert.ok(distWorker.includes('const FLAG_SVGS = '), 'dist/worker.js must embed FLAG_SVGS');
-  for (const code of ['us', 'eu', 'gb', 'tr', 'ir', 'ae', 'ca', 'iq']) {
+  for (const code of ['us', 'eu', 'gb', 'tr', 'ir', 'ae', 'ca', 'iq', 'pk']) {
     assert.ok(distWorker.includes(`"${code}":"<svg`), `FLAG_SVGS must embed ${code}.svg`);
   }
   const expectedFlagFiles = fs
     .readdirSync(path.join(rootDir, 'public', 'logos', 'flags'))
     .filter((f) => f.endsWith('.svg'));
-  assert.equal(expectedFlagFiles.length, 38, 'Expected 38 source fiat flag SVGs');
+  assert.equal(expectedFlagFiles.length, 39, 'Expected 39 source fiat flag SVGs');
   for (const f of expectedFlagFiles) {
     const code = f.slice(0, -4).toLowerCase();
     assert.ok(distWorker.includes(`"${code}":"<svg`), `FLAG_SVGS must embed ${f}`);

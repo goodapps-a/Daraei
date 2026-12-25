@@ -101,7 +101,7 @@
 }
 .market-card .card-top {
   gap: 7px !important;
-  min-height: 44px !important;
+  min-height: 36px !important;
   min-width: 0 !important;
   overflow: hidden !important;
 }
@@ -115,10 +115,10 @@
   overflow: hidden !important;
 }
 .market-card .asset-icon {
-  --logo-size: 40px;
+  --logo-size: 32px;
 }
 .market-card .asset-icon-badge {
-  font-size: 13px !important;
+  font-size: calc(var(--logo-size) * 0.34) !important;
 }
 .market-card .asset-icon-badge svg {
   width: 56% !important;
@@ -155,6 +155,9 @@
   font-size: 11.5px !important;
 }
 @media (max-width: 380px) {
+  .market-card .asset-icon {
+    --logo-size: 28px;
+  }
   .market-card .price,
   #featuredGrid .market-card .price {
     font-size: 20px !important;
@@ -184,7 +187,7 @@
     min-height: 205px !important;
   }
   .market-card .asset-icon {
-    --logo-size: 42px;
+    --logo-size: 34px;
   }
   .market-card .spark {
     width: 104px !important;

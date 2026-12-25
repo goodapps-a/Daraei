@@ -45,7 +45,7 @@ const COUNTRY_CODES = [
   'us', 'eu', 'gb', 'ae', 'tr', 'cn', 'ca', 'au', 'ch', 'sa',
   'qa', 'kw', 'om', 'iq', 'af', 'ru', 'in', 'jp', 'ir', 'bh',
   'my', 'sg', 'th', 'kr', 'se', 'no', 'dk', 'nz', 'hk', 'br',
-  'az', 'am', 'ge', 'kz', 'uz', 'tm', 'tj', 'kg'
+  'az', 'am', 'ge', 'kz', 'uz', 'tm', 'tj', 'kg', 'pk'
 ];
 
 const CURATED_CRYPTO_URLS = {

@@ -67,7 +67,8 @@ test('1. Dependency boundaries, runtime isolation, acyclic import DAG, and compa
     history: new Set(['market']),
     providers: new Set(['market', 'history']),
     sparks: new Set(['market', 'history']),
-    catalog: new Set(['market', 'security', 'providers'])
+    catalog: new Set(['market', 'security', 'providers']),
+    'seo.js': new Set(['market'])
   };
 
   const graph = new Map();
@@ -295,8 +296,18 @@ test('2. Domestic provider priority, admin override, paired usd/eur check, and f
 });
 
 test('3. Tether 6-tier fallback order and crypto exchange priority/filtering', async () => {
+  const offlineWs = async () => ({ ok: false, error: 'offline_test' });
+
+  // Tier 0: Nobitex WebSocket snapshot
+  const t0 = await providers.fetchTetherRate({
+    fetchTetherWs: async () => ({ ok: true, price: 92050.5, change: 0.4, sourceTimestamp: 1790000000, priceType: 'last', mode: 'snapshot' })
+  });
+  assert.equal(t0.source, 'nobitex_ws');
+  assert.equal(t0.record.price, 92050.5);
+
   // Tier 1: Wallex
   const t1 = await providers.fetchTetherRate({
+    fetchTetherWs: offlineWs,
     fetchJson: async (url) => {
       if (url.includes('wallex.ir/v1/markets')) return { result: { symbols: { USDTTMN: { stats: { lastPrice: '92100.4', '24h_ch': '0.8' } } } } };
       throw new Error('fail');
@@ -307,6 +318,7 @@ test('3. Tether 6-tier fallback order and crypto exchange priority/filtering', a
 
   // Tier 2: NerkhAra when Wallex fails
   const t2 = await providers.fetchTetherRate({
+    fetchTetherWs: offlineWs,
     fetchJson: async () => { throw new Error('wallex down'); },
     naDict: { usdt: { price: 92200, change_pct: 1.1, srcTs: 1790000000, method: 'volume-weighted', sources: 3 } }
   });
@@ -315,6 +327,7 @@ test('3. Tether 6-tier fallback order and crypto exchange priority/filtering', a
 
   // Tier 3: Nobitex via IranMarket
   const t3 = await providers.fetchTetherRate({
+    fetchTetherWs: offlineWs,
     fetchJson: async () => { throw new Error('wallex down'); },
     imDict: { USDT_IRR: { price: 92300, change_pct: -0.4, srcTs: 1790000000 } }
   });
@@ -322,6 +335,7 @@ test('3. Tether 6-tier fallback order and crypto exchange priority/filtering', a
 
   // Tier 4: Tetherland -> Tier 5: Bitpin -> Tier 6: Wallex depth mid
   const t4 = await providers.fetchTetherRate({
+    fetchTetherWs: offlineWs,
     fetchJson: async (url) => {
       if (url.includes('tetherland.com')) return { data: { currencies: { USDT: { price: 92400, diff24d: 0.2 } } } };
       throw new Error('fail');
@@ -330,6 +344,7 @@ test('3. Tether 6-tier fallback order and crypto exchange priority/filtering', a
   assert.equal(t4.source, 'tetherland');
 
   const t5 = await providers.fetchTetherRate({
+    fetchTetherWs: offlineWs,
     fetchJson: async (url) => {
       if (url.includes('bitpin.ir')) return { results: [{ code: 'USDT_IRT', price: 92500, price_info: { change: 0.5 } }] };
       throw new Error('fail');
@@ -338,6 +353,7 @@ test('3. Tether 6-tier fallback order and crypto exchange priority/filtering', a
   assert.equal(t5.source, 'bitpin');
 
   const t6 = await providers.fetchTetherRate({
+    fetchTetherWs: offlineWs,
     fetchJson: async (url) => {
       if (url.includes('wallex.ir/v1/depth')) return { result: { bid: [{ price: 92000 }], ask: [{ price: 92200 }] } };
       throw new Error('fail');

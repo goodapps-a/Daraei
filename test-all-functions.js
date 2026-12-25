@@ -1729,22 +1729,26 @@ test('parseBonbastPayload & refreshPrices enforce NerkhAra -> Bonbast -> IranMar
   assert.equal(parsedBb.dict.gold18.price, 5900000);
   assert.equal(parsedBb.dict.coin.price, 68000000);
 
-  // refreshPrices priority: NerkhAra (1st) -> Bonbast (2nd) -> IranMarket (3rd)
+  // refreshPrices FX currency override prefers Bonbast -> NerkhAra -> IranMarket for FX currencies, and NerkhAra first for non-FX domestic (e.g., gold18)
   const origFetch = globalThis.fetch;
+  const origWs = globalThis.WebSocket;
   const isoNow = new Date(nowSec * 1000).toISOString();
   const bbLastMod = isoNow.replace('T', ' ').slice(0, 19);
 
+  globalThis.WebSocket = class MockClosedWebSocket {
+    constructor() { throw new Error('offline_ws'); }
+  };
   globalThis.fetch = async (input, init) => {
     const url = typeof input === 'string' ? input : input?.url || '';
     if (url === 'https://nerkhara.com/api/v1/latest.json') {
-      // NerkhAra provides usd/eur/gold18, omits gbp so Bonbast should provide gbp before IranMarket
+      // NerkhAra provides usd/eur/gold18, omits gbp; Bonbast still wins for FX (usd/eur/gbp) while NerkhAra wins for gold18
       return new Response(JSON.stringify({
         stale: false,
         generated_utc: isoNow,
         items: [
           { id: 'usd', price: 85100, unit: 'IRT', updated_utc: isoNow },
           { id: 'eur', price: 92000, unit: 'IRT', updated_utc: isoNow },
-          { id: 'gold18', price: 5910000, unit: 'IRT', updated_utc: isoNow }
+          { id: 'gold-18k', price: 5910000, unit: 'IRT', updated_utc: isoNow }
         ]
       }), { status: 200, headers: { 'content-type': 'application/json' } });
     }
@@ -1782,9 +1786,13 @@ test('parseBonbastPayload & refreshPrices enforce NerkhAra -> Bonbast -> IranMar
 
   try {
     const res = await refreshPrices({}, true, true, null, { fromCron: true });
-    assert.equal(res.items.usd.src, 'nerkhara');
-    assert.equal(res.items.usd.price, 85100);
-    assert.equal(res.items.eur.src, 'nerkhara');
+    assert.equal(res.items.usd.src, 'bonbast');
+    assert.equal(res.items.usd.price, 86000);
+    assert.equal(res.items.eur.src, 'bonbast');
+    assert.equal(res.items.eur.price, 93000);
+    // Gold18 (non-FX) follows default priority -> NerkhAra
+    assert.equal(res.items.gold18.src, 'nerkhara');
+    assert.equal(res.items.gold18.price, 5910000);
     // GBP was omitted by NerkhAra, so Bonbast wins over IranMarket
     assert.equal(res.items.gbp.src, 'bonbast');
     assert.equal(res.items.gbp.price, 108900);
@@ -1793,6 +1801,7 @@ test('parseBonbastPayload & refreshPrices enforce NerkhAra -> Bonbast -> IranMar
     assert.equal(res.items.chf.price, 96500);
   } finally {
     globalThis.fetch = origFetch;
+    globalThis.WebSocket = origWs;
   }
 });
 
@@ -1804,7 +1813,7 @@ test('CoinSplash v3 supports white background in light mode and black background
     assert.ok(source.includes("dark?'#000':'#fff'") || (source.includes('#000') && source.includes('#fff')), 'Dark mode black (#000) and light mode white (#fff) backgrounds should be present');
     assert.ok(source.includes('gl_FragColor=vec4(uCl,uA*exp(-2.6*dot(d,d)))'), 'Gold halo shader FH should be present');
   }
-  assert.ok(html.includes("mode: document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light'"));
+  assert.ok(html.includes("mode: document.documentElement.dataset.theme === 'light' ? 'light' : 'dark'"));
 });
 
 test('004_schema_reconcile.sql, ensureDatabaseMigrations, and getDatabaseMigrationStatus are idempotent, non-destructive, and preserve all legacy data', async () => {
@@ -1817,7 +1826,9 @@ test('004_schema_reconcile.sql, ensureDatabaseMigrations, and getDatabaseMigrati
     './migrations/005_android_app_auth.sql',
     './migrations/006_price_history_source.sql',
     './migrations/007_price_history_rollups.sql',
-    './migrations/008_rollup_timestamps.sql'
+    './migrations/008_rollup_timestamps.sql',
+    './migrations/009_timeframe_buckets.sql',
+    './migrations/010_asset_catalog_and_sources.sql'
   ];
 
   // 1. Verify no migration file contains destructive statements (DROP TABLE, DROP COLUMN, TRUNCATE, DELETE FROM)
@@ -1909,7 +1920,7 @@ test('004_schema_reconcile.sql, ensureDatabaseMigrations, and getDatabaseMigrati
   assert.equal(status.healthy, true);
   assert.deepEqual(status.missingTables, []);
   assert.deepEqual(status.missingIndexes, []);
-  assert.equal(status.migrations.length, 8);
+  assert.equal(status.migrations.length, 10);
 
   // Verify 100% of pre-existing user, holdings, alert, price history, kv, and rate_limits data was preserved
   const keptUser = legacyDb.prepare("SELECT email, name FROM users WHERE id='u_keep'").get();
@@ -1957,6 +1968,8 @@ test('migration health check detects missing columns across all tables, reports 
   incompleteDb.exec(fs.readFileSync(new URL('./migrations/005_android_app_auth.sql', import.meta.url), 'utf8'));
   incompleteDb.exec(fs.readFileSync(new URL('./migrations/007_price_history_rollups.sql', import.meta.url), 'utf8'));
   incompleteDb.exec(fs.readFileSync(new URL('./migrations/008_rollup_timestamps.sql', import.meta.url), 'utf8'));
+  incompleteDb.exec(fs.readFileSync(new URL('./migrations/009_timeframe_buckets.sql', import.meta.url), 'utf8'));
+  incompleteDb.exec(fs.readFileSync(new URL('./migrations/010_asset_catalog_and_sources.sql', import.meta.url), 'utf8'));
   incompleteDb.exec(`
     DROP TABLE users;
     CREATE TABLE users (id TEXT PRIMARY KEY, email TEXT UNIQUE NOT NULL, name TEXT, created_at INTEGER NOT NULL DEFAULT 0);
@@ -2711,6 +2724,10 @@ test('Worker isolate memory cache expires after 60s, ignores older KV snapshots,
   // Seed a newer snapshot via upstream refresh at t = now
   let failAll = false;
   const origFetch = globalThis.fetch;
+  const origWs = globalThis.WebSocket;
+  globalThis.WebSocket = class MockClosedWebSocket {
+    constructor() { throw new Error('offline_ws'); }
+  };
   globalThis.fetch = async (input) => {
     if (failAll) return new Response('{}', { status: 503 });
     const u = typeof input === 'string' ? input : input?.url || '';
@@ -2747,6 +2764,7 @@ test('Worker isolate memory cache expires after 60s, ignores older KV snapshots,
     assert.equal(failedOutcome.snapshot.checkedAt, prevChecked, 'Total upstream failure must preserve previous checkedAt');
   } finally {
     globalThis.fetch = origFetch;
+    globalThis.WebSocket = origWs;
   }
 });
 
@@ -3115,7 +3133,7 @@ test('POST /api/admin/clear-cache clears KV, D1 kv, edge cache, and isolate memo
   assert.equal(db.prepare('SELECT price FROM price_history_v2 WHERE asset_id=?').get('usd').price, 89000);
 });
 
-test('All local crypto logos, 38 fiat SVG flags, and PWA manifest maskable paths exist cleanly without missing files', () => {
+test('All local crypto logos, 39 fiat SVG flags, and PWA manifest maskable paths exist cleanly without missing files', () => {
   const iconsIndex = JSON.parse(fs.readFileSync(new URL('./public/logos/icons.json', import.meta.url), 'utf8'));
   const iconKeys = Object.keys(iconsIndex);
   assert.ok(iconKeys.length >= 2000, `Expected >=2000 local crypto logos, found ${iconKeys.length}`);
@@ -3124,7 +3142,8 @@ test('All local crypto logos, 38 fiat SVG flags, and PWA manifest maskable paths
     assert.ok(rel && fs.existsSync(new URL(`./public${rel}`, import.meta.url)), `Missing critical local logo for ${sym}`);
   }
 
-  const expectedFlags = ['ae','af','am','au','az','bh','br','ca','ch','cn','dk','eu','gb','ge','hk','in','iq','ir','jp','kg','kr','kw','kz','my','no','nz','om','qa','ru','sa','se','sg','th','tj','tm','tr','us','uz'];
+  const expectedFlags = ['ae','af','am','au','az','bh','br','ca','ch','cn','dk','eu','gb','ge','hk','in','iq','ir','jp','kg','kr','kw','kz','my','no','nz','om','pk','qa','ru','sa','se','sg','th','tj','tm','tr','us','uz'];
+  assert.equal(expectedFlags.length, 39);
   for (const code of expectedFlags) {
     const p = new URL(`./public/logos/flags/${code}.svg`, import.meta.url);
     assert.ok(fs.existsSync(p) && fs.statSync(p).size > 80, `Missing or empty flag SVG: ${code}.svg`);
@@ -3137,10 +3156,12 @@ test('All local crypto logos, 38 fiat SVG flags, and PWA manifest maskable paths
   assert.ok(workerStaticSrc.includes("src: '/icons/icon-maskable-512.png'"));
   assert.ok(fs.existsSync(new URL('./public/icons/icon-maskable-512.png', import.meta.url)));
 
-  // Verify index.html keeps exact 6 inline <script> blocks and zero inline on*= handlers
+  // Verify index.html keeps exact 6 inline executable <script> blocks (+1 JSON-LD schema block) and zero inline on*= handlers
   const html = assembleFrontendHtml();
+  const inlineBodies = extractInlineScriptBodies(html);
+  assert.equal(inlineBodies.length, 6, `Expected 6 executable inline <script> blocks in src/index.html for CSP parity, got ${inlineBodies.length}`);
   const scriptMatches = html.match(/<script\b[^>]*>/gi) || [];
-  assert.equal(scriptMatches.length, 6, `Expected 6 <script> tags in src/index.html for CSP parity, got ${scriptMatches.length}`);
+  assert.equal(scriptMatches.length, 7, `Expected 7 total <script> tags (6 inline + 1 JSON-LD) in src/index.html, got ${scriptMatches.length}`);
   assert.equal(/\bon(?:error|submit|click|load|change|input)\s*=\s*["']/.test(html), false, 'Inline on*= attribute violates strict CSP');
 });
 
@@ -3325,8 +3346,8 @@ test('IQD fractional history precision, chartGeometry vertical scaling on 177-17
   const { DB } = createSqliteD1Wrapper(db);
   const now = Math.floor(Date.now() / 1000);
   const legacyTs = now - 85000;
-  const ts1 = now - 3600;
-  const ts2 = now - 1800;
+  const ts1 = now - 7200;
+  const ts2 = now - 3600;
 
   // Seed legacy row — must never be altered or rewritten
   db.prepare('INSERT INTO price_history_v2 (asset_id, t, price) VALUES (?, ?, ?)').run('iqd', legacyTs, 177);
@@ -3381,7 +3402,13 @@ test('IQD fractional history precision, chartGeometry vertical scaling on 177-17
   // 3. Evaluate actual chart functions from src/index.html for IQD 177 & 178 (0.56% move)
   const html = assembleFrontendHtml();
   assert.doesNotMatch(html, /paintChart\(box,\s*pts,\s*chartColor,\s*valFormatter,\s*\{\s*isDaily:\s*res\.isDaily,\s*range:\s*res\.apiRange \|\| range,\s*isDomestic:\s*false/);
-  assert.ok(html.includes('paintChart(box,pts,chartColor,(n,dec)=>quote(a,n,dec),{isDaily:isDailyTooltip,range,isDomestic,rangeStartTs,rangeEndTs:anchorEndTs});'));
+  assert.ok(
+    html.includes('paintChart(box,pts,chartColor,(n,dec)=>quote(a,n,dec),{') &&
+    html.includes('isDaily:isDailyTooltip') &&
+    html.includes('isDomestic') &&
+    html.includes('rangeStartTs') &&
+    html.includes('rangeEndTs:anchorEndTs')
+  );
 
   const fnStart = html.indexOf('function isDomesticMarketAsset(');
   const fnEnd = html.indexOf('function paintChart(');
@@ -3427,7 +3454,7 @@ test('IQD fractional history precision, chartGeometry vertical scaling on 177-17
   const sparkSvg = ctx.chartSVG(iqdPts, '#10b981', true, true, '1D', true);
   const pathMatch = /<path d="M([^"]+)" fill="none"/.exec(sparkSvg);
   assert.ok(pathMatch, 'Expected sparkline stroke path in SVG');
-  const sparkYs = pathMatch[1].split(' L').map(pair => Number(pair.split(',')[1])).filter(Number.isFinite);
+  const sparkYs = Array.from(pathMatch[1].matchAll(/(?:^|[\sL])(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)(?=$|\s+[LC])/g), m => Number(m[2])).filter(Number.isFinite);
   assert.equal(Math.max(...sparkYs) - Math.min(...sparkYs), 34);
 
   // Unsorted / duplicate / invalid points are normalized deterministically
@@ -3952,14 +3979,16 @@ test('Google OAuth web login flow remains fully intact with HMAC-signed state, P
     const state = googleAuthUrl.searchParams.get('state');
     assert.ok(state && state.includes('.'), 'OAuth state must be HMAC-signed');
     assert.equal(extractCookieValue(startRes, 'oauth_state'), state);
+    const webBindCookie = extractCookieValue(startRes, 'oauth_web_bind');
+    assert.ok(webBindCookie && webBindCookie.length >= 32, 'Web OAuth start must set oauth_web_bind cookie');
 
-    // 2. Callback completes web login identically (sets sid cookie + redirects to /#login_token=...)
+    // 2. Callback sets sid cookie and redirects with single-use browser-bound #login_code= (no raw session token in URL!)
     const cbRes = await worker.fetch(
       new Request(`https://darayi.example/api/auth/google/callback?code=g_web_code&state=${encodeURIComponent(state)}`, {
         method: 'GET',
         headers: {
           'cf-connecting-ip': '203.0.113.10',
-          cookie: `oauth_state=${state}`
+          cookie: `oauth_state=${state}; oauth_web_bind=${webBindCookie}`
         }
       }),
       env
@@ -3967,16 +3996,54 @@ test('Google OAuth web login flow remains fully intact with HMAC-signed state, P
     assert.equal(cbRes.status, 302);
     assert.match(cbRes.headers.get('cache-control') || '', /no-store/i);
     const loc = cbRes.headers.get('location') || '';
-    assert.ok(loc.startsWith('/#login_token='), `Expected web redirect to /#login_token=..., got ${loc}`);
-    const webToken = decodeURIComponent(loc.slice('/#login_token='.length));
+    assert.ok(loc.startsWith('/#login_code='), `Expected web redirect to /#login_code=..., got ${loc}`);
+    assert.equal(loc.includes('#login_token='), false, 'Full session token must never be placed in URL fragment');
+    const webCode = decodeURIComponent(loc.slice('/#login_code='.length));
     assert.ok(extractCookieValue(cbRes, 'sid'), 'Web callback must set sid cookie');
-    assert.equal(db.prepare('SELECT COUNT(*) AS c FROM app_auth_codes').get().c, 0, 'Web login must NOT create Android exchange codes');
+    assert.equal(db.prepare('SELECT COUNT(*) AS c FROM app_auth_codes').get().c, 1, 'Web login must store browser-bound one-time exchange code');
 
-    // 3. Returned token authenticates /api/me cleanly
+    // 3. Reject exchange without matching browser-binding cookie (without consuming the code)
+    const wrongBrowserExRes = await worker.fetch(
+      new Request('https://darayi.example/api/auth/web/exchange', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'cf-connecting-ip': '203.0.113.10',
+          'x-requested-with': 'XMLHttpRequest'
+        },
+        body: JSON.stringify({ code: webCode })
+      }),
+      env
+    );
+    assert.equal(wrongBrowserExRes.status, 401);
+
+    // 4. Exchange with matching oauth_web_bind cookie yields session token, sets sid, and consumes the single-use code
+    const exRes = await worker.fetch(
+      new Request('https://darayi.example/api/auth/web/exchange', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'cf-connecting-ip': '203.0.113.10',
+          'x-requested-with': 'XMLHttpRequest',
+          cookie: `oauth_web_bind=${webBindCookie}`
+        },
+        body: JSON.stringify({ code: webCode })
+      }),
+      env
+    );
+    assert.equal(exRes.status, 200);
+    const exJson = await exRes.json();
+    assert.equal(exJson.ok, true);
+    assert.ok(exJson.token);
+    const rowAfterExchange = db.prepare('SELECT consumed_at, token_enc FROM app_auth_codes LIMIT 1').get();
+    assert.ok(Number(rowAfterExchange.consumed_at) > 0, 'Web exchange code must be atomically consumed');
+    assert.equal(rowAfterExchange.token_enc, '');
+
+    // 5. Returned token authenticates /api/me cleanly
     const meRes = await worker.fetch(
       new Request('https://darayi.example/api/me', {
         method: 'GET',
-        headers: { authorization: `Bearer ${webToken}` }
+        headers: { authorization: `Bearer ${exJson.token}` }
       }),
       env
     );
@@ -4641,12 +4708,23 @@ function createClientHarness({ workerEnv, storage = new Map(), network = { offli
 
   let uidCounter = 1;
   const ctx = {
-    window: { authConfig: { google: true } },
-    document: { hidden: false, body: root },
+    window: { authConfig: { google: true }, innerHeight: 800, addEventListener: () => {}, removeEventListener: () => {} },
+    document: {
+      hidden: false,
+      body: root,
+      documentElement: { clientHeight: 800 },
+      querySelector: (sel) => root.querySelector(sel),
+      querySelectorAll: (sel) => root.querySelectorAll(sel)
+    },
     navigator: { get onLine() { return !network.offline; } },
     location: locationObj,
     history: {
       replaceState(_s, _t, u) {
+        locationObj.pathname = String(u || '/').split('?')[0];
+        locationObj.search = '';
+        locationObj.hash = '';
+      },
+      pushState(_s, _t, u) {
         locationObj.pathname = String(u || '/').split('?')[0];
         locationObj.search = '';
         locationObj.hash = '';
@@ -4659,10 +4737,18 @@ function createClientHarness({ workerEnv, storage = new Map(), network = { offli
     setTimeout: (fn, _ms) => { const id = ++uidCounter; ctx._timers.set(id, fn); return id; },
     clearTimeout: (id) => { ctx._timers.delete(id); },
     queueMicrotask: (fn) => Promise.resolve().then(fn),
+    requestAnimationFrame: () => 0,
+    addEventListener: () => {},
+    removeEventListener: () => {},
     _timers: new Map(),
     assets: syntheticAssets,
     snapshots: [],
     activeDetailId: null,
+    detailPriorUrl: null,
+    serverSparksMap: null,
+    activeDetailBubbleIntrinsic: 0,
+    activeDetailChartScale: null,
+    RANGE_LABEL: { '1H': '۱ ساعت اخیر', '1D': '۲۴ ساعت اخیر', '3D': '۳ روز اخیر', '1W': '۱ هفته اخیر', '1M': '۱ ماه اخیر', '1Y': '۱ سال اخیر', '3Y': '۳ سال اخیر', 'ALL': 'کل دوره' },
     fmt: new Intl.NumberFormat('en-US', { maximumFractionDigits: 2 }),
     fmtP: (n) => String(n),
     pct: new Intl.NumberFormat('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }),
@@ -4680,6 +4766,19 @@ function createClientHarness({ workerEnv, storage = new Map(), network = { offli
     quoteToman: (a) => Number(a.price || 0),
     rialOn: () => ctx.__get().state.unit === 'rial',
     formatEnPrice: (n) => String(n),
+    formatPlainPrice: (a, v) => String(v ?? '—'),
+    fmtPctSign: (v) => (Number(v) >= 0 ? '+' : '') + Number(v || 0).toFixed(2) + '%',
+    formatApiSourceName: (s) => String(s || 'نامشخص'),
+    isStale: () => false,
+    getAssetBubbleFormula: () => null,
+    catName: (c) => String(c || ''),
+    parseValue: (v) => Number(String(v || '').replace(/,/g, '')) || 0,
+    groupedValue: (v) => String(v ?? ''),
+    countDecimals: () => 2,
+    applyAssetSeo: () => {},
+    restoreDefaultSeo: () => {},
+    resetDetailBubbleOverlay: () => {},
+    setupDetailSheetBehavior: () => () => {},
     spark: () => '<svg></svg>',
     srcLabel: () => 'live',
     hydrateSparks: () => {},
@@ -5136,7 +5235,7 @@ test('Scenario 4: مدیریت واچ‌لیست modal saves custom selection, o
   // Wait for immediate pushRemote() flush triggered by #featSave
   await new Promise((r) => setTimeout(r, 30));
 
-  const expectedOrder = ['usd', 'btc', 'sol', 'eth'];
+  const expectedOrder = ['usd', 'btc', 'aed', 'chf', 'cny', 'aud', 'sar', 'kwd', 'bahar', 'sol', 'eth'];
   assert.deepEqual(client1.get().state.featured, expectedOrder, 'Watchlist selection and exact order must be saved');
   assert.deepEqual(client1.get().state.watch, expectedOrder, 'state.watch must match unified watchlist');
   assert.equal(client1.get().state.homeView, 'list', 'Dashboard homeView must be saved');
@@ -5708,6 +5807,10 @@ test('Server-only price architecture (4, 6 & 7): empty snapshot transparency, st
   let externalFetchCalls = 0;
   let failUpstreams = false;
   const origFetch = globalThis.fetch;
+  const origWs = globalThis.WebSocket;
+  globalThis.WebSocket = class MockClosedWebSocket {
+    constructor() { throw new Error('offline_ws'); }
+  };
   globalThis.fetch = async (input) => {
     externalFetchCalls++;
     if (failUpstreams) return new Response('{}', { status: 503 });
@@ -5815,6 +5918,7 @@ test('Server-only price architecture (4, 6 & 7): empty snapshot transparency, st
     assert.equal(/updateAllPrices\s*\(/.test(srvPricesBlock), false, 'GET /api/prices in Preview public routes must never call updateAllPrices()');
   } finally {
     globalThis.fetch = origFetch;
+    globalThis.WebSocket = origWs;
   }
 });
 
@@ -5902,6 +6006,18 @@ test('Server-only precomputed sparklines: Cron populates DO/KV/D1, GET /api/spar
   let liveUsd = 92100;
   let liveBtc = 95500;
   const origFetch = globalThis.fetch;
+  const origWebSocket = globalThis.WebSocket;
+  globalThis.WebSocket = class MockFailWebSocket {
+    constructor() {
+      this.readyState = 0;
+      queueMicrotask(() => {
+        this.readyState = 3;
+        if (typeof this.onerror === 'function') this.onerror(new Error('mock_ws_offline'));
+      });
+    }
+    send() {}
+    close() { this.readyState = 3; }
+  };
 
   globalThis.fetch = async (input) => {
     externalFetchCalls++;
@@ -5942,10 +6058,24 @@ test('Server-only precomputed sparklines: Cron populates DO/KV/D1, GET /api/spar
     }
     if (u.startsWith('https://api.wallex.ir/v1/udf/history?')) {
       wallexHistoryCalls++;
+      const parsed = new URL(u);
+      const res = parsed.searchParams.get('resolution') || '15';
       const ptsT = [], ptsC = [];
-      for (let h = 10; h >= 1; h--) {
-        ptsT.push(now - h * 3600);
-        ptsC.push(91500 + (10 - h) * 35);
+      if (res === '1D') {
+        for (let d = 400; d >= 2; d -= 10) {
+          ptsT.push(now - d * 86400);
+          ptsC.push(86000 + (400 - d) * 14);
+        }
+      } else {
+        const fromSec = Number(parsed.searchParams.get('from') || 0);
+        const toSec = Number(parsed.searchParams.get('to') || now);
+        const is1MRange = res === '60' && (toSec - fromSec) > 86400 * 10;
+        const step = res === '1' ? 120 : (res === '15' ? 900 : (is1MRange ? 14400 : (res === '60' ? 3600 : 14400)));
+        const count = is1MRange ? 48 : (res === '60' ? 24 : 18);
+        for (let i = count; i >= 1; i--) {
+          ptsT.push(now - i * step);
+          ptsC.push(91500 + (count - i) * 20);
+        }
       }
       return new Response(JSON.stringify({ s: 'ok', t: ptsT, c: ptsC }), { status: 200, headers: { 'content-type': 'application/json' } });
     }
@@ -6059,6 +6189,7 @@ test('Server-only precomputed sparklines: Cron populates DO/KV/D1, GET /api/spar
     assert.ok(htmlSrc.includes("nextSparksSnapId!==lastSparksSnapshotId"), 'src/index.html must refresh sparks only when server sparksSnapshotId changes');
   } finally {
     globalThis.fetch = origFetch;
+    globalThis.WebSocket = origWebSocket;
   }
 });
 
@@ -6144,9 +6275,10 @@ test('selectConsistentIntradaySeries and isArchiveAnchorCompatible isolate inter
   ], { preferredSource: 'nerkhara', minTs: now - 86400, maxTs: now + 60 });
   assert.deepEqual(legacyJump.points, [[now - 3600, 92000]]);
 
-  // 5. Archive anchor compatibility checks
-  assert.equal(isArchiveAnchorCompatible('iran_market', 'nerkhara', 89500, 91000), false);
-  assert.equal(isArchiveAnchorCompatible('iran_market', 'bonbast', 91000, 91200), false);
+  // 5. Archive anchor compatibility checks (permits smooth <=3% domestic bridge, blocks >3% jump and crypto cross-exchange)
+  assert.equal(isArchiveAnchorCompatible('iran_market', 'nerkhara', 89500, 91000), true);
+  assert.equal(isArchiveAnchorCompatible('iran_market', 'bonbast', 91000, 91200), true);
+  assert.equal(isArchiveAnchorCompatible('iran_market', 'nerkhara', 87000, 91000), false);
   assert.equal(isArchiveAnchorCompatible('nerkhara', 'nerkhara', 89000, 91000), true);
   assert.equal(isArchiveAnchorCompatible('nerkhara', '', 90900, 91000), true);
   assert.equal(isArchiveAnchorCompatible('iran_market', '', 88000, 91000), false);
@@ -6271,10 +6403,15 @@ test('domestic 1H/1D charts and /api/sparks eliminate cross-source zigzag across
       }), { status: 200, headers: { 'content-type': 'application/json' } });
     }
     if (u.startsWith('https://api.wallex.ir/v1/udf/history?')) {
+      const ptsT = [], ptsC = [];
+      for (let h = 23; h >= 1; h--) {
+        ptsT.push(now - h * 3600);
+        ptsC.push(91300 + (23 - h) * 18);
+      }
       return new Response(JSON.stringify({
         s: 'ok',
-        t: [now - 3600, now - 2700, now - 1800, now - 900],
-        c: [91500, 91600, 91650, 91700]
+        t: ptsT,
+        c: ptsC
       }), { status: 200, headers: { 'content-type': 'application/json' } });
     }
     return new Response('{}', { status: 404 });
@@ -6344,8 +6481,9 @@ test('market-core & client VM: preservePricePrecision handles micro-cap prices, 
   assert.equal(normalizeHistorySourceTag('d1_intraday'), '');
   assert.equal(normalizeHistorySourceTag('server-sparks-snapshot'), '');
 
-  // 3. isLivePointCompatibleWithChart blocks cross-source even at small 0.5% diff, permits same-source 4% volatility, caps unlabeled at 1.5%
-  assert.equal(isLivePointCompatibleWithChart('nerkhara', 'bonbast', 91000, 91450, 0.015), false, 'Known mismatched source must be rejected even at 0.5% diff');
+  // 3. isLivePointCompatibleWithChart permits smooth domestic cross-source (<=2.5%), blocks >2.5% cross-source & exchange mismatch, permits same-source 4% volatility, caps unlabeled at 1.5%
+  assert.equal(isLivePointCompatibleWithChart('nerkhara', 'bonbast', 91000, 91450, 0.015), true, 'Smooth domestic cross-provider tick (<=2.5%) is allowed');
+  assert.equal(isLivePointCompatibleWithChart('nerkhara', 'bonbast', 91000, 94000, 0.015), false, 'Cross-source domestic jump (>2.5%) must be rejected');
   assert.equal(isLivePointCompatibleWithChart('wallex', 'nerkhara', 91500, 91900, 0.015), false);
   assert.equal(isLivePointCompatibleWithChart('nerkhara', 'nerkhara', 91000, 94640, 0.015), true, 'Same-source real 4% swing must be preserved');
   assert.equal(isLivePointCompatibleWithChart('', 'bonbast', 91000, 92800, 0.015), false, 'Unlabeled chart rejects >1.5% jump');
@@ -6413,9 +6551,11 @@ test('market-core & client VM: preservePricePrecision handles micro-cap prices, 
   assert.equal(blockedCross.length, 3, 'Client withCurrent must NOT append Bonbast live price onto NerkhAra series');
   assert.equal(blockedCross.some((p) => p[1] === 96500), false);
 
-  // Small 0.4% cross-source (91500 vs 91300) must ALSO be blocked when sources explicitly differ
-  const blockedSmallCross = ctx.withCurrent(basePts, { id: 'usd', price: 91500, source: 'iran_market', updatedAt: now - 20, cat: 'currency' }, '1D', { source: 'd1_intraday', chartSource: 'nerkhara', isDomestic: true });
-  assert.equal(blockedSmallCross.length, 3, 'Client withCurrent must block known different source even when price is within 0.3%');
+  // Smooth domestic cross-source (91500 vs 91300, ~0.22%) is allowed while >2.5% cross-source jump (94000) is blocked
+  const smoothDomCross = ctx.withCurrent(basePts, { id: 'usd', price: 91500, source: 'iran_market', updatedAt: now - 20, cat: 'currency' }, '1D', { source: 'd1_intraday', chartSource: 'nerkhara', isDomestic: true });
+  assert.equal(smoothDomCross.length, 4, 'Client withCurrent permits continuous domestic cross-source transition (<=2.5%)');
+  const blockedCrossJump = ctx.withCurrent(basePts, { id: 'usd', price: 94000, source: 'iran_market', updatedAt: now - 20, cat: 'currency' }, '1D', { source: 'd1_intraday', chartSource: 'nerkhara', isDomestic: true });
+  assert.equal(blockedCrossJump.length, 3, 'Client withCurrent must block >2.5% domestic cross-source jump');
 
   // Same-source real swing (94500, ~3.5%) MUST be appended cleanly
   const sameSourceSwing = ctx.withCurrent(basePts, { id: 'usd', price: 94500, source: 'nerkhara', updatedAt: now - 20, cat: 'currency' }, '1D', { source: 'd1_intraday', chartSource: 'nerkhara', isDomestic: true });
@@ -6485,10 +6625,15 @@ test('Worker & client sparkline immediate display: cold-start domestic sparse ba
       return new Response(JSON.stringify({ points: [[yDay, 144200], [tDay, 144800]] }), { status: 200, headers: { 'content-type': 'application/json' } });
     }
     if (u.startsWith('https://api.wallex.ir/v1/udf/history?')) {
+      const ptsT = [], ptsC = [];
+      for (let h = 23; h >= 1; h--) {
+        ptsT.push(now - h * 3600);
+        ptsC.push(91350 + (23 - h) * 10);
+      }
       return new Response(JSON.stringify({
         s: 'ok',
-        t: [now - 3600, now - 2400, now - 1200],
-        c: [91400, 91500, 91550]
+        t: ptsT,
+        c: ptsC
       }), { status: 200, headers: { 'content-type': 'application/json' } });
     }
     if (u.startsWith('https://api.kucoin.com/api/v1/market/candles?')) {

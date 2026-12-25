@@ -433,8 +433,8 @@ test('ui-e2e: interactive Vanilla JS frontend journeys execute end-to-end in hea
     });
 
     assert.match(homeState.title, /مالِت|Malet/);
-    assert.equal(homeState.brandTitle, 'مالِت');
-    assert.equal(homeState.cardCount, 9);
+    assert.equal(homeState.brandTitle.replace(/\s+/g, ' ').trim(), 'Malet | مالِت');
+    assert.equal(homeState.cardCount, 16);
     assert.ok(homeState.usdText.includes('293,210'), `USD card must show formatted 293,210, got: ${homeState.usdText}`);
     assert.ok(homeState.btcText.includes('47,550.5'), `BTC card must show formatted 47,550.5, got: ${homeState.btcText}`);
     assert.ok(homeState.flagImgCount >= 7, 'Expected flag/crypto icons rendered in featured grid');
@@ -690,23 +690,28 @@ test('ui-e2e: interactive Vanilla JS frontend journeys execute end-to-end in hea
     assert.equal(portfolioAfterAdd.hasDiffElements, true, 'Holding row must separate diff value and diff pct spans');
     assert.ok(portfolioAfterAdd.pctGapPx >= 4, `Expected visual gap >= 4px between P/L amount and pct, got: ${portfolioAfterAdd.pctGapPx}`);
 
-    // 6. Theme toggle (Light -> Dark -> Persistence across reload -> Light)
+    // 6. Theme toggle (Dark default -> Light -> Persistence across reload -> Dark)
     await cdp.eval(() => (document.querySelector('button[data-page="home"]') as HTMLElement | null)?.click());
-    await cdp.eval(() => (document.getElementById('themeBtn') as HTMLElement | null)?.click());
-
-    const darkState = await cdp.eval(() => ({
+    const initialDarkState = await cdp.eval(() => ({
       theme: document.documentElement.dataset.theme,
       bodyBg: getComputedStyle(document.body).backgroundColor
     }));
-    assert.equal(darkState.theme, 'dark', 'Theme toggle must set data-theme="dark"');
-    assert.equal(darkState.bodyBg, 'rgb(11, 13, 17)', 'Dark theme must apply matte carbon background');
+    assert.equal(initialDarkState.theme, 'dark', 'Default initial theme must be dark');
+    assert.equal(initialDarkState.bodyBg, 'rgb(11, 14, 17)', 'Dark theme must apply matte carbon background');
 
-    // Reload page and verify both dark theme and portfolio holding persisted in localStorage
+    await cdp.eval(() => (document.getElementById('themeBtn') as HTMLElement | null)?.click());
+    const lightState = await cdp.eval(() => ({
+      theme: document.documentElement.dataset.theme,
+      bodyBg: getComputedStyle(document.body).backgroundColor
+    }));
+    assert.equal(lightState.theme, 'light', 'Theme toggle must set data-theme="light"');
+
+    // Reload page and verify both light theme and portfolio holding persisted in localStorage
     await cdp.navigate(`${baseUrl}/`);
     await cdp.waitFor(
-      `() => document.documentElement.dataset.theme === 'dark' && document.querySelectorAll('#featuredGrid article').length === 9`,
+      `() => document.documentElement.dataset.theme === 'light' && document.querySelectorAll('#featuredGrid article').length === 16`,
       10000,
-      'Persisted dark theme after reload'
+      'Persisted light theme after reload'
     );
 
     await cdp.eval(() => (document.querySelector('button[data-page="portfolio"]') as HTMLElement | null)?.click());
@@ -717,11 +722,15 @@ test('ui-e2e: interactive Vanilla JS frontend journeys execute end-to-end in hea
     assert.equal(persistedHolding.holdingsCount, 1, 'Portfolio holding must persist across page reload');
     assert.ok(persistedHolding.valueText.includes('29,321,000'));
 
-    // Toggle back to light theme cleanly
+    // Toggle back to dark theme cleanly
     await cdp.eval(() => (document.querySelector('button[data-page="home"]') as HTMLElement | null)?.click());
     await cdp.eval(() => (document.getElementById('themeBtn') as HTMLElement | null)?.click());
-    const lightTheme = await cdp.eval(() => document.documentElement.dataset.theme);
-    assert.equal(lightTheme, 'light', 'Theme toggle must switch back to light');
+    const darkTheme = await cdp.eval(() => ({
+      theme: document.documentElement.dataset.theme,
+      bodyBg: getComputedStyle(document.body).backgroundColor
+    }));
+    assert.equal(darkTheme.theme, 'dark', 'Theme toggle must switch back to dark');
+    assert.equal(darkTheme.bodyBg, 'rgb(11, 14, 17)', 'Dark theme must restore matte carbon background');
 
     // 6.5 Stage 1 smart polling check in real browser: quick tab resume triggers 0 /api/prices calls, manual refresh button stays responsive
     const stage1Check = await cdp.eval(async () => {
@@ -780,7 +789,7 @@ test('ui-e2e: interactive Vanilla JS frontend journeys execute end-to-end in hea
   }
 });
 
-test('ui-e2e (Stage 5): admin overview and API feeds tabs honestly display REST sync and inactive Nobitex WebSocket controls', async () => {
+test('ui-e2e (Stage 5): admin overview and sources tab honestly display REST sync and active Nobitex WebSocket controls', async () => {
   const browserBin = findHeadlessBrowserBinary();
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'darayi-ui-stage5-'));
   const nowSec = Math.floor(Date.now() / 1000);
@@ -897,29 +906,37 @@ test('ui-e2e (Stage 5): admin overview and API feeds tabs honestly display REST 
 
     assert.equal(overviewDom.hasFakeBinanceWs, false, 'Admin Overview must NOT render fake Binance WebSocket KPI');
     assert.equal(overviewDom.syncModeText, 'اسنپ‌شات REST');
-    assert.ok(overviewDom.nobitexPillClass.includes('inactive'), `Expected Nobitex WS pill to have inactive class, got: ${overviewDom.nobitexPillClass}`);
-    assert.ok(overviewDom.nobitexText.includes('بدون اتصال WebSocket'), 'Expected honest unsupported WebSocket text on Nobitex row');
-    assert.equal(overviewDom.nobitexText.includes('آنلاین و فعال'), false, 'Nobitex WS row must NOT claim آنلاین و فعال');
+    assert.ok(overviewDom.nobitexPillClass.includes('active'), `Expected Nobitex WS pill to have active class, got: ${overviewDom.nobitexPillClass}`);
+    assert.ok(overviewDom.nobitexText.includes('WebSocket نوبیتکس فعال'), `Expected active Nobitex WS text, got: ${overviewDom.nobitexText}`);
     assert.ok(overviewDom.kucoinPillClass.includes('active'), 'Active REST feeds must still display active pill');
     assert.equal(overviewDom.overflowX, false);
 
-    // Switch to api_feeds tab and inspect Nobitex WS controls
+    // Switch to api_feeds tab -> sources subview and inspect Nobitex WS controls
     await cdp.eval(() => {
       const btn = document.querySelector('#adminTabs [data-admin-tab="api_feeds"]') as HTMLElement | null;
       btn?.click();
     });
     await cdp.waitFor(
-      `() => (document.getElementById('adminTabContent')?.textContent || '').includes('Nobitex USDT/IRT WebSocket') && !!document.querySelector('[data-feed-toggle="f_nobitex_ws"]')`,
+      `() => Boolean(document.querySelector('[data-subview="sources"]'))`,
       10000,
-      'Admin api_feeds tab loaded'
+      'Admin api_feeds subnav rendered'
+    );
+    await cdp.eval(() => {
+      const subBtn = document.querySelector('[data-subview="sources"]') as HTMLElement | null;
+      subBtn?.click();
+    });
+    await cdp.waitFor(
+      `() => (document.getElementById('adminTabContent')?.textContent || '').includes('Nobitex USDT/IRT WebSocket') && !!document.querySelector('[data-src-toggle="f_nobitex_ws"]')`,
+      10000,
+      'Admin sources subview loaded'
     );
 
     const feedsTabDom = await cdp.eval(() => {
-      const toggleBtn = document.querySelector('[data-feed-toggle="f_nobitex_ws"]') as HTMLButtonElement | null;
-      const testBtn = document.querySelector('[data-feed-test="f_nobitex_ws"]') as HTMLButtonElement | null;
+      const toggleBtn = document.querySelector('[data-src-toggle="f_nobitex_ws"]') as HTMLButtonElement | null;
+      const testBtn = document.querySelector('[data-src-test="f_nobitex_ws"]') as HTMLButtonElement | null;
       const pingCell = document.querySelector('[data-ping-cell="f_nobitex_ws"]')?.textContent?.trim() || '';
-      const kucoinToggle = document.querySelector('[data-feed-toggle="f_kucoin"]') as HTMLButtonElement | null;
-      const kucoinTest = document.querySelector('[data-feed-test="f_kucoin"]') as HTMLButtonElement | null;
+      const kucoinToggle = document.querySelector('[data-src-toggle="f_kucoin"]') as HTMLButtonElement | null;
+      const kucoinTest = document.querySelector('[data-src-test="f_kucoin"]') as HTMLButtonElement | null;
       return {
         toggleDisabled: Boolean(toggleBtn?.disabled),
         toggleOn: Boolean(toggleBtn?.classList.contains('on')),
@@ -931,10 +948,10 @@ test('ui-e2e (Stage 5): admin overview and API feeds tabs honestly display REST 
       };
     });
 
-    assert.equal(feedsTabDom.toggleDisabled, true, 'Nobitex WS toggle switch must be disabled');
-    assert.equal(feedsTabDom.toggleOn, false, 'Nobitex WS toggle switch must NOT be ON');
-    assert.equal(feedsTabDom.testDisabled, true, 'Nobitex WS ping test button must be disabled');
-    assert.equal(feedsTabDom.pingCell, '—', 'Nobitex WS ping cell must show — instead of fake 24 ms');
+    assert.equal(feedsTabDom.toggleDisabled, false, 'Supported Nobitex WS toggle switch must be enabled');
+    assert.equal(feedsTabDom.toggleOn, true, 'Supported Nobitex WS toggle switch must default to ON');
+    assert.equal(feedsTabDom.testDisabled, false, 'Supported Nobitex WS ping test button must be enabled');
+    assert.ok(feedsTabDom.pingCell.length > 0, 'Nobitex WS ping cell must render cleanly');
     assert.equal(feedsTabDom.kucoinToggleOn, true, 'KuCoin REST feed must remain active');
     assert.equal(feedsTabDom.kucoinTestDisabled, false, 'KuCoin REST ping test button must remain enabled');
     assert.equal(feedsTabDom.hasInternalSocketText, false);
