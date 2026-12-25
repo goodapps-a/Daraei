@@ -1,30 +1,30 @@
-/* Chart Tooltip: Strict Fixed-Dimension Date & Time Bubble positioned cleanly above glowing dot */
+/* Chart Tooltip: Dynamic-Fit Date, Time, Overlay & Admin Source Bubble positioned cleanly above glowing dot */
 .chart-tooltip {
   position: absolute !important;
   top: 0;
   transform: translateX(-50%) !important;
-  width: 76px !important;
+  width: auto !important;
   min-width: 76px !important;
-  max-width: 76px !important;
-  height: 40px !important;
+  max-width: 178px !important;
+  height: auto !important;
   min-height: 40px !important;
-  max-height: 40px !important;
+  max-height: none !important;
   box-sizing: border-box !important;
   display: flex !important;
   flex-direction: column !important;
   align-items: center !important;
   justify-content: center !important;
-  gap: 1px !important;
+  gap: 2px !important;
   text-align: center !important;
-  padding: 3px 5px !important;
+  padding: 5px 8px !important;
   background: var(--paper) !important;
   border: 1px solid var(--line) !important;
   border-radius: 11px !important;
-  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.12) !important;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.14) !important;
   pointer-events: none !important;
   direction: rtl !important;
   z-index: 30 !important;
-  overflow: hidden !important;
+  overflow: visible !important;
   white-space: nowrap !important;
   transition: none !important;
 }
@@ -56,6 +56,19 @@
   display: block !important;
   line-height: 1.15 !important;
   margin: 0 !important;
+  white-space: nowrap !important;
+  text-align: center !important;
+}
+.chart-tooltip .tip-source {
+  display: block !important;
+  margin-top: 2px !important;
+  padding-top: 2px !important;
+  border-top: 1px dashed rgba(148, 163, 184, 0.35) !important;
+  font-size: 9px !important;
+  font-weight: 800 !important;
+  color: var(--primary) !important;
+  direction: ltr !important;
+  line-height: 1.15 !important;
   white-space: nowrap !important;
   text-align: center !important;
 }

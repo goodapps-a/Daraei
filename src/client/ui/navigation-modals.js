@@ -72,12 +72,11 @@ function goto(page, opts = {}){
       v.style.display = 'block';
       if (swipeDir) {
         const cls = swipeDir === 'left' ? 'swipe-from-left' : 'swipe-from-right';
-        requestAnimationFrame(() => {
-          v.classList.add(cls);
-          const clearCls = () => v.classList.remove('swipe-from-left', 'swipe-from-right');
-          v.addEventListener('animationend', clearCls, { once: true });
-          setTimeout(clearCls, 340);
-        });
+        void v.offsetWidth;
+        v.classList.add(cls);
+        const clearCls = () => v.classList.remove('swipe-from-left', 'swipe-from-right');
+        v.addEventListener('animationend', clearCls, { once: true });
+        setTimeout(clearCls, 340);
       }
     } else {
       v.style.display = 'none';
@@ -85,8 +84,8 @@ function goto(page, opts = {}){
   });
   $$('.bottom-nav button').forEach(b => b.classList.toggle('active', b.dataset.page === page));
   const curScrollY = window.scrollY || document.documentElement.scrollTop || 0;
-  if (curScrollY > 12) {
-    window.scrollTo({ top: 0, behavior: 'instant' });
+  if (curScrollY > 4) {
+    window.scrollTo({ top: 0, behavior: 'smooth' });
   }
   if (page !== 'home') ensureBackGuard();
   if (page === 'home') fitHero();
@@ -211,9 +210,11 @@ function setupPageSwipeNavigation() {
   // RTL visual order in bottom-nav: market (right) -> home (center) -> portfolio (left)
   const SWIPE_PAGES = ['market', 'home', 'portfolio'];
   const BLOCK_SELECTOR = '.modal-backdrop.open,.chart-scrub,.detail-chart,.portfolio-history-chart,.hero-chart,[data-chart],.market-strip,#winners,#losers,.filter-row,.admin-tabs,.bottom-nav,input,select,textarea,button,a,label';
-  const MIN_DX = 72;
-  const RATIO = 1.6;
-  let active = false, startX = 0, startY = 0, isMouse = false, suppressClick = false;
+  const MIN_DX = 34;
+  const RATIO = 1.12;
+  const FLICK_MS = 260;
+  const FLICK_MIN_DX = 22;
+  let active = false, startX = 0, startY = 0, startTime = 0, isMouse = false, suppressClick = false;
 
   const currentPageIndex = () => {
     const activeView = document.querySelector('.view.active');
@@ -237,13 +238,18 @@ function setupPageSwipeNavigation() {
   const finishSwipe = (dx, dy) => {
     if (!active) return;
     active = false;
+    const dt = performance.now() - startTime;
     if (isMouse) {
       try {
         const sel = window.getSelection?.();
         if (sel && sel.toString().length > 0) return;
       } catch {}
     }
-    if (Math.abs(dx) < MIN_DX || Math.abs(dx) <= Math.abs(dy) * RATIO) return;
+    const absDx = Math.abs(dx);
+    const absDy = Math.abs(dy);
+    const isStandardSwipe = absDx >= MIN_DX && absDx > absDy * RATIO;
+    const isQuickFlick = dt <= FLICK_MS && absDx >= FLICK_MIN_DX && absDx > absDy;
+    if (!isStandardSwipe && !isQuickFlick) return;
     const idx = currentPageIndex();
     if (idx < 0) return;
     // In RTL: dragging right (dx > 0) pulls content rightward to reveal page on the left (idx + 1)
@@ -265,6 +271,7 @@ function setupPageSwipeNavigation() {
     isMouse = false;
     startX = e.touches[0].clientX;
     startY = e.touches[0].clientY;
+    startTime = performance.now();
   }, { passive: true });
   window.addEventListener('touchend', e => {
     if (!active || isMouse || !e.changedTouches.length) return;
@@ -282,6 +289,7 @@ function setupPageSwipeNavigation() {
     isMouse = true;
     startX = e.clientX;
     startY = e.clientY;
+    startTime = performance.now();
   });
   window.addEventListener('mouseup', e => {
     if (!active || !isMouse) return;
@@ -949,27 +957,35 @@ function alertForm(selectedId=null,editIdx=null){
   const al=editIdx!=null?state.alerts[editIdx]:null;
   if(editIdx!=null&&!al)return;
   const sel=al?.assetId||(typeof selectedId==='string'?selectedId:'usd');
-  openModal(al?'ویرایش هشدار قیمت':'ساخت هشدار قیمت',`
-    <div id="alertForm">
-      <div class="form-grid">
-        <div class="field full"><label>انتخاب دارایی</label>${assetPicker(sel,'alertAsset')}</div>
-        <div class="field">
-          <label for="alertDirection">وقتی قیمت…</label>
-          <select id="alertDirection">
-            <option value="above">بالاتر رفت</option>
-            <option value="below" ${al?.direction==='below'?'selected':''}>پایین‌تر آمد</option>
-          </select>
-        </div>
-        <div class="field">
-          <label for="alertPrice" id="alertUnit">به قیمت (${quoteUnit({...asset(sel),currency:al?.currency||asset(sel).currency})})</label>
-          <input id="alertPrice" inputmode="decimal" placeholder="قیمت هدف" value="${groupedValue(String((al?.price??asset(sel).price??0)*((al?.currency||asset(sel).currency)==='IRT'&&rialOn()?10:1)))}" ${al?'data-touched="1"':''}>
+  const selAsset=asset(sel);
+  const initCur=al?.currency||selAsset.currency||'IRT';
+  const initMult=(initCur==='IRT'&&rialOn())?10:1;
+  const initPriceRaw=al?.price!=null?al.price:(initCur==='IRT'?(quoteToman(selAsset)||selAsset.price||0):(selAsset.price||0));
+  const curRefText=selAsset.price>0?quote(selAsset):'نامشخص';
+  openModal(al?'ویرایش هشدار قیمت':'هشدار قیمت جدید',`
+    <div id="alertForm" class="alert-v2 buy-v2">
+      <div class="alert-picker-section">
+        <label class="buy-card-label">انتخاب دارایی</label>
+        ${assetPicker(sel,'alertAsset')}
+      </div>
+      <div class="buy-card alert-price-card is-active">
+        <label class="buy-card-label" for="alertPrice" id="alertUnit">قیمت هدف (${quoteUnit({...selAsset,currency:initCur})})</label>
+        <input id="alertPrice" class="buy-big-input alert-big-input" inputmode="decimal" autocomplete="off" placeholder="0" value="${groupedValue(String((initPriceRaw||0)*initMult))}" ${al?'data-touched="1"':''}>
+        <div class="buy-current-box alert-cur-box">
+          <div class="buy-current-info">
+            <span class="buy-current-label">قیمت فعلی بازار</span>
+            <b id="alertCurRefVal" class="buy-current-num">${curRefText}</b>
+          </div>
+          <button type="button" class="buy-use-current-btn" id="alertUseCurrentBtn" ${selAsset.price>0?'':'disabled'}>قیمت فعلی</button>
         </div>
       </div>
-      <p class="table-note" style="color:var(--muted);font-size:11px;margin:8px 0;line-height:1.6">هشدارهای شما به حساب کاربری متصل بوده و پایش اهداف قیمتی به‌صورت بلادرنگ انجام می‌شود.</p>
-      <div class="form-actions">
-        <button class="btn btn-dark" type="button" id="alertSubmit">${al?'ذخیره تغییرات':'ذخیره هشدار'}</button>
-        <button class="btn btn-soft" type="button" id="cancelAlert">انصراف</button>
-        ${al ? `<button class="btn btn-danger" type="button" id="deleteAlertInModal" style="margin-right:auto">حذف</button>` : ''}
+      <p class="alert-v2-note">به‌محض رسیدن قیمت به عدد هدف، هشدار به‌صورت خودکار فعال و اعلام می‌شود.</p>
+      <div class="buy-submit-wrap alert-v2-actions">
+        <button class="buy-save-btn is-ready" type="button" id="alertSubmit">${al?'ذخیره تغییرات':'ذخیره هشدار'}</button>
+        <div class="alert-secondary-actions">
+          <button class="btn btn-soft" type="button" id="cancelAlert">انصراف</button>
+          ${al?`<button class="btn btn-danger" type="button" id="deleteAlertInModal">حذف هشدار</button>`:''}
+        </div>
       </div>
     </div>
   `);
@@ -987,12 +1003,27 @@ function alertForm(selectedId=null,editIdx=null){
     };
   }
   $('#alertPrice').addEventListener('input',e=>{e.target.dataset.touched='1'});
+  if ($('#alertUseCurrentBtn')) {
+    $('#alertUseCurrentBtn').onclick = () => {
+      const pa = asset($('#alertAsset').value);
+      const curNow = (pa.currency === 'IRT' ? (quoteToman(pa) || pa.price || 0) : (pa.price || 0)) * (pa.currency === 'IRT' && rialOn() ? 10 : 1);
+      if (!(curNow > 0)) return;
+      $('#alertPrice').value = groupedValue(String(curNow >= 1000 ? Math.round(curNow) : +curNow.toPrecision(6)));
+      $('#alertPrice').dataset.touched = '1';
+      $('#alertPrice').focus();
+    };
+  }
   $('#assetPickerList [aria-checked=true]')?.scrollIntoView({block:'nearest'});
   $('#cancelAlert').onclick=closeModal;
   const doAlert=()=>{
-    const price=parseValue($('#alertPrice').value)/((al&&al.assetId===$('#alertAsset').value?al.currency:asset($('#alertAsset').value).currency)==='IRT'&&rialOn()?10:1);
+    const assetId=$('#alertAsset').value;
+    const targetAsset=asset(assetId);
+    const targetCurrency=(al&&al.assetId===assetId?al.currency:targetAsset.currency)||'IRT';
+    const price=parseValue($('#alertPrice').value)/(targetCurrency==='IRT'&&rialOn()?10:1);
     if(!(price>0)){toast('قیمت هدف را وارد کن.');$('#alertPrice').focus();return}
-    const assetId=$('#alertAsset').value,data={id:al?.id||uid(),assetId,direction:$('#alertDirection').value,price,currency:al&&al.assetId===assetId?al.currency:asset(assetId).currency,triggeredAt:null};
+    const curRef=targetCurrency==='IRT'?(quoteToman(targetAsset)||targetAsset.price||0):(targetAsset.price||0);
+    const direction=(curRef>0&&price<curRef)?'below':'above';
+    const data={id:al?.id||uid(),assetId,direction,price,currency:targetCurrency,triggeredAt:null};
     if(al)state.alerts[editIdx]=data;else state.alerts.push(data);
     if(!state.featured.includes(assetId)){state.featured.push(assetId);state.featuredCustomized=true;}
     state.watch=state.featured.slice();
@@ -1598,6 +1629,9 @@ function detail(id) {
           <div class="detail-chart" id="detailChart"></div>
           <div class="chart-alert-overlay" id="detailAlertOverlay" hidden>
             <div class="chart-alert-draft-line" id="detailAlertDraftLine">
+              <button type="button" class="chart-alert-draft-delete" id="detailAlertDeleteBtn" aria-label="حذف هشدار قیمت" title="حذف هشدار قیمت" hidden>
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
+              </button>
               <div class="chart-alert-draft-center">
                 <button type="button" class="chart-alert-draft-price" id="detailAlertPriceBtn" aria-label="ویرایش عدد هشدار">
                   <span id="detailAlertPriceText" dir="ltr">—</span>
@@ -1618,13 +1652,15 @@ function detail(id) {
         <div class="detail-chart-toolbar" id="detailChartToolbar">
           <div class="detail-toolbar-btns" id="detailToolbarBtns">
             <button type="button" class="detail-tool-pill" id="detailAlert" aria-label="ثبت هشدار قیمت" title="ثبت هشدار قیمت">
-              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="13" r="8"/><path d="M5 3 2 6"/><path d="m22 6-3-3"/><path d="M12 9v4l2 2"/><path d="M19 14v6"/><path d="M16 17h6"/></svg>
+              <svg width="21" height="17" viewBox="0 0 28 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10" cy="13.5" r="7"/><path d="M4.5 4.5 2 7"/><path d="m18 7-2.5-2.5"/><path d="M10 10v3.5l2 1.8"/><path d="M23.5 13v6"/><path d="M20.5 16h6"/></svg>
+              <span class="detail-alert-count" id="detailAlertCount" hidden></span>
             </button>
             <button type="button" class="detail-tool-pill is-soon" id="detailCandleToggle" aria-label="نمای کندل‌استیک (به‌زودی)" aria-disabled="true" title="نمای کندل‌استیک (به‌زودی)">
               <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="8" y1="3" x2="8" y2="21"/><rect x="5.5" y="7" width="5" height="9" rx="1"/><line x1="16" y1="4" x2="16" y2="20"/><rect x="13.5" y="9" width="5" height="7" rx="1" fill="currentColor" opacity="0.28"/></svg>
             </button>
           </div>
           <div class="detail-alert-hint" id="detailAlertHint" hidden>برای انصراف خارج از خط هشدار بزنید</div>
+          <div class="detail-alert-popover" id="detailAlertPopover" hidden></div>
         </div>
 
         <div class="detail-chart-caption" dir="ltr"><span id="detailRangeStart">—</span><span>—</span><span>—</span><span>—</span></div>
@@ -1642,8 +1678,8 @@ function detail(id) {
 
         <div class="detail-tv-actions">
           <button class="btn detail-buy-btn" type="button" id="detailBuy"><span>خرید</span></button>
+          <button class="btn detail-icon-btn detail-calc-btn" type="button" id="detailCalc" aria-label="تبدیل در مبدل" title="تبدیل در مبدل"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="2" width="16" height="20" rx="2"/><line x1="8" y1="6" x2="16" y2="6"/><line x1="8" y1="10" x2="8.01" y2="10"/><line x1="12" y1="10" x2="12.01" y2="10"/><line x1="16" y1="10" x2="16.01" y2="10"/><line x1="8" y1="14" x2="8.01" y2="14"/><line x1="12" y1="14" x2="12.01" y2="14"/><line x1="16" y1="14" x2="16.01" y2="14"/><line x1="8" y1="18" x2="12" y2="18"/><line x1="16" y1="18" x2="16.01" y2="18"/></svg><span>مبدل</span></button>
           <button class="btn detail-icon-btn" type="button" id="detailShare" aria-label="اشتراک‌گذاری نمودار" title="اشتراک‌گذاری نمودار"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/></svg></button>
-          <button class="btn detail-icon-btn" type="button" id="detailCalc" aria-label="محاسبه در ماشین حساب" title="محاسبه در ماشین حساب"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="2" width="16" height="20" rx="2"/><line x1="8" y1="6" x2="16" y2="6"/><line x1="8" y1="10" x2="8.01" y2="10"/><line x1="12" y1="10" x2="12.01" y2="10"/><line x1="16" y1="10" x2="16.01" y2="10"/><line x1="8" y1="14" x2="8.01" y2="14"/><line x1="12" y1="14" x2="12.01" y2="14"/><line x1="16" y1="14" x2="16.01" y2="14"/><line x1="8" y1="18" x2="12" y2="18"/><line x1="16" y1="18" x2="16.01" y2="18"/></svg></button>
         </div>
       </div>
 
@@ -1807,10 +1843,11 @@ function detail(id) {
   updateDetailWatchBtn(id);
   cleanupDetailSheet = setupDetailSheetBehavior();
 
-  // Interactive TradingView-style on-chart price alert slider
+  // Interactive TradingView-style on-chart price alert slider + existing alert management
   cleanupAlertSlider = (() => {
     const modal = document.querySelector('#modalBackdrop .modal');
     const stage = $('#detailChartStage');
+    const chartBox = $('#detailChart');
     const overlay = $('#detailAlertOverlay');
     const lineEl = $('#detailAlertDraftLine');
     const priceBtn = $('#detailAlertPriceBtn');
@@ -1818,18 +1855,38 @@ function detail(id) {
     const priceInput = $('#detailAlertPriceInput');
     const handle = $('#detailAlertDragHandle');
     const confirmBtn = $('#detailAlertConfirmBtn');
+    const deleteBtn = $('#detailAlertDeleteBtn');
     const toolbarBtns = $('#detailToolbarBtns');
     const hintEl = $('#detailAlertHint');
     const alertBtn = $('#detailAlert');
+    const countEl = $('#detailAlertCount');
+    const popoverEl = $('#detailAlertPopover');
     if (!modal || !stage || !overlay || !lineEl || !priceBtn || !priceText || !priceInput || !handle || !confirmBtn || !alertBtn) {
       return () => {};
     }
 
     let drafting = false;
     let draftPrice = 0; // stored in asset native currency (IRT for domestic, USDT for crypto)
+    let editingAlertId = null;
+    let popoverOpen = false;
     let draggingLine = false;
     let editingInput = false;
 
+    const getAssetAlerts = () => (
+      Array.isArray(state.alerts)
+        ? state.alerts.filter((al) => al && al.assetId === id && Number(al.price) > 0)
+        : []
+    );
+    const toAssetNativePrice = (al) => {
+      const raw = Number(al?.price) || 0;
+      if (!(raw > 0)) return 0;
+      const alCur = al.currency || a.currency || 'IRT';
+      if (alCur === a.currency) return raw;
+      const usdtRate = Number(asset('usdt')?.price) || 0;
+      if (alCur === 'IRT' && a.currency === 'USDT' && usdtRate > 0) return raw / usdtRate;
+      if (alCur === 'USDT' && a.currency === 'IRT' && usdtRate > 0) return raw * usdtRate;
+      return raw;
+    };
     const getUnitMult = () => (a.currency === 'IRT' && typeof rialOn === 'function' && rialOn() ? 10 : 1);
     const getScale = () => {
       if (typeof activeDetailChartScale !== 'undefined' && activeDetailChartScale && activeDetailChartScale.assetId === id) {
@@ -1843,6 +1900,58 @@ function detail(id) {
       if (!(displayVal > 0)) return '—';
       const dec = displayVal >= 1000 ? 0 : (displayVal >= 1 ? (countDecimals(displayVal) > 0 ? Math.min(4, countDecimals(displayVal)) : 2) : Math.min(6, Math.max(2, countDecimals(displayVal))));
       return formatEnPrice(displayVal, dec);
+    };
+    const syncAlertBadge = () => {
+      const list = getAssetAlerts();
+      const cnt = list.length;
+      alertBtn.classList.toggle('has-alerts', cnt > 0);
+      if (countEl) {
+        countEl.textContent = cnt > 0 ? String(cnt) : '';
+        countEl.hidden = cnt === 0;
+      }
+      alertBtn.setAttribute('aria-label', cnt > 0 ? `مدیریت هشدارهای قیمت (${cnt})` : 'ثبت هشدار قیمت');
+      alertBtn.setAttribute('title', cnt > 0 ? 'انتخاب، ویرایش یا حذف هشدار قیمت' : 'ثبت هشدار قیمت');
+    };
+    const closePopover = () => {
+      popoverOpen = false;
+      if (popoverEl) popoverEl.hidden = true;
+    };
+    const renderAlertPopover = () => {
+      if (!popoverEl) return;
+      const list = getAssetAlerts();
+      if (!list.length) {
+        closePopover();
+        return;
+      }
+      const unitLbl = quoteUnit(a);
+      popoverEl.innerHTML = `
+        <div class="detail-alert-pop-head">
+          <span>هشدارهای این دارایی</span>
+          <button type="button" class="detail-alert-new-btn" id="detailAlertAddNewBtn">＋ هشدار جدید</button>
+        </div>
+        <div class="detail-alert-pop-list">
+          ${list.map((al) => {
+            const pText = formatDraftPrice(toAssetNativePrice(al));
+            const triggered = Boolean(al.triggeredAt);
+            const isActiveEdit = drafting && editingAlertId === al.id;
+            return `<div class="detail-alert-item${isActiveEdit ? ' is-selected' : ''}${triggered ? ' is-triggered' : ''}">
+              <button type="button" class="detail-alert-select-btn" data-alert-select="${escapeHtml(al.id)}">
+                <span class="detail-alert-item-price" dir="ltr">${escapeHtml(pText)} <small>${escapeHtml(unitLbl)}</small></span>
+                <span class="detail-alert-item-state">${triggered ? 'رسیده ✓' : 'فعال'}</span>
+              </button>
+              <button type="button" class="detail-alert-del-btn" data-alert-del="${escapeHtml(al.id)}" aria-label="حذف هشدار" title="حذف هشدار">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
+              </button>
+            </div>`;
+          }).join('')}
+        </div>
+      `;
+    };
+    const openPopover = () => {
+      renderAlertPopover();
+      if (!popoverEl || !getAssetAlerts().length) return;
+      popoverOpen = true;
+      popoverEl.hidden = false;
     };
     const priceToTopPct = (nativeVal) => {
       const sc = getScale();
@@ -1880,23 +1989,36 @@ function detail(id) {
       if (!drafting) return;
       stopInputEdit(false);
       drafting = false;
+      editingAlertId = null;
       draggingLine = false;
       overlay.hidden = true;
+      if (deleteBtn) deleteBtn.hidden = true;
       modal.classList.remove('is-alert-drafting');
       if (toolbarBtns) toolbarBtns.hidden = false;
       if (hintEl) hintEl.hidden = true;
     };
-    const openDraft = () => {
+    const openDraft = (existingAlert = null) => {
       if (!state.user || !state.user.remote) {
         toast('برای تنظیم هشدار ابتدا باید وارد حساب کاربری شوید.');
         authModal('login');
         return;
       }
+      closePopover();
       const sc = getScale();
-      draftPrice = sc.currentPrice > 0 ? sc.currentPrice : (sc.min + sc.span * 0.5);
-      // Place slightly inside visible range so the handle & price pill sit cleanly on-screen
-      if (Math.abs(priceToTopPct(draftPrice) - 50) > 36) {
-        draftPrice = sc.min + sc.span * 0.5;
+      if (existingAlert && existingAlert.id) {
+        editingAlertId = existingAlert.id;
+        draftPrice = toAssetNativePrice(existingAlert) || (sc.currentPrice > 0 ? sc.currentPrice : (sc.min + sc.span * 0.5));
+        if (deleteBtn) deleteBtn.hidden = false;
+        if (hintEl) hintEl.textContent = 'خط هشدار را جابه‌جا کنید، تایید یا حذف بزنید';
+      } else {
+        editingAlertId = null;
+        draftPrice = sc.currentPrice > 0 ? sc.currentPrice : (sc.min + sc.span * 0.5);
+        // Place slightly inside visible range so the handle & price pill sit cleanly on-screen
+        if (Math.abs(priceToTopPct(draftPrice) - 50) > 36) {
+          draftPrice = sc.min + sc.span * 0.5;
+        }
+        if (deleteBtn) deleteBtn.hidden = true;
+        if (hintEl) hintEl.textContent = 'برای انصراف خارج از خط هشدار بزنید';
       }
       drafting = true;
       editingInput = false;
@@ -1908,6 +2030,22 @@ function detail(id) {
       if (hintEl) hintEl.hidden = false;
       syncDraftUI();
     };
+    const deleteAlertById = (targetId) => {
+      if (!targetId || !Array.isArray(state.alerts)) return;
+      const idx = state.alerts.findIndex((al) => al && al.id === targetId);
+      if (idx < 0) return;
+      state.alerts.splice(idx, 1);
+      if (editingAlertId === targetId) closeDraft();
+      persist();
+      renderAll();
+      if (typeof drawDetail === 'function') drawDetail();
+      syncAlertBadge();
+      if (popoverOpen) {
+        if (getAssetAlerts().length) renderAlertPopover();
+        else closePopover();
+      }
+      toast('هشدار حذف شد');
+    };
     const saveDraftAlert = () => {
       if (editingInput) stopInputEdit(true);
       if (!(draftPrice > 0)) {
@@ -1915,17 +2053,19 @@ function detail(id) {
         return;
       }
       const curNow = Number(a.price) > 0 ? Number(a.price) : getScale().currentPrice;
-      const direction = draftPrice < curNow ? 'below' : 'above';
+      const direction = (curNow > 0 && draftPrice < curNow) ? 'below' : 'above';
+      if (!Array.isArray(state.alerts)) state.alerts = [];
+      const existingIdx = editingAlertId ? state.alerts.findIndex((al) => al && al.id === editingAlertId) : -1;
       const data = {
-        id: uid(),
+        id: existingIdx >= 0 ? state.alerts[existingIdx].id : uid(),
         assetId: id,
         direction,
         price: draftPrice,
         currency: a.currency || 'IRT',
         triggeredAt: null
       };
-      if (!Array.isArray(state.alerts)) state.alerts = [];
-      state.alerts.push(data);
+      if (existingIdx >= 0) state.alerts[existingIdx] = data;
+      else state.alerts.push(data);
       if (!state.featured.includes(id)) {
         state.featured.push(id);
         state.featuredCustomized = true;
@@ -1936,7 +2076,8 @@ function detail(id) {
       persist();
       renderAll();
       if (typeof drawDetail === 'function') drawDetail();
-      toast('هشدار قیمت ذخیره شد');
+      syncAlertBadge();
+      toast(existingIdx >= 0 ? 'هشدار قیمت ویرایش شد' : 'هشدار قیمت ذخیره شد');
     };
 
     const onHandleDown = (e) => {
@@ -2028,13 +2169,59 @@ function detail(id) {
       e.stopPropagation();
       saveDraftAlert();
     };
+    const onDeleteBtnClick = (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (editingAlertId) deleteAlertById(editingAlertId);
+    };
+    const onPopoverClick = (e) => {
+      const addNew = e.target.closest('#detailAlertAddNewBtn');
+      if (addNew) {
+        e.preventDefault();
+        e.stopPropagation();
+        openDraft(null);
+        return;
+      }
+      const delBtn = e.target.closest('[data-alert-del]');
+      if (delBtn) {
+        e.preventDefault();
+        e.stopPropagation();
+        deleteAlertById(delBtn.dataset.alertDel);
+        return;
+      }
+      const selBtn = e.target.closest('[data-alert-select]');
+      if (selBtn) {
+        e.preventDefault();
+        e.stopPropagation();
+        const found = getAssetAlerts().find((al) => al.id === selBtn.dataset.alertSelect);
+        if (found) openDraft(found);
+      }
+    };
+    const onSavedTagClick = (e) => {
+      const tag = e.target.closest('.chart-alert-saved-tag[data-alert-id]');
+      if (!tag) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const found = getAssetAlerts().find((al) => al.id === tag.dataset.alertId);
+      if (found) openDraft(found);
+    };
     const onOutsideClick = (e) => {
+      if (popoverOpen && !e.target.closest('#detailAlertPopover, #detailAlert')) {
+        closePopover();
+      }
       if (!drafting) return;
-      if (e.target.closest('#detailAlertDraftLine, #detailAlert')) return;
+      if (e.target.closest('#detailAlertDraftLine, #detailAlert, #detailAlertPopover, .chart-alert-saved-tag')) return;
       closeDraft();
     };
     const onEscDraft = (e) => {
-      if (!drafting || e.key !== 'Escape') return;
+      if (e.key !== 'Escape') return;
+      if (popoverOpen) {
+        e.preventDefault();
+        e.stopPropagation();
+        closePopover();
+        return;
+      }
+      if (!drafting) return;
       e.preventDefault();
       e.stopPropagation();
       closeDraft();
@@ -2043,9 +2230,24 @@ function detail(id) {
     alertBtn.onclick = (e) => {
       e.preventDefault();
       e.stopPropagation();
-      if (drafting) closeDraft();
-      else openDraft();
+      if (!state.user || !state.user.remote) {
+        toast('برای تنظیم هشدار ابتدا باید وارد حساب کاربری شوید.');
+        authModal('login');
+        return;
+      }
+      if (drafting) {
+        closeDraft();
+        return;
+      }
+      const list = getAssetAlerts();
+      if (list.length > 0) {
+        if (popoverOpen) closePopover();
+        else openPopover();
+      } else {
+        openDraft(null);
+      }
     };
+    syncAlertBadge();
     handle.addEventListener('pointerdown', onHandleDown);
     handle.addEventListener('pointermove', onHandleMove);
     handle.addEventListener('pointerup', onHandleUp);
@@ -2060,6 +2262,9 @@ function detail(id) {
     priceInput.addEventListener('blur', onInputBlur);
     confirmBtn.addEventListener('pointerdown', onConfirmPointerDown);
     confirmBtn.addEventListener('click', onConfirmClick);
+    deleteBtn?.addEventListener('click', onDeleteBtnClick);
+    popoverEl?.addEventListener('click', onPopoverClick);
+    chartBox?.addEventListener('click', onSavedTagClick);
     modal.addEventListener('click', onOutsideClick, true);
     window.addEventListener('keydown', onEscDraft, true);
 
@@ -2079,6 +2284,9 @@ function detail(id) {
       priceInput.removeEventListener('blur', onInputBlur);
       confirmBtn.removeEventListener('pointerdown', onConfirmPointerDown);
       confirmBtn.removeEventListener('click', onConfirmClick);
+      deleteBtn?.removeEventListener('click', onDeleteBtnClick);
+      popoverEl?.removeEventListener('click', onPopoverClick);
+      chartBox?.removeEventListener('click', onSavedTagClick);
       modal.removeEventListener('click', onOutsideClick, true);
       window.removeEventListener('keydown', onEscDraft, true);
     };

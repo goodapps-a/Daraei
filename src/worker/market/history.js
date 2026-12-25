@@ -841,7 +841,8 @@ export async function resolveSingleChartPayload(env, opts = {}) {
       Boolean(DOMESTIC_META[id]) ||
       it?.kind === 'domestic');
 
-  if (pricesItems && Object.keys(pricesItems).length > 0 && !it && id !== 'usdt' && !isDomesticAsset && !ASSETS[id]) {
+  const isGlobalGoldFallbackId = id === 'paxg' || id === 'xaut';
+  if (pricesItems && Object.keys(pricesItems).length > 0 && !it && id !== 'usdt' && !isDomesticAsset && !ASSETS[id] && !isGlobalGoldFallbackId) {
     return {
       ok: false,
       reason: 'unknown_asset',
@@ -939,7 +940,7 @@ export async function resolveSingleChartPayload(env, opts = {}) {
       };
     }
 
-    const exchangeHit = await resolveExchangeCryptoHistory({
+    let exchangeHit = await resolveExchangeCryptoHistory({
       id,
       range,
       liveItem: it,
@@ -947,6 +948,19 @@ export async function resolveSingleChartPayload(env, opts = {}) {
       sources: SOURCES,
       liveRefTs
     });
+    if (!exchangeHit && (id === 'xau' || id === 'tb_xau_usd')) {
+      for (const goldProxySym of ['PAXG', 'XAUT']) {
+        exchangeHit = await resolveExchangeCryptoHistory({
+          id: goldProxySym.toLowerCase(),
+          range,
+          liveItem: { sym: goldProxySym, src: 'binance', pair: `${goldProxySym}USDT` },
+          nowSec: t,
+          sources: SOURCES,
+          liveRefTs: 0
+        });
+        if (exchangeHit) break;
+      }
+    }
     if (exchangeHit) {
       const meta = buildHistoryMetadata({
         id,

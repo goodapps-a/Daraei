@@ -93,8 +93,9 @@ export function resampleHistoryPointsForRange(points, range, opts = {}) {
     if (!Number.isFinite(ts) || !(val > 0)) continue;
     const key = Math.floor(ts / step);
     const prev = buckets.get(key);
+    const ptSrc = typeof pt[2] === 'string' ? normalizeHistorySourceTag(pt[2]) : '';
     if (!prev || ts >= prev[0]) {
-      buckets.set(key, [ts, val]);
+      buckets.set(key, ptSrc ? [ts, val, ptSrc] : [ts, val]);
     }
   }
   const out = Array.from(buckets.values()).sort((a, b) => a[0] - b[0]);
@@ -599,8 +600,9 @@ export function validateHistoryPoints(rawPoints, range, now, isDomestic, refPric
     let ts = Math.floor(Number(p[0]));
     if (ts > 100000000000) ts = Math.floor(ts / 1000);
     const val = Number(p[1]);
+    const ptSrc = typeof p[2] === 'string' ? normalizeHistorySourceTag(p[2]) : '';
     if (Number.isFinite(ts) && ts > 1500000000 && ts <= now + 86400 && Number.isFinite(val) && val > 0) {
-      cleaned.push([ts, val]);
+      cleaned.push(ptSrc ? [ts, val, ptSrc] : [ts, val]);
     }
   }
   if (cleaned.length < 2) return [];
@@ -610,6 +612,7 @@ export function validateHistoryPoints(rawPoints, range, now, isDomestic, refPric
   for (const pt of cleaned) {
     if (deduped.length && deduped[deduped.length - 1][0] === pt[0]) {
       deduped[deduped.length - 1][1] = pt[1];
+      if (pt[2]) deduped[deduped.length - 1][2] = pt[2];
     } else {
       deduped.push(pt);
     }

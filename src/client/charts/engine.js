@@ -103,8 +103,9 @@ function normalizeChartPoints(rawPoints) {
     if (!Array.isArray(pt) || pt.length < 2) continue;
     const ts = Number(pt[0]);
     const val = Number(pt[1]);
+    const src = typeof pt[2] === 'string' ? normalizeClientSourceTag(pt[2]) : '';
     if (Number.isFinite(ts) && Number.isFinite(val) && val > 0) {
-      cleaned.push([ts, val]);
+      cleaned.push(src ? [ts, val, src] : [ts, val]);
     }
   }
   if (!cleaned.length) return [];
@@ -327,8 +328,7 @@ function buildAlertLinesSvgMarkup(alertLines, min, span) {
     if (!Number.isFinite(v) || !(v > 0)) return '';
     const rawY = 168 - ((v - min) / span) * 140;
     const y = Math.max(10, Math.min(170, rawY));
-    const col = al.direction === 'below' ? '#F6465D' : '#0ECB81';
-    return `<line class="chart-alert-saved-line" x1="0" y1="${y.toFixed(2)}" x2="640" y2="${y.toFixed(2)}" stroke="${col}" stroke-width="1.2" stroke-dasharray="5 5" opacity="0.52" vector-effect="non-scaling-stroke"/>`;
+    return `<line class="chart-alert-saved-line" x1="0" y1="${y.toFixed(2)}" x2="640" y2="${y.toFixed(2)}" stroke="#F0B90B" stroke-width="1.25" stroke-dasharray="5 5" opacity="0.58" vector-effect="non-scaling-stroke"/>`;
   }).join('');
 }
 function chartSVG(points,color,fill=true,sparkMode=false,range='1D',isDomestic=false,splitTs=null,bounds=null,overlay=null,referenceVal=null,alertLines=null){
@@ -512,7 +512,11 @@ function paintChart(box, points, color, formatter, opts = {}) {
         const clampedY = Math.max(10, Math.min(170, rawY));
         const arrow = rawY < 10 ? ' ↑' : (rawY > 170 ? ' ↓' : '');
         const tag = document.createElement('div');
-        tag.className = 'chart-alert-saved-tag ' + (al.direction === 'below' ? 'is-below' : 'is-above');
+        tag.className = 'chart-alert-saved-tag';
+        if (al.id) tag.dataset.alertId = String(al.id);
+        tag.setAttribute('role', 'button');
+        tag.setAttribute('tabindex', '0');
+        tag.setAttribute('title', 'کلیک برای ویرایش یا حذف هشدار');
         tag.style.top = ((clampedY / 180) * 100).toFixed(2) + '%';
         tag.innerHTML = `<svg width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg><span dir="ltr">${escapeHtml(fmtTick(av) + arrow)}</span>`;
         box.appendChild(tag);
@@ -633,7 +637,18 @@ function paintChart(box, points, color, formatter, opts = {}) {
     const overlayTipHtml = (ovVal && ovVal > 0 && typeof opts.tickFormatter === 'function')
       ? `<span class="tip-overlay">ذاتی: <bdi dir="ltr">${escapeHtml(opts.tickFormatter(ovVal))}</bdi></span>`
       : '';
-    tip.innerHTML = '<span class="tip-time">' + escapeHtml(time) + '</span><span class="tip-date">' + escapeHtml(date + (isPrePurchase ? ' · پیش از خرید' : '')) + '</span>' + overlayTipHtml;
+    const isLastPoint = bestIdx === points.length - 1;
+    const rawPtSrc = (typeof pt[2] === 'string' && pt[2])
+      ? pt[2]
+      : (isLastPoint ? (opts.liveSource || opts.seriesSource || '') : (opts.seriesSource || ''));
+    const canShowAdminSource = typeof isAdminUser === 'function' && isAdminUser();
+    const formattedSrc = (canShowAdminSource && rawPtSrc && typeof formatApiSourceName === 'function')
+      ? formatApiSourceName(rawPtSrc)
+      : '';
+    const sourceTipHtml = (formattedSrc && formattedSrc !== 'نامشخص')
+      ? `<span class="tip-source" dir="ltr">${escapeHtml(formattedSrc)}</span>`
+      : '';
+    tip.innerHTML = '<span class="tip-time">' + escapeHtml(time) + '</span><span class="tip-date">' + escapeHtml(date + (isPrePurchase ? ' · پیش از خرید' : '')) + '</span>' + overlayTipHtml + sourceTipHtml;
     tip.hidden = false;
 
     const rect = svg.getBoundingClientRect();
@@ -641,7 +656,8 @@ function paintChart(box, points, color, formatter, opts = {}) {
     const h = rect.height || box.clientHeight || 120;
     const pxX = (curX / 640) * w;
     const dotPxY = (curY / 180) * h;
-    const halfTip = ovVal ? 54 : 39;
+    const tipW = tip.offsetWidth || ((ovVal || sourceTipHtml) ? 108 : 76);
+    const halfTip = Math.ceil(tipW / 2) + 4;
     const tipH = tip.offsetHeight || 40;
     tip.style.left = Math.max(halfTip, Math.min(w - halfTip, pxX)) + 'px';
     tip.style.top = (dotPxY - tipH - 16) + 'px';

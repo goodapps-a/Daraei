@@ -33,8 +33,9 @@ function validateClientHistory(rawPoints, range, a, opts = null) {
     if (ts > 100000000000) ts = Math.floor(ts / 1000);
     const val = Number(p[1]);
     const minValidTs = range === 'ALL' ? 1262304000 : 1500000000;
+    const ptSrc = typeof p[2] === 'string' ? normalizeClientSourceTag(p[2]) : '';
     if (Number.isFinite(ts) && ts > minValidTs && Number.isFinite(val) && val > 0) {
-      cleaned.push([ts, val]);
+      cleaned.push(ptSrc ? [ts, val, ptSrc] : [ts, val]);
     }
   }
   if (cleaned.length < 2) return [];
@@ -44,6 +45,7 @@ function validateClientHistory(rawPoints, range, a, opts = null) {
   for (const pt of cleaned) {
     if (deduped.length && deduped[deduped.length - 1][0] === pt[0]) {
       deduped[deduped.length - 1][1] = pt[1];
+      if (pt[2]) deduped[deduped.length - 1][2] = pt[2];
     } else {
       deduped.push(pt);
     }
@@ -275,7 +277,12 @@ function resetDetailBubbleOverlay() {
 
 function sampleSeriesAtTs(series, ts) {
   if (!Array.isArray(series) || series.length < 2) return null;
-  if (ts < series[0][0] || ts > series[series.length - 1][0]) return null;
+  const firstTs = Number(series[0][0]);
+  const lastTs = Number(series[series.length - 1][0]);
+  const span = Math.max(3600, lastTs - firstTs);
+  const edgeGrace = Math.min(14 * 86400, Math.max(7200, span * 0.25));
+  if (ts < firstTs) return (firstTs - ts) <= edgeGrace ? series[0][1] : null;
+  if (ts > lastTs) return (ts - lastTs) <= edgeGrace ? series[series.length - 1][1] : null;
   let lo = 0, hi = series.length - 1;
   while (lo <= hi) {
     const mid = (lo + hi) >> 1;
@@ -302,28 +309,47 @@ async function resolveBubbleOverlaySeries(a, mainPts, range) {
   const formula = (typeof getAssetBubbleFormula === 'function') ? getAssetBubbleFormula(a) : null;
   if (!formula) return fallbackRef;
 
-  const usdIds = ['usd', 'usdt'].filter(id => {
-    const it = typeof asset === 'function' ? asset(id) : null;
-    return it && Number(it.price) > 0;
-  });
-  const metalIds = (formula.metal === 'silver'
+  const hasLivePrice = (cid) => {
+    const it = typeof asset === 'function' ? asset(cid) : null;
+    return Boolean(it && Number(it.price) > 0);
+  };
+  const usdCandidates = Array.from(new Set([
+    ...(['usd', 'usdt'].filter(hasLivePrice)),
+    'usdt',
+    'usd'
+  ]));
+  const rawMetalList = formula.metal === 'silver'
     ? ['silver', 'tb_silver', 'tb_xag_usd']
-    : ['xau', 'tb_xau_usd']
-  ).filter(id => {
-    const it = typeof asset === 'function' ? asset(id) : null;
-    return it && Number(it.price) > 0;
-  });
+    : ['xau', 'tb_xau_usd', 'paxg', 'xaut'];
+  const metalCandidates = Array.from(new Set([
+    ...rawMetalList.filter(hasLivePrice),
+    ...(formula.metal === 'silver' ? ['silver'] : ['paxg', 'xaut'])
+  ]));
 
-  if (!usdIds.length || !metalIds.length) return fallbackRef;
+  const isStaleReq = () =>
+    reqId !== detailBubbleOverlayReq || !detailBubbleOverlayOn || !detailState || detailState.id !== a.id || detailState.range !== range;
+
+  const fetchFirstSeries = async (candidates, initialPromise = null) => {
+    for (let i = 0; i < candidates.length; i++) {
+      const pts = (i === 0 && initialPromise) ? await initialPromise : await getHistory(candidates[i], range);
+      if (isStaleReq()) return { stale: true, points: null };
+      if (Array.isArray(pts) && pts.length >= 2) {
+        return { stale: false, points: pts };
+      }
+    }
+    return { stale: false, points: null };
+  };
 
   try {
-    const [usdHist, metalHist] = await Promise.all([
-      getHistory(usdIds[0], range),
-      getHistory(metalIds[0], range)
+    const firstUsdPromise = usdCandidates.length ? getHistory(usdCandidates[0], range) : Promise.resolve([]);
+    const firstMetalPromise = metalCandidates.length ? getHistory(metalCandidates[0], range) : Promise.resolve([]);
+    const [usdRes, metalRes] = await Promise.all([
+      fetchFirstSeries(usdCandidates, firstUsdPromise),
+      fetchFirstSeries(metalCandidates, firstMetalPromise)
     ]);
-    if (reqId !== detailBubbleOverlayReq || !detailBubbleOverlayOn || !detailState || detailState.id !== a.id || detailState.range !== range) {
-      return undefined;
-    }
+    if (usdRes.stale || metalRes.stale || isStaleReq()) return undefined;
+    const usdHist = usdRes.points;
+    const metalHist = metalRes.points;
     if (!Array.isArray(usdHist) || usdHist.length < 2 || !Array.isArray(metalHist) || metalHist.length < 2) {
       return fallbackRef;
     }
@@ -526,8 +552,10 @@ function drawDetail(){
     span: scaleSpan,
     currentPrice: Number(a.price) > 0 ? Number(a.price) : lastPrice
   };
-  const refLineVal = (range === '1D' && Number(a.prevClose) > 0) ? Number(a.prevClose) : firstPrice;
+  const refLineVal = lastPrice;
   const alertLines = getActiveDetailAlertLines(a);
+  const seriesCanonicalSrc = resolveChartCanonicalSource(detailState.meta) || detailState.meta?.priceSource || a?.source || '';
+  const liveCanonicalSrc = a?.source || a?.src || '';
   paintChart(box,pts,chartColor,(n,dec)=>quote(a,n,dec),{
     isDaily:isDailyTooltip,
     range,
@@ -536,6 +564,8 @@ function drawDetail(){
     rangeEndTs:anchorEndTs,
     referenceLine:refLineVal,
     alertLines,
+    seriesSource:seriesCanonicalSrc,
+    liveSource:liveCanonicalSrc,
     tickFormatter:(n)=>formatPlainPrice(a,n),
     overlay:overlayForPaint,
     onScrub:(info)=>{

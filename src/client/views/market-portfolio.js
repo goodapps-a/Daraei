@@ -393,10 +393,10 @@ function renderAlertsPreview(){
             ${isTriggered ? `<span style="display:inline-flex;align-items:center;gap:3px;background:var(--greenbg);color:var(--green);font-size:10px;font-weight:900;padding:2px 7px;border-radius:99px;direction:rtl"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>به هدف رسید</span>` : ''}
           </div>
           <div class="holding-mobile-sub">
-            <span class="holding-qty-text" style="text-align:right;${t.isCrypto ? 'direction:ltr' : 'direction:rtl'}">${escapeHtml(t.sub)} · ${isAbove ? 'هدف: بالاتر از قیمت' : 'هدف: پایین‌تر از قیمت'}</span>
+            <span class="holding-qty-text" style="text-align:right;${t.isCrypto ? 'direction:ltr' : 'direction:rtl'}">${escapeHtml(t.sub)} · رسیدن به قیمت هدف</span>
           </div>
           <div class="holding-desktop-sub">
-            <span>شرط: قیمت ${isAbove ? 'بالاتر رود' : 'پایین‌تر آید'}</span> · 
+            <span>شرط: رسیدن به قیمت هدف</span> · 
             <span>قیمت فعلی: ${quote(a)}</span>
           </div>
         </div>
@@ -428,14 +428,26 @@ function renderPortfolio(){
   const pUnit = state.portfolioUnit || 'toman';
   const val = totalValue(), cost = totalCost(), p = val - cost, missing = hasMissingPrice();
   if ($('#portfolioValue')) $('#portfolioValue').innerHTML = missing ? 'ارزش در دسترس نیست' : formatPortfolioMoney(val, pUnit);
-  if ($('#portfolioPL')) {
+  const plEl = $('#portfolioPL');
+  if (plEl) {
+    plEl.classList.remove('is-profit', 'is-loss', 'is-neutral');
     if (missing) {
-      $('#portfolioPL').textContent = 'نامشخص';
-      $('#portfolioPL').style.color = 'var(--muted)';
+      plEl.textContent = 'نامشخص';
+      plEl.classList.add('is-neutral');
+      plEl.style.setProperty('color', 'var(--muted)', 'important');
     } else {
       const sign = p > 0 ? '+' : (p < 0 ? '−' : '');
-      $('#portfolioPL').innerHTML = `${sign}${formatPortfolioMoney(Math.abs(p), pUnit)}`;
-      $('#portfolioPL').style.color = p >= 0 ? 'var(--green)' : 'var(--red)';
+      plEl.innerHTML = `${sign}${formatPortfolioMoney(Math.abs(p), pUnit)}`;
+      if (p > 0) {
+        plEl.classList.add('is-profit');
+        plEl.style.setProperty('color', 'var(--green)', 'important');
+      } else if (p < 0) {
+        plEl.classList.add('is-loss');
+        plEl.style.setProperty('color', 'var(--red)', 'important');
+      } else {
+        plEl.classList.add('is-neutral');
+        plEl.style.setProperty('color', 'var(--muted)', 'important');
+      }
     }
   }
   if ($('#holdingCount')) $('#holdingCount').textContent = fmt.format(state.holdings.length) + ' معامله ثبت‌شده';
@@ -1192,17 +1204,27 @@ function drawRisingGoldArrow(ctx, x, y, scale = 1) {
   ctx.restore();
 }
 
-function drawMonotoneCanvasChart(ctx, points, rect, color, showMinMaxLabels = false, labelFmt = null, minimal = false) {
+function drawMonotoneCanvasChart(ctx, points, rect, color, showMinMaxLabels = false, labelFmt = null, minimal = false, themeOpts = {}) {
   const { x, y, w, h } = rect;
+  const dotBg = themeOpts.dotBg || '#0E1217';
+  const dotEndBg = themeOpts.dotEndBg || themeOpts.dotBg || '#0D1216';
+  const gridColor = themeOpts.gridColor || 'rgba(255, 255, 255, 0.06)';
+  const emptyBg = themeOpts.emptyBg || 'rgba(255,255,255,0.03)';
+  const emptyTextColor = themeOpts.emptyTextColor || '#848E9C';
+  const minMaxColor = themeOpts.minMaxColor || 'rgba(255,255,255,0.72)';
+  const endpointCenterColor = themeOpts.endpointCenterColor || '#FFFFFF';
+  const glowBlur = themeOpts.glowBlur !== undefined ? themeOpts.glowBlur : 18;
+  const isUpColor = color === '#0ECB81' || color === '#059669' || color === '#10B981';
+
   if (!Array.isArray(points) || points.length < 2) {
     if (!minimal) {
-      ctx.fillStyle = 'rgba(255,255,255,0.03)';
+      ctx.fillStyle = emptyBg;
       shareRoundRect(ctx, x, y, w, h, 24);
       ctx.fill();
       ctx.save();
       ctx.direction = 'rtl';
       ctx.textAlign = 'center';
-      ctx.fillStyle = '#848E9C';
+      ctx.fillStyle = emptyTextColor;
       ctx.font = '700 26px Vazirmatn, Tahoma, sans-serif';
       ctx.fillText('نمودار در حال تکمیل است', x + w / 2, y + h / 2);
       ctx.restore();
@@ -1211,7 +1233,7 @@ function drawMonotoneCanvasChart(ctx, points, rect, color, showMinMaxLabels = fa
   }
 
   if (!minimal) {
-    ctx.strokeStyle = 'rgba(255, 255, 255, 0.06)';
+    ctx.strokeStyle = gridColor;
     ctx.lineWidth = 1.5;
     for (let i = 0; i <= 3; i++) {
       const gy = y + 20 + ((h - 40) * i / 3);
@@ -1289,15 +1311,15 @@ function drawMonotoneCanvasChart(ctx, points, rect, color, showMinMaxLabels = fa
   ctx.lineTo(coords[0][0], y + h - 8);
   ctx.closePath();
   const fillGrad = ctx.createLinearGradient(0, y + 10, 0, y + h);
-  fillGrad.addColorStop(0, color === '#0ECB81' ? 'rgba(14, 203, 129, 0.44)' : 'rgba(246, 70, 93, 0.44)');
-  fillGrad.addColorStop(1, color === '#0ECB81' ? 'rgba(14, 203, 129, 0.02)' : 'rgba(246, 70, 93, 0.02)');
+  fillGrad.addColorStop(0, isUpColor ? 'rgba(14, 203, 129, 0.36)' : 'rgba(246, 70, 93, 0.34)');
+  fillGrad.addColorStop(1, isUpColor ? 'rgba(14, 203, 129, 0.02)' : 'rgba(246, 70, 93, 0.02)');
   ctx.fillStyle = fillGrad;
   ctx.fill();
 
   // Baseline subtle track line extending left from start point
   const first = coords[0];
   ctx.save();
-  ctx.strokeStyle = color === '#0ECB81' ? 'rgba(14, 203, 129, 0.45)' : 'rgba(246, 70, 93, 0.45)';
+  ctx.strokeStyle = isUpColor ? 'rgba(14, 203, 129, 0.42)' : 'rgba(246, 70, 93, 0.42)';
   ctx.lineWidth = 4;
   ctx.lineCap = 'round';
   ctx.beginPath();
@@ -1306,46 +1328,51 @@ function drawMonotoneCanvasChart(ctx, points, rect, color, showMinMaxLabels = fa
   ctx.stroke();
   ctx.restore();
 
-  // Smooth glowing curve stroke
+  // Smooth curve stroke
   ctx.save();
   traceCurve();
   ctx.strokeStyle = color;
   ctx.lineWidth = 6.5;
   ctx.lineCap = 'round';
   ctx.lineJoin = 'round';
-  ctx.shadowColor = color;
-  ctx.shadowBlur = 18;
+  if (glowBlur > 0) {
+    ctx.shadowColor = color;
+    ctx.shadowBlur = glowBlur;
+  }
   ctx.stroke();
   ctx.restore();
 
   // Start tiny ring dot
   ctx.beginPath();
   ctx.arc(first[0], first[1], 7.5, 0, Math.PI * 2);
-  ctx.fillStyle = '#0E1217';
+  ctx.fillStyle = dotBg;
   ctx.fill();
   ctx.lineWidth = 3;
   ctx.strokeStyle = color;
   ctx.stroke();
 
-  // Prominent glowing live endpoint ring dot (matching reference card!)
+  // Live endpoint ring dot
   const last = coords[n - 1];
   ctx.save();
   ctx.beginPath();
   ctx.arc(last[0], last[1], 24, 0, Math.PI * 2);
-  ctx.fillStyle = color === '#0ECB81' ? 'rgba(14, 203, 129, 0.25)' : 'rgba(246, 70, 93, 0.25)';
+  ctx.fillStyle = isUpColor ? 'rgba(14, 203, 129, 0.24)' : 'rgba(246, 70, 93, 0.24)';
   ctx.fill();
   ctx.beginPath();
   ctx.arc(last[0], last[1], 14, 0, Math.PI * 2);
-  ctx.fillStyle = '#0D1216';
+  ctx.fillStyle = dotEndBg;
   ctx.fill();
   ctx.lineWidth = 5;
   ctx.strokeStyle = color;
-  ctx.shadowColor = color;
-  ctx.shadowBlur = 16;
+  if (glowBlur > 0) {
+    ctx.shadowColor = color;
+    ctx.shadowBlur = Math.max(8, glowBlur - 2);
+  }
   ctx.stroke();
+  ctx.shadowColor = 'transparent';
   ctx.beginPath();
   ctx.arc(last[0], last[1], 5, 0, Math.PI * 2);
-  ctx.fillStyle = '#FFFFFF';
+  ctx.fillStyle = endpointCenterColor;
   ctx.fill();
   ctx.restore();
 
@@ -1353,7 +1380,7 @@ function drawMonotoneCanvasChart(ctx, points, rect, color, showMinMaxLabels = fa
     ctx.save();
     ctx.direction = 'rtl';
     ctx.textAlign = 'left';
-    ctx.fillStyle = 'rgba(255,255,255,0.72)';
+    ctx.fillStyle = minMaxColor;
     ctx.font = '800 24px Vazirmatn, Tahoma, sans-serif';
     ctx.fillText('سقف: ' + labelFmt(maxV), x + 10, y + 24);
     ctx.fillText('کف: ' + labelFmt(minV), x + 10, y + h - 10);
@@ -1389,7 +1416,6 @@ function formatShareChangeAbs(a, delta) {
 
 function drawTiltedGoldCardFrame(ctx, w, h) {
   const rad = 42;
-  // Soft deep drop shadow
   ctx.save();
   ctx.shadowColor = 'rgba(0, 0, 0, 0.80)';
   ctx.shadowBlur = 58;
@@ -1403,7 +1429,6 @@ function drawTiltedGoldCardFrame(ctx, w, h) {
   ctx.fill();
   ctx.restore();
 
-  // Brushed dark glass sheen across top-left face
   ctx.save();
   shareRoundRect(ctx, 0, 0, w, h, rad);
   ctx.clip();
@@ -1415,7 +1440,6 @@ function drawTiltedGoldCardFrame(ctx, w, h) {
   ctx.fillRect(0, 0, w, h);
   ctx.restore();
 
-  // Luminous golden border gradient with bright top-left specular edge
   ctx.save();
   const borderGrad = ctx.createLinearGradient(0, 0, w, h);
   borderGrad.addColorStop(0, '#FFF8CC');
@@ -1429,7 +1453,6 @@ function drawTiltedGoldCardFrame(ctx, w, h) {
   shareRoundRect(ctx, 0, 0, w, h, rad);
   ctx.stroke();
 
-  // Extra bright corner glint on top-left corner matching reference flare
   const flare = ctx.createRadialGradient(22, 22, 2, 22, 22, 68);
   flare.addColorStop(0, 'rgba(255, 250, 215, 0.85)');
   flare.addColorStop(0.4, 'rgba(252, 213, 53, 0.28)');
@@ -1441,7 +1464,6 @@ function drawTiltedGoldCardFrame(ctx, w, h) {
   ctx.fill();
   ctx.restore();
 
-  // Crisp subtle inner hairline frame
   ctx.save();
   ctx.strokeStyle = 'rgba(255, 255, 255, 0.08)';
   ctx.lineWidth = 1.6;
@@ -1450,13 +1472,13 @@ function drawTiltedGoldCardFrame(ctx, w, h) {
   ctx.restore();
 }
 
-function buildAssetShareCanvas(a, flagImg = null) {
-  const W = 1080, H = 1920;
-  const canvas = document.createElement('canvas');
-  canvas.width = W;
-  canvas.height = H;
-  const ctx = canvas.getContext('2d');
+const SHARE_CARD_STYLES = [
+  { id: 'obsidian', label: 'طلایی تیره' },
+  { id: 'editorial', label: 'سفید مینیمال' },
+  { id: 'terminal', label: 'ترمینال مدرن' }
+];
 
+function collectAssetShareData(a) {
   const dState = (typeof detailState !== 'undefined' && detailState && detailState.id === a.id) ? detailState : null;
   const range = dState?.range || '1D';
   const rangeLabel = SHARE_RANGE_LABELS[range] || range;
@@ -1467,19 +1489,934 @@ function buildAssetShareCanvas(a, flagImg = null) {
 
   let chgPct = Number.isFinite(a.change) ? a.change : 0;
   let chgAbs = 0;
+  let minVal = Number.isFinite(a.low24h) ? a.low24h : a.price;
+  let maxVal = Number.isFinite(a.high24h) ? a.high24h : a.price;
   if (pts.length >= 2) {
-    const p0 = Number(pts[0][1]), p1 = Number(pts[pts.length - 1][1]);
+    const vals = pts.map(p => Number(p[1])).filter(Number.isFinite);
+    const p0 = vals[0], p1 = vals[vals.length - 1];
     if (p0 > 0) {
       chgAbs = p1 - p0;
       chgPct = ((p1 - p0) / p0) * 100;
     }
+    if (vals.length) {
+      minVal = Math.min(...vals);
+      maxVal = Math.max(...vals);
+    }
   }
   const isUp = chgPct >= 0;
-  const accent = isUp ? '#0ECB81' : '#F6465D';
   const t = assetTitles(a);
   const displayName = String(a.name || t.title || a.id).trim();
   const displaySym = String(a.symbol || a.id).toUpperCase().slice(0, 10);
   const { num: priceNum, unit: priceUnit } = formatShareNumberAndUnit(a, a.price);
+  const sign = isUp ? '+' : '−';
+  const pctStr = `${sign}${Math.abs(chgPct).toFixed(2)}%`;
+  const absStr = formatShareChangeAbs(a, chgAbs);
+  return {
+    range, rangeLabel, pts, chgPct, chgAbs, minVal, maxVal,
+    isUp, displayName, displaySym, priceNum, priceUnit, pctStr, absStr
+  };
+}
+
+function collectPortfolioShareData(showAmount) {
+  const pUnit = state.portfolioUnit || 'toman';
+  const uInfo = typeof portfolioUnitInfo === 'function' ? portfolioUnitInfo(pUnit) : { label: 'تومان' };
+  const val = totalValue();
+  const cost = totalCost();
+  const profit = val - cost;
+  const roiPct = cost > 0 ? (profit / cost) * 100 : 0;
+
+  let cachedRes = null;
+  if (typeof portfolioHistoryCache !== 'undefined' && typeof getPortfolioCacheKey === 'function') {
+    const key = getPortfolioCacheKey(portfolioRange, pUnit);
+    cachedRes = portfolioHistoryCache.get(key)?.res || null;
+  }
+  const pts = (cachedRes && cachedRes.status === 'ok' && Array.isArray(cachedRes.points) && cachedRes.points.length >= 2)
+    ? cachedRes.points
+    : [];
+  const activePct = (cachedRes && Number.isFinite(cachedRes.returnPct)) ? cachedRes.returnPct : roiPct;
+  const isUp = activePct >= 0;
+  const rangeLabel = SHARE_RANGE_LABELS[portfolioRange] || 'همه';
+  const unitFactor = uInfo.tomanPerUnit || 1;
+  const unitLbl = uInfo.label || 'تومان';
+  const sign = isUp ? '+' : '−';
+  const pctStr = `${sign}${Math.abs(activePct).toFixed(2)}%`;
+  const profitSummary = showAmount
+    ? `${profit >= 0 ? 'سود کل: ' : 'زیان کل: '}${fmt.format(Math.round(Math.abs(profit / unitFactor)))} ${unitLbl}`
+    : 'مبالغ سبد برای حریم خصوصی مخفی است';
+
+  const posRows = safeLedger().positions.map(h => ({ a: asset(h.assetId), val: currentValue(h) })).filter(x => x.val > 0);
+  const byAsset = new Map();
+  posRows.forEach(x => byAsset.set(x.a.id, { a: x.a, val: (byAsset.get(x.a.id)?.val || 0) + x.val }));
+  const items = [...byAsset.values()].sort((a, b) => b.val - a.val);
+  const tot = items.reduce((s, x) => s + x.val, 0) || 1;
+  const customMap = getCustomAllocationColors();
+
+  return {
+    val, cost, profit, activePct, isUp, rangeLabel, unitFactor, unitLbl,
+    pctStr, profitSummary, pts, items, tot, customMap
+  };
+}
+
+function drawEditorialBackdropAndHeader(ctx, W, H, subtitle) {
+  // Warm Swiss Gallery Ivory Paper
+  const bg = ctx.createLinearGradient(0, 0, 0, H);
+  bg.addColorStop(0, '#FBF9F4');
+  bg.addColorStop(0.55, '#F5F1E7');
+  bg.addColorStop(1, '#EFEAD9');
+  ctx.fillStyle = bg;
+  ctx.fillRect(0, 0, W, H);
+
+  // Subtle architectural outer hairline inset frame
+  ctx.save();
+  ctx.strokeStyle = 'rgba(24, 24, 27, 0.12)';
+  ctx.lineWidth = 2;
+  shareRoundRect(ctx, 36, 36, W - 72, H - 72, 34);
+  ctx.stroke();
+
+  // Top masthead lockup
+  const cy = 128;
+  drawMaletBarsLogoDark(ctx, W - 134, cy - 26, 52);
+
+  ctx.direction = 'rtl';
+  ctx.textAlign = 'right';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = '#111827';
+  ctx.font = '900 46px Vazirmatn, Tahoma, sans-serif';
+  ctx.fillText('مالِت', W - 166, cy - 2);
+
+  ctx.textAlign = 'left';
+  ctx.fillStyle = '#6B7280';
+  ctx.font = '700 28px Vazirmatn, Tahoma, sans-serif';
+  ctx.fillText(subtitle || 'قیمت لحظه‌ای بازارهای مالی', 80, cy);
+
+  // Crisp editorial hairline rule
+  ctx.strokeStyle = '#D9D2C5';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(80, 198);
+  ctx.lineTo(W - 80, 198);
+  ctx.stroke();
+  ctx.restore();
+}
+
+function drawEditorialFooter(ctx, W, H, captionText) {
+  const bx = 76, by = H - 240, bw = W - 152, bh = 148;
+  ctx.save();
+  ctx.shadowColor = 'rgba(17, 24, 39, 0.14)';
+  ctx.shadowBlur = 30;
+  ctx.shadowOffsetY = 12;
+  ctx.fillStyle = '#111827';
+  shareRoundRect(ctx, bx, by, bw, bh, 28);
+  ctx.fill();
+  ctx.restore();
+
+  ctx.save();
+  drawMaletBarsLogo(ctx, bx + bw - 96, by + bh / 2 - 22, 44);
+
+  ctx.direction = 'rtl';
+  ctx.textAlign = 'right';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = '#F9FAFB';
+  ctx.font = '800 34px Vazirmatn, Tahoma, sans-serif';
+  ctx.fillText(captionText || 'رصد هوشمند در مالِت', bx + bw - 122, by + bh / 2 + 2);
+
+  ctx.direction = 'ltr';
+  ctx.textAlign = 'left';
+  ctx.fillStyle = '#FCD535';
+  ctx.font = '900 34px Inter, Vazirmatn, sans-serif';
+  ctx.fillText('malet.ir', bx + 44, by + bh / 2 + 2);
+  ctx.restore();
+}
+
+function buildEditorialAssetShareCanvas(a, flagImg, data) {
+  const W = 1080, H = 1920;
+  const canvas = document.createElement('canvas');
+  canvas.width = W;
+  canvas.height = H;
+  const ctx = canvas.getContext('2d');
+
+  const accent = data.isUp ? '#059669' : '#DC2626';
+  const badgeBg = data.isUp ? '#ECFDF5' : '#FEF2F2';
+  const badgeBorder = data.isUp ? '#A7F3D0' : '#FECACA';
+  const deltaInk = data.isUp ? '#047857' : '#B91C1C';
+
+  drawEditorialBackdropAndHeader(ctx, W, H, 'گزارش لحظه‌ای بازار');
+
+  // Centered Editorial Identity Block
+  const flagCy = 328;
+  drawShareCircularBadge(ctx, W / 2, flagCy, 56, flagImg, a);
+
+  ctx.save();
+  ctx.direction = 'rtl';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = '#111827';
+  const nameSize = data.displayName.length > 16 ? 56 : 70;
+  ctx.font = `900 ${nameSize}px Vazirmatn, Tahoma, sans-serif`;
+  ctx.fillText(data.displayName, W / 2, 434);
+
+  ctx.direction = 'ltr';
+  ctx.fillStyle = '#6B7280';
+  ctx.font = '700 28px Inter, Vazirmatn, sans-serif';
+  ctx.fillText(`${data.displaySym}  ·  ${data.rangeLabel}`, W / 2, 488);
+  ctx.restore();
+
+  // Giant Crisp Dark Hero Price
+  const priceY = 594;
+  ctx.save();
+  const pFontSize = data.priceNum.length > 10 ? 94 : (data.priceNum.length > 8 ? 114 : 132);
+  ctx.font = `900 ${pFontSize}px Inter, Vazirmatn, sans-serif`;
+  ctx.direction = 'ltr';
+  const pNumW = ctx.measureText(data.priceNum).width;
+  ctx.font = '800 44px Vazirmatn, Tahoma, sans-serif';
+  ctx.direction = 'rtl';
+  const pUnitW = data.priceUnit ? ctx.measureText(data.priceUnit).width : 0;
+  const pGap = data.priceUnit ? 24 : 0;
+  const pLeft = (W - (pNumW + pGap + pUnitW)) / 2;
+
+  ctx.direction = 'ltr';
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = '#0F172A';
+  ctx.font = `900 ${pFontSize}px Inter, Vazirmatn, sans-serif`;
+  ctx.fillText(data.priceNum, pLeft, priceY);
+
+  if (data.priceUnit) {
+    ctx.direction = 'rtl';
+    ctx.fillStyle = '#52525B';
+    ctx.font = '800 44px Vazirmatn, Tahoma, sans-serif';
+    ctx.fillText(data.priceUnit, pLeft + pNumW + pGap, priceY + 14);
+  }
+  ctx.restore();
+
+  // Crisp Light Delta Pill
+  const deltaText = data.absStr ? `${data.isUp ? '▲' : '▼'}  ${data.pctStr}   ·   ${data.absStr}` : `${data.isUp ? '▲' : '▼'}  ${data.pctStr}`;
+  ctx.save();
+  ctx.direction = 'ltr';
+  ctx.font = '800 36px Inter, Vazirmatn, sans-serif';
+  const dw = Math.min(W - 140, Math.max(360, ctx.measureText(deltaText).width + 96));
+  const dx = (W - dw) / 2, dy = 684, dh = 78;
+  ctx.fillStyle = badgeBg;
+  shareRoundRect(ctx, dx, dy, dw, dh, dh / 2);
+  ctx.fill();
+  ctx.strokeStyle = badgeBorder;
+  ctx.lineWidth = 2.5;
+  ctx.stroke();
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = deltaInk;
+  ctx.fillText(deltaText, W / 2, dy + dh / 2 + 1);
+  ctx.restore();
+
+  // Clean White Paper Showcase Card
+  const cx = 76, cy = 812, cw = W - 152, ch = 788;
+  ctx.save();
+  ctx.shadowColor = 'rgba(15, 23, 42, 0.08)';
+  ctx.shadowBlur = 42;
+  ctx.shadowOffsetY = 18;
+  ctx.fillStyle = '#FFFFFF';
+  shareRoundRect(ctx, cx, cy, cw, ch, 32);
+  ctx.fill();
+  ctx.restore();
+
+  ctx.save();
+  ctx.strokeStyle = '#E2DDD3';
+  ctx.lineWidth = 2.4;
+  shareRoundRect(ctx, cx, cy, cw, ch, 32);
+  ctx.stroke();
+
+  // Card top bar
+  ctx.direction = 'rtl';
+  ctx.textAlign = 'right';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = '#111827';
+  ctx.font = '800 32px Vazirmatn, Tahoma, sans-serif';
+  ctx.fillText(`روند تغییرات (${data.rangeLabel})`, cx + cw - 46, cy + 58);
+
+  ctx.textAlign = 'left';
+  ctx.fillStyle = '#6B7280';
+  ctx.font = '700 26px Vazirmatn, Tahoma, sans-serif';
+  ctx.fillText(data.priceUnit || '', cx + 46, cy + 58);
+
+  ctx.strokeStyle = '#EFECE5';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(cx + 42, cy + 106);
+  ctx.lineTo(cx + cw - 42, cy + 106);
+  ctx.stroke();
+  ctx.restore();
+
+  // Crisp Light-Paper Monotone Chart
+  drawMonotoneCanvasChart(
+    ctx,
+    data.pts,
+    { x: cx + 38, y: cy + 128, w: cw - 76, h: 454 },
+    accent,
+    false,
+    null,
+    false,
+    {
+      dotBg: '#FFFFFF',
+      dotEndBg: '#FFFFFF',
+      endpointCenterColor: accent,
+      gridColor: 'rgba(15, 23, 42, 0.08)',
+      emptyBg: '#F8F7F3',
+      emptyTextColor: '#64748B',
+      glowBlur: 0
+    }
+  );
+
+  // Clean Bottom Range High / Low Summary Strip
+  const footY = cy + 618;
+  ctx.save();
+  ctx.strokeStyle = '#EFECE5';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(cx + 42, footY);
+  ctx.lineTo(cx + cw - 42, footY);
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.moveTo(cx + cw / 2, footY + 24);
+  ctx.lineTo(cx + cw / 2, cy + ch - 28);
+  ctx.stroke();
+
+  const lowStr = formatShareNumberAndUnit(a, data.minVal).num;
+  const highStr = formatShareNumberAndUnit(a, data.maxVal).num;
+
+  ctx.direction = 'rtl';
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#6B7280';
+  ctx.font = '700 26px Vazirmatn, Tahoma, sans-serif';
+  ctx.fillText('بیشترین قیمت بازه', cx + cw * 0.75, footY + 54);
+  ctx.fillText('کمترین قیمت بازه', cx + cw * 0.25, footY + 54);
+
+  ctx.direction = 'ltr';
+  ctx.fillStyle = '#111827';
+  ctx.font = '900 38px Inter, Vazirmatn, sans-serif';
+  ctx.fillText(highStr, cx + cw * 0.75, footY + 114);
+  ctx.fillText(lowStr, cx + cw * 0.25, footY + 114);
+  ctx.restore();
+
+  drawEditorialFooter(ctx, W, H, `قیمت لحظه‌ای ${data.displayName}`);
+  return canvas;
+}
+
+function buildEditorialPortfolioShareCanvas(showAmount, data) {
+  const W = 1080, H = 1920;
+  const canvas = document.createElement('canvas');
+  canvas.width = W;
+  canvas.height = H;
+  const ctx = canvas.getContext('2d');
+
+  const accent = data.isUp ? '#059669' : '#DC2626';
+  const badgeBg = data.isUp ? '#ECFDF5' : '#FEF2F2';
+  const badgeBorder = data.isUp ? '#A7F3D0' : '#FECACA';
+  const deltaInk = data.isUp ? '#047857' : '#B91C1C';
+
+  drawEditorialBackdropAndHeader(ctx, W, H, 'کارنامه لحظه‌ای سبد سرمایه');
+
+  ctx.save();
+  ctx.direction = 'rtl';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = '#111827';
+  ctx.font = '900 64px Vazirmatn, Tahoma, sans-serif';
+  ctx.fillText('بازدهی سبد سرمایه من', W / 2, 324);
+
+  ctx.fillStyle = '#6B7280';
+  ctx.font = '700 30px Vazirmatn, Tahoma, sans-serif';
+  ctx.fillText(`بازه محاسبه: ${data.rangeLabel}`, W / 2, 390);
+
+  // Oversized Crisp ROI
+  ctx.direction = 'ltr';
+  ctx.fillStyle = deltaInk;
+  ctx.font = '900 136px Inter, Vazirmatn, sans-serif';
+  ctx.fillText(data.pctStr, W / 2, 536);
+  ctx.restore();
+
+  // Crisp Light Profit Pill
+  ctx.save();
+  ctx.direction = 'rtl';
+  ctx.font = '800 32px Vazirmatn, Tahoma, sans-serif';
+  const pw = Math.min(W - 140, Math.max(460, ctx.measureText(data.profitSummary).width + 92));
+  const px = (W - pw) / 2, py = 648, ph = 82;
+  ctx.fillStyle = showAmount ? badgeBg : '#F3F4F6';
+  shareRoundRect(ctx, px, py, pw, ph, ph / 2);
+  ctx.fill();
+  ctx.strokeStyle = showAmount ? badgeBorder : '#D1D5DB';
+  ctx.lineWidth = 2.4;
+  ctx.stroke();
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = showAmount ? deltaInk : '#4B5563';
+  ctx.fillText(data.profitSummary, W / 2, py + ph / 2 + 1);
+  ctx.restore();
+
+  // White Editorial Card
+  const cx = 76, cy = 786, cw = W - 152, ch = 822;
+  ctx.save();
+  ctx.shadowColor = 'rgba(15, 23, 42, 0.08)';
+  ctx.shadowBlur = 42;
+  ctx.shadowOffsetY = 18;
+  ctx.fillStyle = '#FFFFFF';
+  shareRoundRect(ctx, cx, cy, cw, ch, 32);
+  ctx.fill();
+  ctx.restore();
+
+  ctx.save();
+  ctx.strokeStyle = '#E2DDD3';
+  ctx.lineWidth = 2.4;
+  shareRoundRect(ctx, cx, cy, cw, ch, 32);
+  ctx.stroke();
+
+  ctx.direction = 'rtl';
+  ctx.textAlign = 'right';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = '#111827';
+  ctx.font = '900 34px Vazirmatn, Tahoma, sans-serif';
+  ctx.fillText('نمودار رشد و ترکیب دارایی‌ها', cx + cw - 46, cy + 58);
+
+  if (showAmount && data.val > 0) {
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#4B5563';
+    ctx.font = '800 26px Vazirmatn, Tahoma, sans-serif';
+    ctx.fillText(`ارزش کل: ${fmt.format(Math.round(data.val / data.unitFactor))} ${data.unitLbl}`, cx + 46, cy + 58);
+  }
+  ctx.restore();
+
+  drawMonotoneCanvasChart(
+    ctx,
+    data.pts,
+    { x: cx + 38, y: cy + 112, w: cw - 76, h: 312 },
+    accent,
+    false,
+    null,
+    false,
+    {
+      dotBg: '#FFFFFF',
+      dotEndBg: '#FFFFFF',
+      endpointCenterColor: accent,
+      gridColor: 'rgba(15, 23, 42, 0.08)',
+      emptyBg: '#F8F7F3',
+      emptyTextColor: '#64748B',
+      glowBlur: 0
+    }
+  );
+
+  // Clean divider + allocation rows on white
+  const sepY = cy + 458;
+  ctx.strokeStyle = '#EFECE5';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(cx + 42, sepY);
+  ctx.lineTo(cx + cw - 42, sepY);
+  ctx.stroke();
+
+  if (data.items.length) {
+    const barX = cx + 46, barY = sepY + 34, barW = cw - 92, barH = 26;
+    ctx.save();
+    shareRoundRect(ctx, barX, barY, barW, barH, 13);
+    ctx.clip();
+    let curX = barX;
+    data.items.forEach((it, idx) => {
+      const segW = Math.max(4, (it.val / data.tot) * barW);
+      ctx.fillStyle = resolveAllocationColor(it.a.id, idx, data.customMap);
+      ctx.fillRect(curX, barY, segW + 1, barH);
+      curX += segW;
+    });
+    ctx.restore();
+
+    data.items.slice(0, 4).forEach((it, idx) => {
+      const col = resolveAllocationColor(it.a.id, idx, data.customMap);
+      const colIdx = idx % 2;
+      const rowIdx = Math.floor(idx / 2);
+      const colW = (cw - 140) / 2;
+      const cellRight = cx + cw - 46 - colIdx * (colW + 48);
+      const cellLeft = cellRight - colW;
+      const rowY = sepY + 126 + rowIdx * 82;
+
+      ctx.fillStyle = col;
+      shareRoundRect(ctx, cellRight - 22, rowY - 11, 22, 22, 7);
+      ctx.fill();
+
+      ctx.save();
+      ctx.direction = 'rtl';
+      ctx.textAlign = 'right';
+      ctx.textBaseline = 'middle';
+      ctx.fillStyle = '#111827';
+      ctx.font = '800 28px Vazirmatn, Tahoma, sans-serif';
+      ctx.fillText(String(it.a.name || it.a.id).slice(0, 14), cellRight - 36, rowY + 1);
+
+      ctx.direction = 'ltr';
+      ctx.textAlign = 'left';
+      ctx.fillStyle = '#334155';
+      ctx.font = '900 28px Inter, Vazirmatn, sans-serif';
+      ctx.fillText(`${((it.val / data.tot) * 100).toFixed(1)}%`, cellLeft, rowY + 1);
+      ctx.restore();
+    });
+  } else {
+    ctx.save();
+    ctx.direction = 'rtl';
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#6B7280';
+    ctx.font = '700 26px Vazirmatn, Tahoma, sans-serif';
+    ctx.fillText('هنوز دارایی فعالی ثبت نشده است', cx + cw / 2, sepY + 160);
+    ctx.restore();
+  }
+
+  drawEditorialFooter(ctx, W, H, `سبد شخصی · بازه ${data.rangeLabel}`);
+  return canvas;
+}
+
+function drawTerminalBackdropAndHeader(ctx, W, H, accent, badgeLabel) {
+  // Deep Midnight Cobalt Telemetry Surface
+  const bg = ctx.createLinearGradient(0, 0, W, H);
+  bg.addColorStop(0, '#040914');
+  bg.addColorStop(0.52, '#071123');
+  bg.addColorStop(1, '#030710');
+  ctx.fillStyle = bg;
+  ctx.fillRect(0, 0, W, H);
+
+  // Crisp subtle blueprint telemetry grid
+  ctx.save();
+  ctx.strokeStyle = 'rgba(56, 189, 248, 0.055)';
+  ctx.lineWidth = 1.4;
+  for (let gx = 54; gx < W; gx += 64) {
+    ctx.beginPath();
+    ctx.moveTo(gx, 0);
+    ctx.lineTo(gx, H);
+    ctx.stroke();
+  }
+  for (let gy = 54; gy < H; gy += 64) {
+    ctx.beginPath();
+    ctx.moveTo(0, gy);
+    ctx.lineTo(W, gy);
+    ctx.stroke();
+  }
+
+  // Cyan & semantic performance ambient glows
+  const cyanGlow = ctx.createRadialGradient(W * 0.22, H * 0.16, 20, W * 0.22, H * 0.16, 560);
+  cyanGlow.addColorStop(0, 'rgba(56, 189, 248, 0.18)');
+  cyanGlow.addColorStop(1, 'rgba(0, 0, 0, 0)');
+  ctx.fillStyle = cyanGlow;
+  ctx.fillRect(0, 0, W, H);
+
+  const perfGlow = ctx.createRadialGradient(W * 0.72, H * 0.56, 30, W * 0.72, H * 0.56, 620);
+  perfGlow.addColorStop(0, accent === '#10B981' ? 'rgba(16, 185, 129, 0.18)' : 'rgba(251, 113, 133, 0.18)');
+  perfGlow.addColorStop(1, 'rgba(0, 0, 0, 0)');
+  ctx.fillStyle = perfGlow;
+  ctx.fillRect(0, 0, W, H);
+  ctx.restore();
+
+  // Terminal Top Header
+  const cy = 122;
+  ctx.save();
+  // Cyan-tinted 3-bar emblem on right
+  const bx = W - 128, by = cy - 26, bh = 52;
+  const barW = Math.round(bh * 0.25), bGap = Math.round(bh * 0.14);
+  const bgGrad = ctx.createLinearGradient(bx, by + bh, bx + bh, by);
+  bgGrad.addColorStop(0, '#0EA5E9');
+  bgGrad.addColorStop(1, '#34D399');
+  ctx.fillStyle = bgGrad;
+  [bh * 0.44, bh * 0.72, bh].forEach((hVal, idx) => {
+    shareRoundRect(ctx, bx + idx * (barW + bGap), by + (bh - hVal), barW, hVal, barW * 0.42);
+    ctx.fill();
+  });
+
+  ctx.direction = 'rtl';
+  ctx.textAlign = 'right';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = '#F8FAFC';
+  ctx.font = '900 46px Vazirmatn, Tahoma, sans-serif';
+  ctx.fillText('مالِت', W - 160, cy - 2);
+
+  // Left Terminal Badge
+  ctx.direction = 'ltr';
+  ctx.fillStyle = 'rgba(14, 165, 233, 0.14)';
+  shareRoundRect(ctx, 72, cy - 26, 266, 52, 12);
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(56, 189, 248, 0.45)';
+  ctx.lineWidth = 1.8;
+  ctx.stroke();
+
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#7DD3FC';
+  ctx.font = '800 22px Inter, Vazirmatn, sans-serif';
+  ctx.fillText(badgeLabel || 'MALET · LIVE', 205, cy + 1);
+
+  ctx.strokeStyle = 'rgba(56, 189, 248, 0.24)';
+  ctx.lineWidth = 1.6;
+  ctx.beginPath();
+  ctx.moveTo(72, 192);
+  ctx.lineTo(W - 72, 192);
+  ctx.stroke();
+  ctx.restore();
+}
+
+function drawTerminalCornerBrackets(ctx, x, y, w, h, color = '#38BDF8', len = 28) {
+  ctx.save();
+  ctx.strokeStyle = color;
+  ctx.lineWidth = 4;
+  ctx.lineCap = 'square';
+  // Top-left
+  ctx.beginPath();
+  ctx.moveTo(x, y + len); ctx.lineTo(x, y); ctx.lineTo(x + len, y);
+  // Top-right
+  ctx.moveTo(x + w - len, y); ctx.lineTo(x + w, y); ctx.lineTo(x + w, y + len);
+  // Bottom-left
+  ctx.moveTo(x, y + h - len); ctx.lineTo(x, y + h); ctx.lineTo(x + len, y + h);
+  // Bottom-right
+  ctx.moveTo(x + w - len, y + h); ctx.lineTo(x + w, y + h); ctx.lineTo(x + w, y + h - len);
+  ctx.stroke();
+  ctx.restore();
+}
+
+function drawTerminalFooter(ctx, W, H, rightLabel) {
+  const bx = 72, by = H - 230, bw = W - 144, bh = 136;
+  ctx.save();
+  ctx.fillStyle = 'rgba(8, 17, 33, 0.92)';
+  shareRoundRect(ctx, bx, by, bw, bh, 22);
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(56, 189, 248, 0.36)';
+  ctx.lineWidth = 2;
+  ctx.stroke();
+
+  ctx.direction = 'rtl';
+  ctx.textAlign = 'right';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = '#E2E8F0';
+  ctx.font = '800 32px Vazirmatn, Tahoma, sans-serif';
+  ctx.fillText(rightLabel || 'دیتای زنده بازار در مالِت', bx + bw - 42, by + bh / 2 + 2);
+
+  ctx.direction = 'ltr';
+  ctx.fillStyle = '#38BDF8';
+  shareRoundRect(ctx, bx + 32, by + 32, 206, 72, 14);
+  ctx.fill();
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#040914';
+  ctx.font = '900 34px Inter, Vazirmatn, sans-serif';
+  ctx.fillText('malet.ir', bx + 135, by + bh / 2 + 2);
+  ctx.restore();
+}
+
+function buildTerminalAssetShareCanvas(a, flagImg, data) {
+  const W = 1080, H = 1920;
+  const canvas = document.createElement('canvas');
+  canvas.width = W;
+  canvas.height = H;
+  const ctx = canvas.getContext('2d');
+
+  const accent = data.isUp ? '#10B981' : '#FB7185';
+  drawTerminalBackdropAndHeader(ctx, W, H, accent, `${data.displaySym} · LIVE`);
+
+  // Asset Identity Row (Right-aligned RTL)
+  drawShareCircularBadge(ctx, W - 134, 304, 54, flagImg, a);
+
+  ctx.save();
+  ctx.direction = 'rtl';
+  ctx.textAlign = 'right';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = '#FFFFFF';
+  const tSize = data.displayName.length > 16 ? 54 : 68;
+  ctx.font = `900 ${tSize}px Vazirmatn, Tahoma, sans-serif`;
+  ctx.fillText(data.displayName, W - 216, 286);
+
+  ctx.fillStyle = '#38BDF8';
+  ctx.font = '800 28px Inter, Vazirmatn, sans-serif';
+  ctx.fillText(`${data.displaySym}  ·  بازه ${data.rangeLabel}`, W - 216, 344);
+  ctx.restore();
+
+  // Giant Price Hero
+  ctx.save();
+  const pFont = data.priceNum.length > 10 ? 96 : (data.priceNum.length > 8 ? 114 : 132);
+  ctx.direction = 'ltr';
+  ctx.textAlign = 'right';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = '#FFFFFF';
+  ctx.font = `900 ${pFont}px Inter, Vazirmatn, sans-serif`;
+  ctx.shadowColor = 'rgba(56, 189, 248, 0.25)';
+  ctx.shadowBlur = 24;
+  ctx.fillText(data.priceNum, W - 82, 488);
+
+  if (data.priceUnit) {
+    ctx.shadowColor = 'transparent';
+    ctx.direction = 'rtl';
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#94A3B8';
+    ctx.font = '800 42px Vazirmatn, Tahoma, sans-serif';
+    ctx.fillText(data.priceUnit, 82, 496);
+  }
+  ctx.restore();
+
+  // Telemetry Delta Bar
+  const deltaStr = data.absStr ? `${data.isUp ? '▲' : '▼'}  ${data.pctStr}   |   ${data.absStr}` : `${data.isUp ? '▲' : '▼'}  ${data.pctStr}`;
+  ctx.save();
+  ctx.fillStyle = data.isUp ? 'rgba(16, 185, 129, 0.14)' : 'rgba(251, 113, 133, 0.14)';
+  shareRoundRect(ctx, 76, 588, W - 152, 76, 16);
+  ctx.fill();
+  ctx.strokeStyle = data.isUp ? 'rgba(16, 185, 129, 0.45)' : 'rgba(251, 113, 133, 0.45)';
+  ctx.lineWidth = 2;
+  ctx.stroke();
+
+  ctx.direction = 'ltr';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = accent;
+  ctx.font = '900 36px Inter, Vazirmatn, sans-serif';
+  ctx.fillText(deltaStr, W / 2, 628);
+  ctx.restore();
+
+  // Main HUD Telemetry Chart Box
+  const px = 72, py = 716, pw = W - 144, ph = 884;
+  ctx.save();
+  ctx.fillStyle = 'rgba(8, 17, 33, 0.94)';
+  shareRoundRect(ctx, px, py, pw, ph, 22);
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(56, 189, 248, 0.30)';
+  ctx.lineWidth = 2;
+  ctx.stroke();
+
+  // Panel top strip
+  ctx.fillStyle = 'rgba(14, 165, 233, 0.10)';
+  shareRoundRect(ctx, px + 2, py + 2, pw - 4, 88, 20);
+  ctx.fill();
+
+  ctx.direction = 'rtl';
+  ctx.textAlign = 'right';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = '#E2E8F0';
+  ctx.font = '800 30px Vazirmatn, Tahoma, sans-serif';
+  ctx.fillText(`نمودار قیمت (${data.rangeLabel})`, px + pw - 36, py + 48);
+
+  ctx.direction = 'ltr';
+  ctx.textAlign = 'left';
+  ctx.fillStyle = '#7DD3FC';
+  ctx.font = '800 24px Inter, Vazirmatn, sans-serif';
+  ctx.fillText(`RANGE: ${data.range}`, px + 36, py + 48);
+  ctx.restore();
+
+  drawTerminalCornerBrackets(ctx, px, py, pw, ph, '#38BDF8', 26);
+
+  drawMonotoneCanvasChart(
+    ctx,
+    data.pts,
+    { x: px + 28, y: py + 114, w: pw - 56, h: 520 },
+    accent,
+    false,
+    null,
+    false,
+    {
+      dotBg: '#081121',
+      dotEndBg: '#081121',
+      gridColor: 'rgba(56, 189, 248, 0.12)',
+      emptyBg: 'rgba(56, 189, 248, 0.04)',
+      emptyTextColor: '#7DD3FC',
+      glowBlur: 22
+    }
+  );
+
+  // Bottom 3-cell KPI strip inside HUD
+  const kpiY = py + 676;
+  ctx.save();
+  ctx.strokeStyle = 'rgba(56, 189, 248, 0.20)';
+  ctx.lineWidth = 1.6;
+  ctx.beginPath();
+  ctx.moveTo(px + 28, kpiY);
+  ctx.lineTo(px + pw - 28, kpiY);
+  ctx.stroke();
+
+  const kpis = [
+    { lbl: 'تغییر بازه', val: data.pctStr, color: accent },
+    { lbl: 'کف بازه', val: formatShareNumberAndUnit(a, data.minVal).num, color: '#F8FAFC' },
+    { lbl: 'سقف بازه', val: formatShareNumberAndUnit(a, data.maxVal).num, color: '#F8FAFC' }
+  ];
+  const cellW = pw / 3;
+  kpis.forEach((k, i) => {
+    const cxCell = px + cellW * i + cellW / 2;
+    if (i > 0) {
+      ctx.beginPath();
+      ctx.moveTo(px + cellW * i, kpiY + 26);
+      ctx.lineTo(px + cellW * i, py + ph - 26);
+      ctx.stroke();
+    }
+    ctx.direction = 'rtl';
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#94A3B8';
+    ctx.font = '700 24px Vazirmatn, Tahoma, sans-serif';
+    ctx.fillText(k.lbl, cxCell, kpiY + 62);
+
+    ctx.direction = 'ltr';
+    ctx.fillStyle = k.color;
+    ctx.font = '900 32px Inter, Vazirmatn, sans-serif';
+    ctx.fillText(k.val, cxCell, kpiY + 124);
+  });
+  ctx.restore();
+
+  drawTerminalFooter(ctx, W, H, `رصد تکنیکال ${data.displayName}`);
+  return canvas;
+}
+
+function buildTerminalPortfolioShareCanvas(showAmount, data) {
+  const W = 1080, H = 1920;
+  const canvas = document.createElement('canvas');
+  canvas.width = W;
+  canvas.height = H;
+  const ctx = canvas.getContext('2d');
+
+  const accent = data.isUp ? '#10B981' : '#FB7185';
+  drawTerminalBackdropAndHeader(ctx, W, H, accent, 'PORTFOLIO · LIVE');
+
+  ctx.save();
+  ctx.direction = 'rtl';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = '#94A3B8';
+  ctx.font = '800 32px Vazirmatn, Tahoma, sans-serif';
+  ctx.fillText(`گزارش عملکرد سبد سرمایه · بازه ${data.rangeLabel}`, W / 2, 276);
+
+  ctx.direction = 'ltr';
+  ctx.fillStyle = accent;
+  ctx.font = '900 144px Inter, Vazirmatn, sans-serif';
+  ctx.shadowColor = accent;
+  ctx.shadowBlur = 28;
+  ctx.fillText(data.pctStr, W / 2, 424);
+  ctx.restore();
+
+  // Telemetry KPI Bar
+  ctx.save();
+  ctx.fillStyle = showAmount ? (data.isUp ? 'rgba(16, 185, 129, 0.14)' : 'rgba(251, 113, 133, 0.14)') : 'rgba(56, 189, 248, 0.10)';
+  shareRoundRect(ctx, 76, 548, W - 152, 82, 16);
+  ctx.fill();
+  ctx.strokeStyle = showAmount ? (data.isUp ? 'rgba(16, 185, 129, 0.45)' : 'rgba(251, 113, 133, 0.45)') : 'rgba(56, 189, 248, 0.35)';
+  ctx.lineWidth = 2;
+  ctx.stroke();
+
+  ctx.direction = 'rtl';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = showAmount ? '#FFFFFF' : '#7DD3FC';
+  ctx.font = '800 32px Vazirmatn, Tahoma, sans-serif';
+  ctx.fillText(data.profitSummary, W / 2, 590);
+  ctx.restore();
+
+  // Telemetry HUD Card
+  const px = 72, py = 684, pw = W - 144, ph = 936;
+  ctx.save();
+  ctx.fillStyle = 'rgba(8, 17, 33, 0.94)';
+  shareRoundRect(ctx, px, py, pw, ph, 22);
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(56, 189, 248, 0.30)';
+  ctx.lineWidth = 2;
+  ctx.stroke();
+
+  ctx.fillStyle = 'rgba(14, 165, 233, 0.10)';
+  shareRoundRect(ctx, px + 2, py + 2, pw - 4, 88, 20);
+  ctx.fill();
+
+  ctx.direction = 'rtl';
+  ctx.textAlign = 'right';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = '#E2E8F0';
+  ctx.font = '800 32px Vazirmatn, Tahoma, sans-serif';
+  ctx.fillText('روند بازدهی و توزیع دارایی‌ها', px + pw - 36, py + 48);
+
+  if (showAmount && data.val > 0) {
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#7DD3FC';
+    ctx.font = '800 24px Vazirmatn, Tahoma, sans-serif';
+    ctx.fillText(`${fmt.format(Math.round(data.val / data.unitFactor))} ${data.unitLbl}`, px + 36, py + 48);
+  }
+  ctx.restore();
+
+  drawTerminalCornerBrackets(ctx, px, py, pw, ph, '#38BDF8', 26);
+
+  drawMonotoneCanvasChart(
+    ctx,
+    data.pts,
+    { x: px + 28, y: py + 114, w: pw - 56, h: 364 },
+    accent,
+    false,
+    null,
+    false,
+    {
+      dotBg: '#081121',
+      dotEndBg: '#081121',
+      gridColor: 'rgba(56, 189, 248, 0.12)',
+      emptyBg: 'rgba(56, 189, 248, 0.04)',
+      emptyTextColor: '#7DD3FC',
+      glowBlur: 22
+    }
+  );
+
+  // Allocation horizontal progress rows inside HUD
+  const allocTop = py + 520;
+  ctx.strokeStyle = 'rgba(56, 189, 248, 0.22)';
+  ctx.lineWidth = 1.6;
+  ctx.beginPath();
+  ctx.moveTo(px + 28, allocTop);
+  ctx.lineTo(px + pw - 28, allocTop);
+  ctx.stroke();
+
+  if (data.items.length) {
+    data.items.slice(0, 4).forEach((it, idx) => {
+      const shareRatio = it.val / data.tot;
+      const pctText = `${(shareRatio * 100).toFixed(1)}%`;
+      const col = resolveAllocationColor(it.a.id, idx, data.customMap);
+      const rowY = allocTop + 56 + idx * 88;
+      const rowLeft = px + 40;
+      const rowRight = px + pw - 40;
+      const barW = pw - 80;
+
+      ctx.save();
+      ctx.direction = 'rtl';
+      ctx.textAlign = 'right';
+      ctx.textBaseline = 'middle';
+      ctx.fillStyle = '#F8FAFC';
+      ctx.font = '800 26px Vazirmatn, Tahoma, sans-serif';
+      ctx.fillText(String(it.a.name || it.a.id).slice(0, 18), rowRight, rowY);
+
+      ctx.direction = 'ltr';
+      ctx.textAlign = 'left';
+      ctx.fillStyle = '#38BDF8';
+      ctx.font = '900 26px Inter, Vazirmatn, sans-serif';
+      ctx.fillText(pctText, rowLeft, rowY);
+
+      // Horizontal progress bar
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.08)';
+      shareRoundRect(ctx, rowLeft, rowY + 24, barW, 14, 7);
+      ctx.fill();
+      ctx.fillStyle = col;
+      shareRoundRect(ctx, rowLeft, rowY + 24, Math.max(16, barW * shareRatio), 14, 7);
+      ctx.fill();
+      ctx.restore();
+    });
+  } else {
+    ctx.save();
+    ctx.direction = 'rtl';
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#7DD3FC';
+    ctx.font = '700 26px Vazirmatn, Tahoma, sans-serif';
+    ctx.fillText('هنوز دارایی فعالی ثبت نشده است', px + pw / 2, allocTop + 180);
+    ctx.restore();
+  }
+
+  drawTerminalFooter(ctx, W, H, `سبد سرمایه · بازه ${data.rangeLabel}`);
+  return canvas;
+}
+
+function buildAssetShareCanvas(a, flagImg = null, style = 'obsidian') {
+  const data = collectAssetShareData(a);
+  if (style === 'editorial') return buildEditorialAssetShareCanvas(a, flagImg, data);
+  if (style === 'terminal') return buildTerminalAssetShareCanvas(a, flagImg, data);
+
+  const W = 1080, H = 1920;
+  const canvas = document.createElement('canvas');
+  canvas.width = W;
+  canvas.height = H;
+  const ctx = canvas.getContext('2d');
+
+  const accent = data.isUp ? '#0ECB81' : '#F6465D';
+  const { rangeLabel, pts, displayName, displaySym, priceNum, priceUnit, pctStr, absStr, isUp } = data;
 
   drawReferenceBackdrop(ctx, W, H, accent);
   drawShareRefHeader(ctx, W, 'قیمت لحظه‌ای بازارهای مالی');
@@ -1563,9 +2500,6 @@ function buildAssetShareCanvas(a, flagImg = null) {
 
   // CENTERED DARK GLASS CHANGE PILL: ▲ +X.XX%  |  +XXX
   const pillY = 674, pillH = 92;
-  const sign = isUp ? '+' : '−';
-  const pctStr = `${sign}${Math.abs(chgPct).toFixed(2)}%`;
-  const absStr = formatShareChangeAbs(a, chgAbs);
   const pillContent = absStr ? `${isUp ? '▲' : '▼'}  ${pctStr}   |   ${absStr}` : `${isUp ? '▲' : '▼'}  ${pctStr}`;
 
   ctx.save();
@@ -1598,7 +2532,7 @@ function buildAssetShareCanvas(a, flagImg = null) {
   const cardW = 876, cardH = 548;
   ctx.save();
   ctx.translate(W / 2 - 8, 1114);
-  ctx.rotate(-0.072); // ~ -4.1 deg matching reference card tilt
+  ctx.rotate(-0.072);
   ctx.translate(-cardW / 2, -cardH / 2);
 
   drawTiltedGoldCardFrame(ctx, cardW, cardH);
@@ -1620,7 +2554,7 @@ function buildAssetShareCanvas(a, flagImg = null) {
   drawShareCircularBadge(ctx, Math.min(cardW - 84, 54 + Math.max(innerNameW, innerSymW) + 54), 108, 36, flagImg, a);
   ctx.restore();
 
-  // Inner left bold price + unit (auto-scaled so long numbers never collide with the chart)
+  // Inner left bold price + unit
   ctx.save();
   ctx.direction = 'ltr';
   ctx.textAlign = 'left';
@@ -1659,7 +2593,6 @@ function buildAssetShareCanvas(a, flagImg = null) {
   ctx.fillText(pctStr, ibX + ibW / 2, ibY + ibH / 2 + 1);
   ctx.restore();
 
-  // Smooth glowing monotone curve sweeping across right/bottom of tilted card (guaranteed gap after price)
   const chartStartX = Math.max(304, Math.min(416, Math.round(54 + innerPriceW + 26)));
   drawMonotoneCanvasChart(
     ctx,
@@ -1673,43 +2606,25 @@ function buildAssetShareCanvas(a, flagImg = null) {
 
   ctx.restore();
 
-  // Signature rising golden zigzag arrow framing the bottom-right corner of the card
   drawRisingGoldArrow(ctx, W / 2 + 394, 1368, 0.98);
-
-  // Bottom golden callout pill & malet.ir watermark
   drawShareRefFooter(ctx, W, H, `رصد لحظه‌ای · بازه ${rangeLabel}`);
 
   return canvas;
 }
 
-function buildPortfolioShareCanvas({ showAmount = true } = {}) {
+function buildPortfolioShareCanvas({ showAmount = true, style = 'obsidian' } = {}) {
+  const data = collectPortfolioShareData(showAmount);
+  if (style === 'editorial') return buildEditorialPortfolioShareCanvas(showAmount, data);
+  if (style === 'terminal') return buildTerminalPortfolioShareCanvas(showAmount, data);
+
   const W = 1080, H = 1920;
   const canvas = document.createElement('canvas');
   canvas.width = W;
   canvas.height = H;
   const ctx = canvas.getContext('2d');
 
-  const pUnit = state.portfolioUnit || 'toman';
-  const uInfo = typeof portfolioUnitInfo === 'function' ? portfolioUnitInfo(pUnit) : { label: 'تومان' };
-  const val = totalValue();
-  const cost = totalCost();
-  const profit = val - cost;
-  const roiPct = cost > 0 ? (profit / cost) * 100 : 0;
-
-  let cachedRes = null;
-  if (typeof portfolioHistoryCache !== 'undefined' && typeof getPortfolioCacheKey === 'function') {
-    const key = getPortfolioCacheKey(portfolioRange, pUnit);
-    cachedRes = portfolioHistoryCache.get(key)?.res || null;
-  }
-  const pts = (cachedRes && cachedRes.status === 'ok' && Array.isArray(cachedRes.points) && cachedRes.points.length >= 2)
-    ? cachedRes.points
-    : [];
-  const activePct = (cachedRes && Number.isFinite(cachedRes.returnPct)) ? cachedRes.returnPct : roiPct;
-  const isUp = activePct >= 0;
-  const accent = isUp ? '#0ECB81' : '#F6465D';
-  const rangeLabel = SHARE_RANGE_LABELS[portfolioRange] || 'همه';
-  const unitFactor = uInfo.tomanPerUnit || 1;
-  const unitLbl = uInfo.label || 'تومان';
+  const accent = data.isUp ? '#0ECB81' : '#F6465D';
+  const { val, isUp, rangeLabel, unitFactor, unitLbl, pctStr, profitSummary, pts, items, tot, customMap } = data;
 
   drawReferenceBackdrop(ctx, W, H, accent);
   drawShareRefHeader(ctx, W, 'عملکرد لحظه‌ای سبد سرمایه');
@@ -1731,8 +2646,6 @@ function buildPortfolioShareCanvas({ showAmount = true } = {}) {
   ctx.restore();
 
   // Giant Glowing ROI Percentage
-  const sign = isUp ? '+' : '−';
-  const pctStr = `${sign}${Math.abs(activePct).toFixed(2)}%`;
   ctx.save();
   ctx.direction = 'ltr';
   ctx.textAlign = 'center';
@@ -1745,13 +2658,10 @@ function buildPortfolioShareCanvas({ showAmount = true } = {}) {
   ctx.restore();
 
   // Centered Dark Glass Pill (Profit amount or privacy badge)
-  const pillText = showAmount
-    ? `${profit >= 0 ? 'سود کل: ' : 'زیان کل: '}${fmt.format(Math.round(Math.abs(profit / unitFactor)))} ${unitLbl}`
-    : 'مبالغ سبد برای حریم خصوصی مخفی است';
   ctx.save();
   ctx.direction = 'rtl';
   ctx.font = '800 35px Vazirmatn, Tahoma, sans-serif';
-  const cpW = Math.min(W - 120, Math.max(480, ctx.measureText(pillText).width + 100));
+  const cpW = Math.min(W - 120, Math.max(480, ctx.measureText(profitSummary).width + 100));
   const cpH = 88, cpX = (W - cpW) / 2, cpY = 650;
   const cpBg = ctx.createLinearGradient(0, cpY, 0, cpY + cpH);
   cpBg.addColorStop(0, 'rgba(26, 31, 38, 0.96)');
@@ -1765,7 +2675,7 @@ function buildPortfolioShareCanvas({ showAmount = true } = {}) {
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
   ctx.fillStyle = showAmount ? '#FFFFFF' : '#B8BFC8';
-  ctx.fillText(pillText, W / 2, cpY + cpH / 2 + 2);
+  ctx.fillText(profitSummary, W / 2, cpY + cpH / 2 + 2);
   ctx.restore();
 
   // Stacked dark frosted card peeking behind upper-right corner
@@ -1792,7 +2702,6 @@ function buildPortfolioShareCanvas({ showAmount = true } = {}) {
     ctx.font = '700 24px Vazirmatn, Tahoma, sans-serif';
     ctx.fillText(`ارزش کل: ${fmt.format(Math.round(val / unitFactor))} ${unitLbl}`, cardW - 48, 114);
   }
-  // Range pill top-left inside card
   ctx.fillStyle = 'rgba(252, 213, 53, 0.16)';
   shareRoundRect(ctx, 48, 44, 148, 52, 26);
   ctx.fill();
@@ -1806,7 +2715,6 @@ function buildPortfolioShareCanvas({ showAmount = true } = {}) {
   ctx.fillText(rangeLabel, 122, 71);
   ctx.restore();
 
-  // Upper curve area inside tilted card
   drawMonotoneCanvasChart(
     ctx,
     pts,
@@ -1817,21 +2725,12 @@ function buildPortfolioShareCanvas({ showAmount = true } = {}) {
     true
   );
 
-  // Subtle divider
   ctx.strokeStyle = 'rgba(255, 255, 255, 0.10)';
   ctx.lineWidth = 1.5;
   ctx.beginPath();
   ctx.moveTo(48, 368);
   ctx.lineTo(cardW - 48, 368);
   ctx.stroke();
-
-  // Custom RGB Allocation Bar + Top 4 Holdings
-  const posRows = safeLedger().positions.map(h => ({ a: asset(h.assetId), val: currentValue(h) })).filter(x => x.val > 0);
-  const byAsset = new Map();
-  posRows.forEach(x => byAsset.set(x.a.id, { a: x.a, val: (byAsset.get(x.a.id)?.val || 0) + x.val }));
-  const items = [...byAsset.values()].sort((a, b) => b.val - a.val);
-  const tot = items.reduce((s, x) => s + x.val, 0) || 1;
-  const customMap = getCustomAllocationColors();
 
   if (items.length) {
     const barX = 48, barY = 396, barW = cardW - 96, barH = 26;
@@ -1887,10 +2786,7 @@ function buildPortfolioShareCanvas({ showAmount = true } = {}) {
 
   ctx.restore();
 
-  // Rising golden zigzag arrow framing bottom-right corner without covering legend swatches
   drawRisingGoldArrow(ctx, W / 2 + 416, 1456, 0.88);
-
-  // Bottom golden callout pill & malet.ir watermark
   drawShareRefFooter(ctx, W, H, `سبد شخصی · بازه ${rangeLabel}`);
 
   return canvas;
@@ -1898,15 +2794,23 @@ function buildPortfolioShareCanvas({ showAmount = true } = {}) {
 
 function openShareCardModal({ title, filename, renderCanvas, preloadImage, shareText, hasPrivacyToggle = false }) {
   let showAmount = !state.privacy;
+  let selectedStyle = 'obsidian';
   let lastCanvas = null;
   let lastDataUrl = '';
   let loadedImg = null;
   let closed = false;
 
+  const styleButtonsHtml = SHARE_CARD_STYLES.map(st =>
+    `<button type="button" class="share-style-tab ${st.id === selectedStyle ? 'active' : ''}" data-style="${st.id}">${escapeHtml(st.label)}</button>`
+  ).join('');
+
   openModal(title, `
     <div class="share-modal-body">
       <div class="share-card-frame">
         <img id="shareCardPreviewImg" alt="${escapeHtml(title)}" />
+      </div>
+      <div class="share-style-tabs" id="shareStyleSelector" role="tablist" aria-label="انتخاب طرح استوری">
+        ${styleButtonsHtml}
       </div>
       ${hasPrivacyToggle ? `
         <div class="share-toggle-row">
@@ -1923,7 +2827,7 @@ function openShareCardModal({ title, filename, renderCanvas, preloadImage, share
 
   const redraw = () => {
     if (closed) return;
-    lastCanvas = renderCanvas({ showAmount, flagImg: loadedImg });
+    lastCanvas = renderCanvas({ showAmount, flagImg: loadedImg, style: selectedStyle });
     lastDataUrl = lastCanvas.toDataURL('image/png');
     const img = $('#shareCardPreviewImg');
     if (img) img.src = lastDataUrl;
@@ -1943,6 +2847,21 @@ function openShareCardModal({ title, filename, renderCanvas, preloadImage, share
     }).catch(() => {});
   }
 
+  const styleWrap = $('#shareStyleSelector');
+  if (styleWrap) {
+    styleWrap.querySelectorAll('.share-style-tab').forEach(btn => {
+      btn.onclick = () => {
+        const nextStyle = btn.getAttribute('data-style') || 'obsidian';
+        if (nextStyle === selectedStyle) return;
+        selectedStyle = nextStyle;
+        styleWrap.querySelectorAll('.share-style-tab').forEach(b => {
+          b.classList.toggle('active', b === btn);
+        });
+        redraw();
+      };
+    });
+  }
+
   const sw = $('#sharePrivacySwitch');
   if (sw) {
     sw.onclick = () => {
@@ -1952,11 +2871,13 @@ function openShareCardModal({ title, filename, renderCanvas, preloadImage, share
     };
   }
 
+  const resolveFilename = () => filename.replace(/\.png$/i, `-${selectedStyle}.png`);
+
   const triggerDownload = () => {
     if (!lastDataUrl) return;
     const link = document.createElement('a');
     link.href = lastDataUrl;
-    link.download = filename;
+    link.download = resolveFilename();
     document.body.appendChild(link);
     link.click();
     link.remove();
@@ -1970,7 +2891,7 @@ function openShareCardModal({ title, filename, renderCanvas, preloadImage, share
       try {
         const blob = await new Promise(resolve => lastCanvas.toBlob(resolve, 'image/png'));
         if (blob && typeof File === 'function' && navigator.share) {
-          const file = new File([blob], filename, { type: 'image/png' });
+          const file = new File([blob], resolveFilename(), { type: 'image/png' });
           if (!navigator.canShare || navigator.canShare({ files: [file] })) {
             await navigator.share({
               files: [file],
@@ -1995,7 +2916,7 @@ function openAssetShareCard(a) {
     title: `استوری ${a.name || a.symbol || ''}`,
     filename: `malet-${safeId}.png`,
     preloadImage: () => loadShareAssetImage(a),
-    renderCanvas: ({ flagImg }) => buildAssetShareCanvas(a, flagImg),
+    renderCanvas: ({ flagImg, style }) => buildAssetShareCanvas(a, flagImg, style),
     shareText: `${a.name || a.symbol} در مالِت | Malet`,
     hasPrivacyToggle: false
   });
@@ -2009,7 +2930,7 @@ function openPortfolioShareCard() {
   openShareCardModal({
     title: 'اشتراک‌گذاری عملکرد سبد',
     filename: 'malet-portfolio.png',
-    renderCanvas: ({ showAmount }) => buildPortfolioShareCanvas({ showAmount }),
+    renderCanvas: ({ showAmount, style }) => buildPortfolioShareCanvas({ showAmount, style }),
     shareText: 'عملکرد سبد سرمایه من در مالِت | Malet',
     hasPrivacyToggle: true
   });

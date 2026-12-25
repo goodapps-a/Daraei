@@ -620,9 +620,27 @@ function updateSummary(){
     $('#homePL').innerHTML = missing ? 'نامشخص' : money(Math.abs(p));
     $('#homePL').style.color = p>=0?'var(--green)':'var(--red)';
   }
-  if ($('#portfolioPL')) {
-    $('#portfolioPL').innerHTML = 'سود/زیان: ' + (missing ? 'نامشخص' : formatPortfolioMoney(p, pUnit));
-    $('#portfolioPL').style.color = p>=0?'var(--green)':'var(--red)';
+  const plEl = $('#portfolioPL');
+  if (plEl) {
+    plEl.classList.remove('is-profit', 'is-loss', 'is-neutral');
+    if (missing) {
+      plEl.innerHTML = 'نامشخص';
+      plEl.classList.add('is-neutral');
+      plEl.style.setProperty('color', 'var(--muted)', 'important');
+    } else {
+      const sign = p > 0 ? '+' : (p < 0 ? '−' : '');
+      plEl.innerHTML = `${sign}${formatPortfolioMoney(Math.abs(p), pUnit)}`;
+      if (p > 0) {
+        plEl.classList.add('is-profit');
+        plEl.style.setProperty('color', 'var(--green)', 'important');
+      } else if (p < 0) {
+        plEl.classList.add('is-loss');
+        plEl.style.setProperty('color', 'var(--red)', 'important');
+      } else {
+        plEl.classList.add('is-neutral');
+        plEl.style.setProperty('color', 'var(--muted)', 'important');
+      }
+    }
   }
   if ($('#homeReturn')) {
     const rVal = roi();

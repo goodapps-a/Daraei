@@ -253,7 +253,8 @@ export function registerPublicRoutes(app: express.Express, ctx: PreviewContext) 
         Boolean((IRAN_MARKET_MAP as Record<string, any>)[id]) ||
         Boolean((DOMESTIC_META as Record<string, any>)[id]) ||
         item?.kind === 'domestic');
-    if (Object.keys(ctx.cachedPrices.items || {}).length > 0 && !item && id !== 'usdt' && !isDomesticAsset && !ctx.assets[id]) {
+    const isGlobalGoldFallbackId = id === 'paxg' || id === 'xaut';
+    if (Object.keys(ctx.cachedPrices.items || {}).length > 0 && !item && id !== 'usdt' && !isDomesticAsset && !ctx.assets[id] && !isGlobalGoldFallbackId) {
       res.setHeader('Cache-Control', 'public, max-age=60');
       return res.json({ id, range, currency: 'USDT', points: [], unavailable: true, reason: 'unknown_asset' });
     }
@@ -356,7 +357,7 @@ export function registerPublicRoutes(app: express.Express, ctx: PreviewContext) 
         return res.json({ id, range, currency: 'IRT', points: [], unavailable: true, reason: 'insufficient_real_points' });
       }
 
-      const hit = await resolveExchangeCryptoHistory({
+      let hit = await resolveExchangeCryptoHistory({
         id,
         range,
         liveItem: item,
@@ -364,6 +365,19 @@ export function registerPublicRoutes(app: express.Express, ctx: PreviewContext) 
         nowSec: now,
         liveRefTs
       });
+      if (!hit && (id === 'xau' || id === 'tb_xau_usd')) {
+        for (const goldProxySym of ['PAXG', 'XAUT']) {
+          hit = await resolveExchangeCryptoHistory({
+            id: goldProxySym.toLowerCase(),
+            range,
+            liveItem: { sym: goldProxySym, src: 'binance', pair: `${goldProxySym}USDT` } as any,
+            sources: ctx.exchangeSources,
+            nowSec: now,
+            liveRefTs: 0
+          });
+          if (hit) break;
+        }
+      }
       if (hit) {
         const meta = buildHistoryMetadata({
           id,
